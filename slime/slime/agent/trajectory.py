@@ -190,8 +190,14 @@ class _SampleBuilder:
 
         # REALIGN only heals drift that falls inside the most-recent response span
         # (and is short); divergence anywhere earlier, or an empty builder, forks.
+        # A logged decision must retain its original sampled response and prefix.
         start = self.last_response_start_idx
-        if start is not None and realign_at >= start and len(turn.output_ids) < self._fork_threshold:
+        if (
+            start is not None
+            and realign_at >= start
+            and len(turn.output_ids) < self._fork_threshold
+            and "decision_id" not in turn.output_token_metadata
+        ):
             return DriftKind.REALIGN
         return DriftKind.FORK
 
@@ -451,6 +457,7 @@ class TrajectoryManager:
             rewritten_node.children
             or rewritten_node.turn is None
             or len(rewritten_node.turn.output_ids) >= self._fork_threshold
+            or "decision_id" in rewritten_node.turn.output_token_metadata
         ):
             return node, depth
 

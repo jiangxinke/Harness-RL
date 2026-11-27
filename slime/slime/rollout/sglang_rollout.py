@@ -334,7 +334,7 @@ async def generate_and_rm_group(
     return group
 
 
-async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
+async def abort(args: Namespace, rollout_id: int, *, observed_groups: list | None = None) -> list[list[Sample]]:
     aborted_samples = []
 
     state = GenerateState(args)
@@ -351,6 +351,8 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
     while state.pendings:
         done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
 
+        if observed_groups is not None:
+            observed_groups.extend(task.result() for task in done if not task.cancelled() and task.exception() is None)
         if not args.partial_rollout:
             continue
 
@@ -370,7 +372,8 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
 
 
 async def generate_rollout_async(
-    args: Namespace, rollout_id: int, data_source: Callable[[int], list[list[Sample]]]
+    args: Namespace, rollout_id: int, data_source: Callable[[int], list[list[Sample]]],
+    *, observe_samples: Callable[[list], None] | None = None,
 ) -> tuple[RolloutFnTrainOutput, list[list[Sample]]]:
     """An example to implement the generate_rollout function for an rule based rm rollout generation.
 
@@ -446,13 +449,20 @@ async def generate_rollout_async(
     )
 
     # there are still some unfinished requests, abort them
-    aborted_samples = await abort(args, rollout_id)
+    observed_during_abort = []
+    aborted_samples = await abort(
+        args, rollout_id, observed_groups=observed_during_abort if observe_samples is not None else None,
+    )
 
     assert len(data) == args.rollout_batch_size, f"Got {len(data)} samples, expected {args.rollout_batch_size}"
     data = sorted(data, key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index)
     all_samples = sorted(
         all_data, key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index
     )
+    if observe_samples is not None:
+        observe_samples([*all_samples, *sorted(
+            observed_during_abort, key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index
+        )])
 
     # reset the global state to prevent effects on the next rollout or eval.
     state.reset()
@@ -616,7 +626,8 @@ async def eval_rollout_single_dataset(
 
 
 def generate_rollout(
-    args: Namespace, rollout_id: int, data_source: Any, evaluation: bool = False
+    args: Namespace, rollout_id: int, data_source: Any, evaluation: bool = False,
+    *, observe_samples: Callable[[list], None] | None = None,
 ) -> RolloutFnTrainOutput | RolloutFnEvalOutput:
     """An example to implement the generate_rollout function for an rule based rm rollout generation.
 
@@ -625,6 +636,7 @@ def generate_rollout(
         rollout_id: int, the id of the rollout, used for deterministic data generation
         data_source: the data source to get and store samples
         evaluation: bool, whether the rollout is for evaluation or not
+        observe_samples: optional observer for sampled groups, including groups excluded from training
 
     Returns:
         RolloutFnTrainOutput | RolloutFnEvalOutput: the output of the rollout
@@ -634,7 +646,9 @@ def generate_rollout(
         output, _ = run(eval_rollout(args, rollout_id))
         return output
 
-    output, aborted_samples = run(generate_rollout_async(args, rollout_id, data_source.get_samples))
+    output, aborted_samples = run(generate_rollout_async(
+        args, rollout_id, data_source.get_samples, observe_samples=observe_samples,
+    ))
     if aborted_samples:
         data_source.add_samples(aborted_samples)
     return output

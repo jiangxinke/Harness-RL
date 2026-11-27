@@ -29,6 +29,8 @@ from slime.agent.trajectory import TrajectoryManager, TurnRecord
 
 __all__ = ["TurnRecord"]
 
+STACKPLANNER_TRACE_OBSERVER_KEY = "stackplanner_trace_observer"
+
 
 @dataclasses.dataclass
 class Session:
@@ -199,6 +201,10 @@ class BaseAdapter:
         """Pack parsed model output into a Reply."""
         raise NotImplementedError
 
+    def _annotate_served_turn(self, request: web.Request, session: Session, parsed: Any, turn: TurnRecord) -> TurnRecord:
+        """Attach optional wire-level metadata to the tokens served to the caller."""
+        return turn
+
     async def _respond(
         self,
         request: web.Request,
@@ -367,7 +373,7 @@ class BaseAdapter:
                     raw_output=raw_output,
                     parsed=parsed,
                     tools_schema=tools_schema,
-                    annotation_context=dict(s.annotation_context),
+                    annotation_context={key: value for key, value in s.annotation_context.items() if key != STACKPLANNER_TRACE_OBSERVER_KEY},
                 )
                 if not isinstance(annotations, dict):
                     raise TypeError("turn annotator must return a dict of per-token lists")
@@ -401,6 +407,7 @@ class BaseAdapter:
                     raise
                 return web.Response(status=499, text="client disconnected")
 
+            turn = self._annotate_served_turn(request, s, parsed, turn)
             self._run_debug_callback(
                 sid,
                 translated,

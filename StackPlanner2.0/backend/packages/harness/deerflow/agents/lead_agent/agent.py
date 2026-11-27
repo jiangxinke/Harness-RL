@@ -227,6 +227,7 @@ def build_middlewares(
     user_id: str | None = None,
     inject_long_term_memory: bool = True,
     control_plane_only: bool = False,
+    outer_middlewares: list[AgentMiddleware] | None = None,
 ):
     """Build the lead-agent middleware chain based on runtime configuration.
 
@@ -255,7 +256,7 @@ def build_middlewares(
         List of middleware instances.
     """
     resolved_app_config = app_config or get_app_config()
-    middlewares = build_lead_runtime_middlewares(app_config=resolved_app_config, lazy_init=True)
+    middlewares = [*(outer_middlewares or []), *build_lead_runtime_middlewares(app_config=resolved_app_config, lazy_init=True)]
 
     # Always inject current date (and optionally memory) as <system-reminder> into the
     # first HumanMessage to keep the system prompt fully static for prefix-cache reuse.
@@ -408,6 +409,7 @@ def _make_lead_agent(
     model: Any | None = None,
     extra_tools: list | None = None,
     extra_middlewares: list[AgentMiddleware] | None = None,
+    outer_middlewares: list[AgentMiddleware] | None = None,
     prompt_prefix: str = "",
     identity_name: str | None = None,
     include_base_tools: bool = True,
@@ -578,6 +580,7 @@ def _make_lead_agent(
                 deferred_setup=setup,
                 user_id=resolved_user_id,
                 custom_middlewares=extra_middlewares,
+                outer_middlewares=outer_middlewares,
                 inject_long_term_memory=inject_long_term_memory,
                 control_plane_only=control_plane_only,
             ),
@@ -663,6 +666,7 @@ def _make_lead_agent(
             deferred_setup=setup,
             user_id=resolved_user_id,
             custom_middlewares=extra_middlewares,
+            outer_middlewares=outer_middlewares,
             inject_long_term_memory=inject_long_term_memory,
             control_plane_only=control_plane_only,
         ),

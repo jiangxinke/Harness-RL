@@ -9,7 +9,7 @@ import threading
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.runtime import Runtime
@@ -35,9 +35,13 @@ from deerflow.sp.subagents import (
 )
 from deerflow.subagents.config import resolve_subagent_model_name
 
+if TYPE_CHECKING:
+    from deerflow.sp.training_trace import TraceObserver
+
 logger = logging.getLogger(__name__)
 
 SP_TRAINING_MODEL_FACTORY_KEY = "sp_training_model_factory"
+SP_TRAINING_TRACE_OBSERVER_KEY = "sp_training_trace_observer"
 SPTrainingModelFactory = Callable[..., Any]
 
 STACKPLANNER_ASSISTANT_ID = "stackplanner"
@@ -312,6 +316,7 @@ class DR2SPExecutorProvider:
     user_id: str | None = None
     training_model_factory: SPTrainingModelFactory | None = None
     episode_id: str | None = None
+    training_trace_observer: TraceObserver | None = None
     _tools: list[Any] | None = field(default=None, init=False, repr=False)
     _tools_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
@@ -348,6 +353,12 @@ class DR2SPExecutorProvider:
                 available_skill_names=self.available_skill_names,
             )
             available_tools = self._available_tools()
+            if self.training_trace_observer is not None and task.subagent_type == "researcher":
+                task.metadata["dcc_file_research"] = True
+                requested = task.metadata.get("tool_names")
+                if isinstance(requested, list) and all(isinstance(item, str) for item in requested):
+                    local = [name for tool in available_tools if (name := getattr(tool, "name", None)) in {"ls", "glob", "grep", "read_file"}]
+                    task.metadata["tool_names"] = list(dict.fromkeys([*requested, *local]))
             subagent_config = _apply_task_skill_policy(
                 subagent_config,
                 task,
@@ -401,6 +412,18 @@ class DR2SPExecutorProvider:
 
                 training_model_factory = build_training_model
 
+            training_trace = None
+            if self.training_trace_observer is not None:
+                from deerflow.sp.training_trace import SPTrainingTraceScope
+
+                training_trace = SPTrainingTraceScope(
+                    observer=self.training_trace_observer,
+                    scope=f"{stream_task_id}:{uuid.uuid4().hex}",
+                    role=task.subagent_type,
+                    parent_action_id=task.action_id,
+                    task_id=stream_task_id,
+                    assignment=(task.task, task.expected_output or ""),
+                )
             return SubagentExecutor(
                 config=subagent_config,
                 tools=available_tools,
@@ -425,6 +448,7 @@ class DR2SPExecutorProvider:
                 platform_skill_secrets=_platform_skill_secrets_for_task(task),
                 parent_abort_event=parent_abort_event,
                 model_factory=training_model_factory,
+                training_trace=training_trace,
             )
 
         def observe_raw_result(raw_result: Any) -> None:
@@ -552,6 +576,9 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
     training_model_factory = runtime.get(SP_TRAINING_MODEL_FACTORY_KEY)
     if training_model_factory is not None and not callable(training_model_factory):
         raise TypeError(f"{SP_TRAINING_MODEL_FACTORY_KEY} must be callable when provided")
+    training_trace_observer = runtime.get(SP_TRAINING_TRACE_OBSERVER_KEY)
+    if training_trace_observer is not None and not callable(training_trace_observer):
+        raise TypeError(f"{SP_TRAINING_TRACE_OBSERVER_KEY} must be callable when provided")
     training_force_initial_delegate = runtime.get(
         "sp_training_force_initial_delegate",
         False,
@@ -625,6 +652,7 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
         user_id=user_id,
         training_model_factory=training_model_factory,
         episode_id=episode_id,
+        training_trace_observer=training_trace_observer,
     )
     prompt_sections = [CENTRAL_AGENT_ACTION_PROMPT]
     prompt_sections.append(
@@ -680,6 +708,18 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
     if training_force_initial_delegate:
         sp_middlewares.append(SPTrainingRouteBootstrapMiddleware())
     sp_middlewares.append(SPQwenActionNormalizationMiddleware())
+    outer_middlewares = None
+    if training_trace_observer is not None:
+        from deerflow.sp.training_trace import SPTrainingModelTrace, SPTrainingToolTrace, SPTrainingTraceScope
+
+        trace = SPTrainingTraceScope(
+            observer=training_trace_observer,
+            scope="central",
+            role="central",
+            max_parallel_delegates=max_parallel_delegates,
+        )
+        sp_middlewares.append(SPTrainingModelTrace(trace))
+        outer_middlewares = [SPTrainingToolTrace(trace)]
 
     graph = _make_lead_agent(
         sp_config,
@@ -687,6 +727,7 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
         model=central_model,
         extra_tools=build_sp_execution_tools(),
         extra_middlewares=sp_middlewares,
+        outer_middlewares=outer_middlewares,
         prompt_prefix="\n\n".join(prompt_sections),
         identity_name="StackPlanner 2.0",
         include_base_tools=False,

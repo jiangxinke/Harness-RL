@@ -27,7 +27,7 @@ from typing import Any
 from collections.abc import Sequence
 
 from .config import DecouplingScope, Experiment, TrainingConfig, TrainingMode
-from .routing import Backend, RoleRouter
+from .routing import Backend, RoleRouter, training_routes
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SENSITIVE_OPTION_MARKERS = ("api-key", "password", "secret", "credential", "auth-token")
@@ -187,6 +187,18 @@ def build_parser() -> argparse.ArgumentParser:
     add("hardware", "--fully-async", action=argparse.BooleanOptionalAction)
     add("reward", "--reward-function")
     add("reward", "--reward-config", type=_json_object, metavar="JSON")
+    add("reward", "--dcc-merge", choices=["off", "exact", "distance"])
+    add("reward", "--dcc-benchmark-bundle", help="bundle directory containing public/samples.jsonl and private/gold.jsonl")
+    add("reward", "--dcc-success-threshold", type=float)
+    add("reward", "--dcc-strong-model", help="model name for the one-time reference rollouts")
+    add("reward", "--dcc-strong-base-url", help="OpenAI-compatible reference model endpoint")
+    add("reward", "--dcc-strong-api-key-env", help="environment variable holding the reference endpoint credential")
+    add("reward", "--dcc-strong-rollouts", type=int, help="reference rollouts per training context")
+    add("reward", "--dcc-strong-concurrency", type=int, help="maximum concurrent reference rollouts")
+    add("reward", "--dcc-strong-temperature", type=float)
+    add("reward", "--dcc-distance-alpha", type=float)
+    add("reward", "--dcc-distance-threshold", type=float)
+    add("reward", "--dcc-loss-token-budget", type=int)
     add("reward", "--infrastructure-failure-policy", choices=["remove", "retry", "fail"])
     add("debug", "--dry-run", action=argparse.BooleanOptionalAction)
     add("debug", "--rollout-only", action=argparse.BooleanOptionalAction)
@@ -292,7 +304,7 @@ def _data_check(config: TrainingConfig) -> CheckResult:
         row = next((json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()), None)
     except (OSError, json.JSONDecodeError) as exc:
         return CheckResult("training data", False, str(exc))
-    missing = [key for key in (config.input_key, config.label_key) if key and (not isinstance(row, dict) or key not in row)]
+    missing = [key for key in (config.input_key, config.dataset_label_key) if key and (not isinstance(row, dict) or key not in row)]
     return CheckResult("training data", not missing, f"{path}; missing fields: {missing}" if missing else str(path))
 
 
@@ -482,7 +494,13 @@ def _routing_checks(config: TrainingConfig, router: RoleRouter) -> list[CheckRes
     central_ok = central["backend"] is Backend.ACTOR and central["trainable"] is True
     checks = [CheckResult("Central route", central_ok, str(central))]
     subagents = [route for route in routes if route["role"] != "central"]
-    if config.mode is TrainingMode.CENTRAL_ONLY:
+    if config.dcc_merge != "off":
+        backend = Backend.ACTOR if config.rollout_only else Backend.FROZEN
+        expected = all(route["backend"] is backend and route["trainable"] is False for route in subagents)
+        complete = config.rollout_only or config.train_only or bool(config.frozen_model and config.frozen_base_url)
+        detail = str(subagents) if complete else "live DCC training requires frozen_model and frozen_base_url for specialists"
+        checks.append(CheckResult("DCC Central-only routes", expected and complete, detail))
+    elif config.mode is TrainingMode.CENTRAL_ONLY:
         expected = all(route["backend"] is Backend.FROZEN and route["trainable"] is False for route in subagents)
         complete = bool(config.frozen_model and config.frozen_base_url)
         checks.append(CheckResult("Central-only subagent isolation", expected and complete, f"routes={subagents}; frozen backend configured={complete}"))
@@ -542,11 +560,10 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
         "--custom-generate-function-path",
         config.custom_generate_function,
         "--custom-reward-post-process-path",
-        config.reward_post_process_function,
+        ("slime_plugins.stackplanner.dcc_training.process_rewards" if config.dcc_merge != "off"
+         else config.reward_post_process_function),
         "--input-key",
         config.input_key,
-        "--label-key",
-        config.label_key,
         "--num-rollout",
         str(start_rollout_id + config.train_steps),
         "--rollout-batch-size",
@@ -593,19 +610,23 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
         str(run_dir / "rollouts/{rollout_id}.pt"),
         "--use-tensorboard",
     ]
+    if config.dataset_label_key:
+        args.extend(("--label-key", config.dataset_label_key))
+    if config.dcc_merge != "off":
+        args.extend((
+            "--rollout-function-path", "slime_plugins.stackplanner.dcc_training.generate_rollout",
+            "--custom-advantage-function-path", "slime_plugins.stackplanner.dcc_training.token_advantages",
+            "--custom-pg-loss-reducer-function-path", "slime_plugins.stackplanner.dcc_training.fixed_budget_pg_reducer",
+            "--use-rollout-logprobs",
+        ))
     if uses_kl_loss and config.kl_coefficient != 0:
         args.extend(("--use-kl-loss", "--kl-loss-coef", str(config.kl_coefficient)))
     if config.eval_interval > 0:
         args.extend(("--eval-interval", str(config.eval_interval)))
     if config.ole_enabled:
-        args.extend(
-            (
-                "--rollout-function-path",
-                "slime_plugins.stackplanner.ole.generate_rollout",
-                "--rollout-data-postprocess-path",
-                "slime_plugins.stackplanner.ole.apply_selection_to_advantages",
-            )
-        )
+        if config.dcc_merge == "off":
+            args.extend(("--rollout-function-path", "slime_plugins.stackplanner.ole.generate_rollout"))
+        args.extend(("--rollout-data-postprocess-path", "slime_plugins.stackplanner.ole.apply_selection_to_advantages"))
     if config.capability_decoupling and not config.capability_probe_bootstrap:
         args.extend(
             (
@@ -645,7 +666,6 @@ def build_plan(config: TrainingConfig) -> LaunchPlan:
         _path_check("slime repository", config.slime_path, directory=True),
         _path_check("Megatron repository", config.megatron_path, directory=True),
         _path_check("StackPlanner runtime config", config.deer_flow_config_path),
-        _search_r1_config_check(config),
         _module_check("StackPlanner Python package", "deerflow", stackplanner / "backend/packages/harness"),
         _module_check("slime Python package", "slime", slime),
         _module_check("Megatron training package", "megatron.training", megatron),
@@ -662,6 +682,15 @@ def build_plan(config: TrainingConfig) -> LaunchPlan:
         _topology_check(config),
         _output_check(config),
     ]
+    if config.dcc_merge == "off":
+        checks.append(_search_r1_config_check(config))
+    else:
+        checks.extend(_function_check(f"DCC {name} hook", f"slime_plugins.stackplanner.dcc_training.{name}", slime)
+                      for name in ("generate_rollout", "process_rewards", "token_advantages", "fixed_budget_pg_reducer"))
+        if config.dcc_benchmark_bundle:
+            bundle = _path(config.dcc_benchmark_bundle)
+            for relative in ("public/samples.jsonl", "private/gold.jsonl"):
+                checks.append(_path_check(f"DCC {relative}", str(bundle / relative)))
     if config.ole_enabled:
         for name in ("generate_rollout", "apply_selection_to_advantages"):
             checks.append(_function_check(f"OLE {name} hook", f"slime_plugins.stackplanner.ole.{name}", slime))
@@ -672,7 +701,7 @@ def build_plan(config: TrainingConfig) -> LaunchPlan:
         roles = ()
         role_check = CheckResult("runtime policy registry", False, str(exc))
     checks.append(role_check)
-    router = RoleRouter(config.mode, roles, config.role_overrides)
+    router = training_routes(config, roles)
     checks.extend(_routing_checks(config, router))
     cuda_library_path = os.pathsep.join(
         (
@@ -688,6 +717,7 @@ def build_plan(config: TrainingConfig) -> LaunchPlan:
         "SP_TRAINING_RESOLVED_CONFIG": str(config.run_dir / "resolved_config.yaml"),
         "SP_TRAINING_REWARD_FUNCTION": config.reward_function,
         "SP_TRAINING_REWARD_CONFIG": json.dumps(config.reward_config, sort_keys=True),
+        "SP_DCC_STRONG_API_KEY_ENV": config.dcc_strong_api_key_env if config.dcc_merge != "off" else "",
         "SP_TRAINING_MAX_ITERATIONS": str(config.max_iterations),
         "SP_TRAINING_MAX_PARALLEL_DELEGATES": str(config.max_parallel_delegates),
         "SP_TRAINING_EPISODE_TIMEOUT_SECONDS": str(config.episode_timeout_seconds),
@@ -748,7 +778,7 @@ def _print_plan(plan: LaunchPlan) -> None:
     print(f"  {_redacted_command(plan.command)}")
 
 
-def _environment_record(plan: LaunchPlan, search_r1_identity: dict[str, Any]) -> dict[str, Any]:
+def _environment_record(plan: LaunchPlan, search_r1_identity: dict[str, Any] | None) -> dict[str, Any]:
     def git_head(path: Path) -> str | None:
         try:
             return subprocess.run(
@@ -842,7 +872,7 @@ def _prepare_run(plan: LaunchPlan) -> None:
     # This network gate runs before the output directory, GPU monitor, Ray
     # actors, or trainer process exists. A configured-but-dead retriever can
     # therefore never silently turn into a formal run.
-    search_r1_identity = _search_r1_service_identity(plan.config)
+    search_r1_identity = _search_r1_service_identity(plan.config) if plan.config.dcc_merge == "off" else None
     run_dir = plan.config.run_dir
     # Preflight has already established collision freedom; exist_ok=False also
     # closes the race between checking and creating the formal run directory.

@@ -14,7 +14,7 @@ from slime_plugins.stackplanner.rewards import (
     EpisodeOutcome,
     deterministic_reward,
 )
-from slime_plugins.stackplanner.routing import Backend, RoleRouter
+from slime_plugins.stackplanner.routing import Backend, RoleRouter, training_routes
 from slime_plugins.stackplanner.sessions import SessionKey, SessionManager
 from slime_plugins.stackplanner.trajectory import (
     annotate_episode_samples,
@@ -67,6 +67,26 @@ def test_non_policy_auxiliary_model_stays_frozen_in_shared_mode():
     for role in ("title", "judge", "verifier", "preprocessor"):
         assert router.route(role).backend is Backend.FROZEN
         assert router.route(role).trainable is False
+
+
+@pytest.mark.parametrize("rollout_only, specialist_backend", [(True, Backend.ACTOR), (False, Backend.FROZEN)])
+def test_dcc_routes_train_only_central(rollout_only, specialist_backend):
+    config = TrainingConfig(dcc_merge="exact", rollout_only=rollout_only)
+    router = training_routes(config, POLICY_ROLES)
+
+    assert router.route("central").backend is Backend.ACTOR
+    assert router.route("central").trainable is True
+    for role in POLICY_ROLES:
+        assert router.route(role).backend is specialist_backend
+        assert router.route(role).trainable is False
+
+
+def test_dcc_rejects_shared_training_and_trainable_specialist_overrides():
+    with pytest.raises(ValueError, match="DCC is supported with central-only training"):
+        TrainingConfig(run_id="dcc-shared", mode=TrainingMode.SHARED_ALL_AGENTS, dcc_merge="exact").validate()
+    config = TrainingConfig(dcc_merge="exact", role_overrides={"researcher": {"trainable": True}})
+    with pytest.raises(ValueError, match="role override.*conflicts with Central-only training"):
+        training_routes(config, POLICY_ROLES)
 
 
 def test_backend_and_trainable_overrides_are_independent():

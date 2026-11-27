@@ -12,13 +12,15 @@ import asyncio
 import dataclasses
 import hashlib
 import logging
+import math
 import os
 import secrets
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from .config import TrainingConfig
+from .dcc_episode import DCCEpisode, actual_delivery
 from .model_factory import EpisodeModelFactory, make_openai_model_builder
 from .rewards import EpisodeOutcome, RewardResult
 
@@ -147,6 +149,7 @@ async def _finish_policy_failure(
     base_sample: Any,
     episode_id: str,
     termination: str,
+    dcc: DCCEpisode | None = None,
 ) -> list[Any]:
     samples = await factory.finish(
         base_sample=base_sample,
@@ -159,6 +162,9 @@ async def _finish_policy_failure(
     )
     if not samples:
         raise RuntimeError(f"StackPlanner {termination} episode produced no actor trajectory")
+    if dcc is not None:
+        dcc.attach(samples, policy=factory.model_version, reward=0.0, delivery="", delivery_path=None,
+                   termination=termination)
     return samples
 
 
@@ -169,6 +175,8 @@ def _reward_result(
     prompt: str,
     state: Mapping[str, Any],
     sample: Any,
+    final_answer: str | None = None,
+    events: tuple[dict[str, Any], ...] = (),
 ) -> RewardResult:
     reward_function = _load_function(config.reward_function)
     metadata = getattr(sample, "metadata", None)
@@ -177,10 +185,11 @@ def _reward_result(
         EpisodeOutcome(
             episode_id=episode_id,
             prompt=prompt,
-            final_answer=_final_answer(state),
+            final_answer=_final_answer(state) if final_answer is None else final_answer,
             label=getattr(sample, "label", None),
             status="completed",
             artifacts=_artifacts(state),
+            events=events,
             verifier=verifier,
         ),
         config.reward_config,
@@ -210,9 +219,144 @@ def _app_config(config: TrainingConfig):
     app_config = AppConfig.from_file(path)
     if not app_config.models:
         raise ValueError("StackPlanner training config must contain at least one model")
-    # The injected actor/frozen models perform every policy call. The config
-    # model remains the schema/tool-capability source and must be resolvable.
+    # Keep DCC model calls inside the active episode policy. StackPlanner's
+    # explicit sp_summarize action remains available to Central.
+    if config.dcc_merge != "off":
+        app_config = app_config.model_copy(update={
+            "summarization": app_config.summarization.model_copy(update={"enabled": False}),
+            "title": app_config.title.model_copy(update={"model_name": None}),
+        })
     return app_config
+
+
+async def _invoke_stackplanner(
+    config: TrainingConfig,
+    app_config: Any,
+    *,
+    episode_id: str,
+    thread_id: str,
+    prompt: str,
+    model_factory: Callable[..., Any],
+    dcc: DCCEpisode | None,
+    search_failures: list[dict[str, str]],
+) -> Mapping[str, Any]:
+    from deerflow.community.search_r1.tools import SEARCH_R1_FAILURES
+    from deerflow.sp.runtime import make_sp_agent
+    from langchain_core.messages import HumanMessage
+
+    uploads, trace_config = {}, {}
+    if dcc is not None:
+        uploads = await asyncio.to_thread(dcc.stage_uploads, thread_id)
+        trace_config = {"sp_training_trace_observer": dcc.observe}
+    context = {"episode_id": episode_id, "thread_id": thread_id, "run_id": _runtime_id("run", episode_id)}
+    runtime_config = {
+        "configurable": {
+            **context,
+            "model_name": app_config.models[0].name,
+            "max_concurrent_subagents": config.max_parallel_delegates,
+            "sp_max_loop_iterations": config.max_iterations,
+            "sp_training_model_factory": model_factory,
+            "sp_training_force_initial_delegate": config.training_force_initial_delegate,
+            **trace_config,
+        },
+        "context": context,
+    }
+    search_failure_token = SEARCH_R1_FAILURES.set(search_failures)
+    try:
+        graph = make_sp_agent(runtime_config, app_config=app_config)
+        state = await asyncio.wait_for(
+            graph.ainvoke(
+                {"messages": [HumanMessage(content=prompt, id=f"user-{episode_id}", additional_kwargs=uploads)]},
+                config={"configurable": {"thread_id": thread_id}, "recursion_limit": max(100, config.max_iterations * 8)},
+                context=context,
+            ),
+            timeout=config.episode_timeout_seconds,
+        )
+    finally:
+        SEARCH_R1_FAILURES.reset(search_failure_token)
+    if dcc is not None:
+        from deerflow.sp.training_trace import record_central_scope_end
+
+        record_central_scope_end(dcc.observe, state)
+    if search_failures:
+        raise RuntimeError(f"search infrastructure failure: {search_failures[:3]}")
+    return state
+
+
+async def _dcc_reward_result(
+    config: TrainingConfig,
+    dcc: DCCEpisode,
+    *,
+    state: Mapping[str, Any],
+    sample: Any,
+    delivery: str,
+) -> RewardResult:
+    if dcc.bundle is not None and config.reward_function.replace(":", ".") == (
+        "slime_plugins.stackplanner.rewards.deterministic_reward"
+    ):
+        result = await asyncio.to_thread(dcc.score, delivery, config.reward_config)
+    else:
+        result = await asyncio.to_thread(
+            _reward_result, config, episode_id=dcc.id, prompt=dcc.prompt, state=state,
+            sample=sample, final_answer=delivery, events=dcc.snapshot(),
+        )
+    if not result.infrastructure_failure and (not math.isfinite(result.value) or not 0 <= result.value <= 1):
+        raise ValueError("DCC terminal score must be finite and in [0, 1]")
+    return result
+
+
+async def generate_strong_episode(
+    args: Any, base_sample: Any, *, episode_id: str, config: TrainingConfig | None = None,
+) -> dict[str, Any]:
+    """Collect one strong reference trajectory without opening a Slime actor session."""
+    del args
+    config = config if config is not None else _load_training_config()
+    prompt = _prompt_text(base_sample, training_prefix=config.training_prompt_prefix)
+    dcc = await asyncio.to_thread(DCCEpisode, config, base_sample, prompt, episode_id)
+    thread_id = _runtime_id("thread", episode_id)
+    builder = make_openai_model_builder(
+        base_url=config.dcc_strong_base_url,
+        model=config.dcc_strong_model,
+        context_window=config.max_context_tokens,
+        api_key_env=config.dcc_strong_api_key_env or None,
+        model_kwargs={**_model_kwargs(config), "temperature": config.dcc_strong_temperature},
+    )
+
+    def strong_model_factory(*, role: str, model_name: str, **_: Any) -> Any:
+        return builder(role=role, requested_model=model_name, session_id=None)
+
+    search_failures: list[dict[str, str]] = []
+    try:
+        state = await _invoke_stackplanner(
+            config, _app_config(config), episode_id=episode_id, thread_id=thread_id,
+            prompt=dcc.prompt, model_factory=strong_model_factory, dcc=dcc, search_failures=search_failures,
+        )
+    except Exception as exc:
+        termination = _exception_policy_termination(exc)
+        last_model_event = next((event for event in reversed(dcc.snapshot()) if event.get("scope") == "central"
+                                 and event.get("kind") in {"model_response", "model_error"}), {})
+        if not search_failures and last_model_event.get("context_overflow"):
+            return dcc.manifest(policy=config.dcc_strong_model, reward=None, delivery="", delivery_path=None,
+                                termination="context_overflow", posterior_reference=True)
+        if termination is None or search_failures:
+            raise
+    else:
+        termination = _policy_termination(state)
+        if termination is None:
+            delivery, delivery_path = await asyncio.to_thread(actual_delivery, state, thread_id, _final_answer(state))
+            reward = await _dcc_reward_result(
+                config, dcc, state=state, sample=base_sample, delivery=delivery,
+            )
+            if reward.infrastructure_failure:
+                raise RuntimeError(reward.detail or "strong DCC verifier infrastructure failure")
+            return dcc.manifest(
+                policy=config.dcc_strong_model, reward=reward.value, delivery=delivery,
+                delivery_path=delivery_path, termination="completed", posterior_reference=True,
+            )
+    return dcc.manifest(
+        policy=config.dcc_strong_model, reward=0.0, delivery="", delivery_path=None,
+        termination=termination, posterior_reference=True,
+    )
 
 
 @dataclasses.dataclass(slots=True)
@@ -273,7 +417,10 @@ async def _abort_factory(factory: EpisodeModelFactory | None, *, episode_id: str
         logger.exception("StackPlanner episode %s could not abort its actor trajectories", episode_id)
 
 
-def _aborted_sample(sample: Any, *, episode_id: str, reason: str) -> list[Any]:
+def _aborted_sample(
+    sample: Any, *, episode_id: str, reason: str, dcc_capability: bool = False,
+    dcc: DCCEpisode | None = None, policy: str = "", delivery: str = "", delivery_path: str | None = None,
+) -> list[Any]:
     from slime.utils.types import Sample
 
     sample.tokens = [0, 0]
@@ -281,6 +428,8 @@ def _aborted_sample(sample: Any, *, episode_id: str, reason: str) -> list[Any]:
     sample.response_length = 1
     sample.loss_mask = [0]
     sample.rollout_log_probs = [0.0]
+    if dcc_capability:
+        sample.train_metadata = {"capability_labels": [None]}
     sample.reward = 0.0
     sample.remove_sample = True
     sample.rollout_id = _rollout_id(sample, episode_id)
@@ -294,6 +443,9 @@ def _aborted_sample(sample: Any, *, episode_id: str, reason: str) -> list[Any]:
             "retryable": True,
         },
     }
+    if dcc is not None and dcc.snapshot():
+        dcc.attach([sample], policy=policy, reward=None, delivery=delivery, delivery_path=delivery_path,
+                   termination="infrastructure_failure")
     return [sample]
 
 
@@ -325,24 +477,30 @@ async def generate(
     # dots or other characters that StackPlanner deliberately rejects in
     # filesystem-backed thread IDs. The digest preserves stable isolation.
     thread_id = _runtime_id("thread", episode_id)
-    run_id = _runtime_id("run", episode_id)
     factory: EpisodeModelFactory | None = None
+    dcc: DCCEpisode | None = None
     search_failures: list[dict[str, str]] = []
-    search_failure_token = None
     try:
-        from deerflow.community.search_r1.tools import SEARCH_R1_FAILURES
+        from deerflow.sp.runtime import SP_SUBAGENT_REGISTRY_NAMES
 
-        search_failure_token = SEARCH_R1_FAILURES.set(search_failures)
         service = _adapter_service(args, config)
         app_config = _app_config(config)
-        from deerflow.sp.runtime import SP_SUBAGENT_REGISTRY_NAMES, make_sp_agent
-        from langchain_core.messages import HumanMessage
+        if config.dcc_merge != "off":
+            dcc = await asyncio.to_thread(
+                DCCEpisode, config, base_sample, prompt_text, episode_id, require_shared_context=not evaluation,
+            )
+            prompt_text = dcc.prompt
 
         actor_endpoint = f"http://{config.adapter_host}:{service.app_handle.port}/v1"
+        actor_kwargs = _model_kwargs(config, evaluation=evaluation)
+        if dcc is not None:
+            actor_kwargs["custom_get_token_ids"] = lambda text: service.adapter.tokenizer.encode(text, add_special_tokens=False)
         actor_builder = make_openai_model_builder(
             base_url=actor_endpoint,
             model=config.actor_model_name,
-            model_kwargs=_model_kwargs(config, evaluation=evaluation),
+            model_kwargs=actor_kwargs,
+            trace_decisions=dcc is not None,
+            context_window=config.max_context_tokens if dcc is not None else None,
         )
         frozen_builder = make_openai_model_builder(
             base_url=config.frozen_base_url,
@@ -350,6 +508,7 @@ async def generate(
             api_key_env=config.frozen_api_key_env or None,
             model_kwargs=_model_kwargs(config, evaluation=evaluation),
             recover_qwen_tool_calls=True,
+            context_window=config.max_context_tokens if dcc is not None else None,
         )
         factory = EpisodeModelFactory(
             config=config,
@@ -359,54 +518,12 @@ async def generate(
             actor_model_builder=actor_builder,
             frozen_model_builder=frozen_builder,
             model_version=str(args.hf_checkpoint),
+            trace_observer=dcc.observe if dcc is not None else None,
         )
-        runtime_config = {
-            "configurable": {
-                "model_name": app_config.models[0].name,
-                "episode_id": episode_id,
-                "thread_id": thread_id,
-                "run_id": run_id,
-                "max_concurrent_subagents": config.max_parallel_delegates,
-                "sp_max_loop_iterations": config.max_iterations,
-                "sp_training_model_factory": factory,
-                "sp_training_force_initial_delegate": config.training_force_initial_delegate,
-            },
-            "context": {
-                "episode_id": episode_id,
-                "thread_id": thread_id,
-                "run_id": run_id,
-            },
-        }
-        graph = make_sp_agent(runtime_config, app_config=app_config)
-        state = await asyncio.wait_for(
-            graph.ainvoke(
-                {
-                    "messages": [
-                        HumanMessage(
-                            content=prompt_text,
-                            id=f"user-{episode_id}",
-                        )
-                    ]
-                },
-                config={
-                    "configurable": {
-                        "thread_id": thread_id,
-                    },
-                    "recursion_limit": max(
-                        100,
-                        config.max_iterations * 8,
-                    ),
-                },
-                context={
-                    "episode_id": episode_id,
-                    "thread_id": thread_id,
-                    "run_id": run_id,
-                },
-            ),
-            timeout=config.episode_timeout_seconds,
+        state = await _invoke_stackplanner(
+            config, app_config, episode_id=episode_id, thread_id=thread_id,
+            prompt=prompt_text, model_factory=factory, dcc=dcc, search_failures=search_failures,
         )
-        if search_failures:
-            raise RuntimeError(f"search infrastructure failure: {search_failures[:3]}")
         policy_termination = _policy_termination(state)
         if policy_termination is not None:
             return await _finish_policy_failure(
@@ -414,20 +531,24 @@ async def generate(
                 base_sample=base_sample,
                 episode_id=episode_id,
                 termination=policy_termination,
+                dcc=dcc,
             )
-        reward = _reward_result(
-            config,
-            episode_id=episode_id,
-            prompt=prompt_text,
-            state=state,
-            sample=base_sample,
-        )
+        delivery, delivery_path = "", None
+        if dcc is None:
+            reward = _reward_result(config, episode_id=episode_id, prompt=prompt_text, state=state, sample=base_sample)
+        else:
+            delivery, delivery_path = await asyncio.to_thread(actual_delivery, state, thread_id, _final_answer(state))
+            reward = await _dcc_reward_result(
+                config, dcc, state=state, sample=base_sample, delivery=delivery,
+            )
         if reward.infrastructure_failure:
             await _abort_factory(factory, episode_id=episode_id)
             return _aborted_sample(
                 base_sample,
                 episode_id=episode_id,
                 reason=reward.detail or "verifier-infrastructure",
+                dcc_capability=config.dcc_merge != "off" and config.capability_decoupling,
+                dcc=dcc, policy=factory.model_version, delivery=delivery, delivery_path=delivery_path,
             )
         samples = await factory.finish(
             base_sample=base_sample,
@@ -439,6 +560,9 @@ async def generate(
         )
         if not samples:
             raise RuntimeError("StackPlanner episode produced no actor trajectory")
+        if dcc is not None:
+            dcc.attach(samples, policy=factory.model_version, reward=reward.value, delivery=delivery,
+                       delivery_path=delivery_path, termination="completed")
         return samples
     except asyncio.CancelledError:
         await _abort_factory(factory, episode_id=episode_id)
@@ -452,6 +576,7 @@ async def generate(
                     base_sample=base_sample,
                     episode_id=episode_id,
                     termination=policy_termination,
+                    dcc=dcc,
                 )
             except asyncio.CancelledError:
                 await _abort_factory(factory, episode_id=episode_id)
@@ -468,10 +593,9 @@ async def generate(
             base_sample,
             episode_id=episode_id,
             reason=f"search-infrastructure:{search_failures[:3]}" if search_failures else f"{type(exc).__name__}:{str(exc)[:160]}",
+            dcc_capability=config.dcc_merge != "off" and config.capability_decoupling,
+            dcc=dcc, policy=str(args.hf_checkpoint),
         )
     except BaseException:
         await _abort_factory(factory, episode_id=episode_id)
         raise
-    finally:
-        if search_failure_token is not None:
-            SEARCH_R1_FAILURES.reset(search_failure_token)

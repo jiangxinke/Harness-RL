@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     # `from deerflow.subagents import SubagentExecutor`, which re-enters this
     # still-initializing package. Type-only here keeps the annotation precise.
     from deerflow.tools.builtins.tool_search import DeferredToolSetup
+    from deerflow.sp.training_trace import SPTrainingTraceScope
 
 logger = logging.getLogger(__name__)
 
@@ -363,6 +364,7 @@ class SubagentExecutor:
         parent_abort_event: Any | None = None,
         model: Any | None = None,
         model_factory: Callable[[], Any] | None = None,
+        training_trace: "SPTrainingTraceScope | None" = None,
     ):
         """Initialize the executor.
 
@@ -416,6 +418,8 @@ class SubagentExecutor:
                 invoked inside the subagent execution loop, which keeps async
                 clients owned by injected training models on the loop where
                 they are used. Mutually exclusive with ``model``.
+            training_trace: Optional observation of sampled decisions and actual
+                tool receipts for the StackPlanner training adapter.
         """
         self.config = config
         self.app_config = app_config
@@ -454,6 +458,7 @@ class SubagentExecutor:
             raise ValueError("provide model or model_factory, not both")
         self.model = model
         self.model_factory = model_factory
+        self.training_trace = training_trace
         self._active_platform_skill_secrets: dict[str, str] = {}
 
         self._base_tools = _filter_tools(
@@ -518,6 +523,10 @@ class SubagentExecutor:
         # a list (not ``next(...)``) so every guard is checked and a later one
         # is picked up automatically.
         self._stop_reason_middlewares = [m for m in middlewares if hasattr(m, "consume_stop_reason")]
+        if self.training_trace is not None:
+            from deerflow.sp.training_trace import SPTrainingModelTrace, SPTrainingToolTrace
+
+            middlewares = [SPTrainingToolTrace(self.training_trace), *middlewares, SPTrainingModelTrace(self.training_trace)]
 
         # system_prompt is included in initial state messages (see _build_initial_state)
         # to avoid multiple SystemMessages which some LLM APIs don't support.
@@ -752,6 +761,7 @@ class SubagentExecutor:
         processed_message_count = 0
 
         collector: SubagentTokenCollector | None = None
+        final_state = None
         try:
             state, final_tools, deferred_setup = await self._build_initial_state(task)
             agent = self._create_agent(final_tools, deferred_setup=deferred_setup)
@@ -830,8 +840,6 @@ class SubagentExecutor:
 
             # Use stream instead of invoke to get real-time updates
             # This allows us to collect AI messages as they are generated
-            final_state = None
-
             # Pre-check: bail out immediately if already cancelled before streaming starts
             if result.cancel_event.is_set() or self._parent_aborted():
                 logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} cancelled before streaming")
@@ -843,6 +851,7 @@ class SubagentExecutor:
                 return result
 
             async for chunk in agent.astream(state, config=run_config, context=context, stream_mode="values"):  # type: ignore[arg-type]
+                final_state = chunk
                 # Cooperative cancellation: check if parent requested stop.
                 # Note: cancellation is only detected at astream iteration boundaries,
                 # so long-running tool calls within a single iteration will not be
@@ -855,8 +864,6 @@ class SubagentExecutor:
                         token_usage_records=collector.snapshot_records(),
                     )
                     return result
-
-                final_state = chunk
 
                 # Capture every step message (assistant turns AND tool outputs)
                 # appended since the last chunk. A single super-step can append
@@ -944,6 +951,9 @@ class SubagentExecutor:
                 error=str(e),
                 token_usage_records=collector.snapshot_records() if collector is not None else None,
             )
+        finally:
+            if self.training_trace is not None:
+                self.training_trace.finish(final_state, status=result.status.value, stop_reason=result.stop_reason)
 
         return result
 

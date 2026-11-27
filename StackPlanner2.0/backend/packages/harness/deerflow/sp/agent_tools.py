@@ -222,7 +222,7 @@ def sp_delegate(
     Args:
         target_agent: Specialist role to invoke. Use reporter for report,
             Markdown-document, or prose synthesis; use researcher for read-only
-            external HTTP/API retrieval; use coder only for code, local
+            document research or external HTTP/API retrieval; use coder only for code, local
             shell/data processing, or executable/generated-file work.
         task: Concrete delegated task.
         reason: Why delegation is needed.
@@ -1513,6 +1513,8 @@ class SPControlActionMiddleware(AgentMiddleware[AgentState]):
                     "stop_reason": stop_reason,
                 }
             )
+            if observation is not None and observation.metadata.get("dcc_handoff"):
+                content_payload["dcc_handoff"] = observation.metadata["dcc_handoff"]
             additional_kwargs.update(
                 make_subagent_additional_kwargs(
                     "completed" if delegate_succeeded else "failed",

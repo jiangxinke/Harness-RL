@@ -101,6 +101,18 @@ class TrainingConfig:
     fully_async: bool = False
     reward_function: str = "slime_plugins.stackplanner.rewards:deterministic_reward"
     reward_config: dict[str, Any] = dataclasses.field(default_factory=dict)
+    dcc_merge: str = "off"
+    dcc_benchmark_bundle: str = ""
+    dcc_success_threshold: float = 1.0
+    dcc_strong_model: str = ""
+    dcc_strong_base_url: str = ""
+    dcc_strong_api_key_env: str = ""
+    dcc_strong_rollouts: int = 2
+    dcc_strong_concurrency: int = 4
+    dcc_strong_temperature: float = 0.2
+    dcc_distance_alpha: float | None = None
+    dcc_distance_threshold: float | None = None
+    dcc_loss_token_budget: int | None = None
     infrastructure_failure_policy: str = "remove"
     role_overrides: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     input_key: str = "prompt"
@@ -179,6 +191,10 @@ class TrainingConfig:
             raise ValueError("run_id must not be empty")
         if self.train_steps < 1:
             raise ValueError("train_steps must be positive")
+        if self.dcc_merge not in {"off", "exact", "distance"}:
+            raise ValueError("dcc_merge must be off, exact, or distance")
+        if self.dcc_merge != "off":
+            self._validate_dcc()
         if not isinstance(self.ole_enabled, bool):
             raise ValueError("ole_enabled must be a boolean")
         for name in ("ole_threshold_percent", "ole_k", "ole_init_threshold"):
@@ -258,6 +274,61 @@ class TrainingConfig:
             from .capability.contracts import require_capability_runtime
 
             require_capability_runtime(self)
+
+    def _validate_dcc(self) -> None:
+        if self.mode is not TrainingMode.CENTRAL_ONLY:
+            raise ValueError("DCC is supported with central-only training (experiment A or C)")
+        if self.algorithm != "grpo" or self.custom_generate_function != "slime_plugins.stackplanner.generate.generate":
+            raise ValueError("DCC requires GRPO and the production StackPlanner generator")
+        if self.clip_epsilon != 0.2:
+            raise ValueError("DCC uses the proposal's clipping epsilon of 0.2")
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError("DCC requires a positive sampling temperature")
+        if min(self.max_iterations, self.max_response_tokens) < 1 or (self.dcc_loss_token_budget is not None
+                and (type(self.dcc_loss_token_budget) is not int or self.dcc_loss_token_budget < 1)):
+            raise ValueError("DCC requires a positive fixed response-token budget")
+        if not self.train_only and not self.dcc_benchmark_bundle and self.reward_function in {
+            "slime_plugins.stackplanner.rewards:deterministic_reward",
+            "slime_plugins.stackplanner.rewards.deterministic_reward",
+        }:
+            raise ValueError("DCC requires dcc_benchmark_bundle or an explicit DCC terminal reward function")
+        threshold = self.dcc_success_threshold
+        if type(threshold) not in {int, float} or not 0 < threshold <= 1:
+            raise ValueError("dcc_success_threshold must be in (0, 1]")
+        if (not isinstance(self.dcc_strong_model, str) or not isinstance(self.dcc_strong_base_url, str)
+                or bool(self.dcc_strong_model.strip()) != bool(self.dcc_strong_base_url.strip())):
+            raise ValueError("DCC strong bootstrap requires both dcc_strong_model and dcc_strong_base_url")
+        if not (self.train_only or self.resume_from or self.dcc_strong_model.strip()):
+            raise ValueError("A new DCC training run requires a strong-model bootstrap endpoint")
+        if self.dcc_strong_api_key_env and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", self.dcc_strong_api_key_env):
+            raise ValueError("dcc_strong_api_key_env must name an environment variable")
+        if any(type(value) is not int or value < 1 for value in (self.dcc_strong_rollouts, self.dcc_strong_concurrency)):
+            raise ValueError("DCC strong rollout count and concurrency must be positive integers")
+        temperature = self.dcc_strong_temperature
+        if type(temperature) not in {float, int} or not math.isfinite(temperature) or temperature < 0:
+            raise ValueError("dcc_strong_temperature must be finite and nonnegative")
+        if self.dcc_merge == "distance":
+            alpha, distance = self.dcc_distance_alpha, self.dcc_distance_threshold
+            if type(alpha) not in {int, float} or not 0 < alpha < 1:
+                raise ValueError("DCC distance merge requires dcc_distance_alpha in (0, 1)")
+            if type(distance) not in {int, float} or not 0 <= distance <= 1:
+                raise ValueError("DCC distance merge requires dcc_distance_threshold in [0, 1]")
+        owned = {
+            "--advantage-estimator", "--custom-advantage-function-path", "--custom-reward-post-process-path",
+            "--custom-convert-samples-to-train-data-path", "--rollout-function-path", "--normalize-advantages",
+            "--rollout-temperature", "--rollout-top-p", "--eps-clip", "--eps-clip-high", "--eps-clip-c",
+            "--disable-compute-advantages-and-returns", "--loss-type", "--reward-key", "--group-rm",
+            "--calculate-per-token-loss", "--custom-pg-loss-reducer-function-path", "--use-opd",
+        }
+        conflicts = [arg for arg in self.extra_slime_args if arg.split("=", 1)[0] in owned]
+        if conflicts:
+            raise ValueError(f"DCC owns these Slime options: {', '.join(conflicts)}")
+
+    @property
+    def dataset_label_key(self) -> str:
+        if self.dcc_merge != "off" and self.dcc_benchmark_bundle and self.label_key == "label":
+            return "id"
+        return self.label_key
 
     def as_dict(self) -> dict[str, Any]:
         raw = dataclasses.asdict(self)

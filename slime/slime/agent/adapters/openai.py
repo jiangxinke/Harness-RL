@@ -18,19 +18,23 @@ import json
 import logging
 import secrets
 import time
+from dataclasses import replace
 from typing import Any
 
 from aiohttp import web
 
 from slime.agent.adapters.common import (
+    STACKPLANNER_TRACE_OBSERVER_KEY,
     BaseAdapter,
     Reply,
+    Session,
     flatten_content,
     manager_finish_reason,
     sid_from_bearer,
     sid_from_body,
 )
 from slime.agent.parsing import ParsedModelOutput
+from slime.agent.trajectory import TurnRecord
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +69,31 @@ class OpenAIAdapter(BaseAdapter):
             finish_reason=manager_finish_reason(parsed.tool_uses, raw_finish),
             wire=(wire_message, wire_finish),
         )
+
+    def _annotate_served_turn(
+        self, request: web.Request, session: Session, parsed: ParsedModelOutput, turn: TurnRecord
+    ) -> TurnRecord:
+        observer = session.annotation_context.get(STACKPLANNER_TRACE_OBSERVER_KEY)
+        decision_id = request.headers.get("X-StackPlanner-Decision-Id")
+        if not callable(observer) or not decision_id:
+            return turn
+        # The public portion of mixed text/tool turns is omitted on the wire
+        # but belongs to the original sampled decision. The per-token ID follows
+        # the same append, re-alignment and split path as the behavior logprobs.
+        observer(
+            {
+                "kind": "sampled_response",
+                "decision_id": decision_id,
+                "role": session.annotation_context.get("role"),
+                "public_text": parsed.text,
+                "finish_reason": turn.finish_reason,
+                "ill_formed": parsed.ill_formed,
+                "prompt_ids": list(turn.prompt_ids),
+                "output_ids": list(turn.output_ids),
+                "output_log_probs": list(turn.output_log_probs),
+            }
+        )
+        return replace(turn, output_token_metadata={**turn.output_token_metadata, "decision_id": [decision_id] * len(turn.output_ids)})
 
     async def _respond(self, request, body, reply, in_tok, out_tok, stream) -> web.StreamResponse:
         wire_message, wire_finish = reply.wire

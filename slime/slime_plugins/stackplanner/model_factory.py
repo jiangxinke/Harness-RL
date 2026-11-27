@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from .config import TrainingConfig
-from .routing import Backend, RoleRoute, RoleRouter
+from .routing import Backend, RoleRoute, training_routes
 from .sessions import SessionKey, SessionManager
 from .trajectory import annotate_episode_samples
 
@@ -95,6 +95,8 @@ def make_openai_model_builder(
     default_headers: Mapping[str, str] | None = None,
     model_kwargs: Mapping[str, Any] | None = None,
     recover_qwen_tool_calls: bool = False,
+    trace_decisions: bool = False,
+    context_window: int | None = None,
 ) -> ModelBuilder:
     """Create a lazy LangChain OpenAI-compatible model builder.
 
@@ -151,7 +153,11 @@ def make_openai_model_builder(
             base_url=base_url,
             api_key=resolved_key,
             default_headers=dict(default_headers or {}),
-            metadata={"stackplanner_role": role},
+            metadata={
+                "stackplanner_role": role,
+                **({"stackplanner_actor": True} if trace_decisions and session_id else {}),
+                **({"sp_context_window": context_window} if context_window else {}),
+            },
             **kwargs,
         )
 
@@ -171,6 +177,7 @@ class EpisodeModelFactory:
         actor_model_builder: ModelBuilder,
         frozen_model_builder: ModelBuilder,
         model_version: str,
+        trace_observer: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.config = config
         self.episode_id = episode_id
@@ -178,7 +185,8 @@ class EpisodeModelFactory:
         self.actor_model_builder = actor_model_builder
         self.frozen_model_builder = frozen_model_builder
         self.model_version = model_version
-        self.router = RoleRouter(config.mode, policy_roles, config.role_overrides)
+        self.trace_observer = trace_observer
+        self.router = training_routes(config, policy_roles)
         self.sessions = SessionManager(episode_id)
         self._actor_sessions: dict[str, ActorSession] = {}
         self._attempts: dict[tuple[str, str, str, int], int] = {}
@@ -288,6 +296,7 @@ class EpisodeModelFactory:
                         "action_id": action_id,
                         "task_id": task_id,
                         "continuation_attempt": continuation,
+                        **({"stackplanner_trace_observer": self.trace_observer} if self.trace_observer else {}),
                     },
                 )
             except BaseException:

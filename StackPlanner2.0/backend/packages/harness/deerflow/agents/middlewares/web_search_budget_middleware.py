@@ -87,6 +87,26 @@ def _completed_searches(messages: list[Any]) -> list[tuple[str, ToolMessage]]:
     return completed
 
 
+def _consecutive_search_failures(completed: list[tuple[str, ToolMessage]]) -> int:
+    count = 0
+    for _, receipt in reversed(completed):
+        if not _is_failed_search(receipt):
+            break
+        count += 1
+    return count
+
+
+def web_search_limits(messages: list[Any]) -> dict[str, Any]:
+    """Execution conditions enforced by the per-user-turn search guard."""
+    completed = _completed_searches(messages)
+    return {
+        "remaining_searches": max(0, MAX_WEB_SEARCHES_PER_TURN - len(completed)),
+        "remaining_consecutive_failures": max(0, MAX_CONSECUTIVE_WEB_SEARCH_FAILURES - _consecutive_search_failures(completed)),
+        "max_parallel_searches": MAX_PARALLEL_WEB_SEARCHES,
+        "cached_queries": sorted({query for query, receipt in completed if query and not _is_failed_search(receipt)}),
+    }
+
+
 def _current_parallel_searches(messages: list[Any]) -> list[tuple[str, str]]:
     for message in reversed(messages):
         if not isinstance(message, AIMessage):
@@ -160,12 +180,7 @@ class WebSearchBudgetMiddleware(AgentMiddleware):
                     },
                 )
 
-        consecutive_failures = 0
-        for _, previous in reversed(completed):
-            if not _is_failed_search(previous):
-                break
-            consecutive_failures += 1
-        if consecutive_failures >= MAX_CONSECUTIVE_WEB_SEARCH_FAILURES:
+        if _consecutive_search_failures(completed) >= MAX_CONSECUTIVE_WEB_SEARCH_FAILURES:
             return _guard_message(
                 request,
                 code="WEB_SEARCH_ATTEMPTS_EXHAUSTED",

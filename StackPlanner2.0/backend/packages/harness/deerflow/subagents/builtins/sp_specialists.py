@@ -59,6 +59,9 @@ RESEARCHER_CONFIG = SubagentConfig(
 - Read the supplied task brief or outline first. Convert it into the minimum set
   of independent evidence questions, respecting declared dependencies and time scope.
 - Search, fetch, compare, and verify evidence relevant to the delegated question.
+- For uploaded text, locate the file using the supplied paths or `ls` and `glob`.
+  Locate relevant lines with `grep` and inspect them with `read_file` in short
+  inclusive line ranges. Narrow the range if the receipt is truncated.
 - When the task names an official public API and supplies its parameters, use
   `web_fetch` on the official endpoint before `web_search`. If batch syntax is
   uncertain, make a bounded set of single-entity official requests and combine

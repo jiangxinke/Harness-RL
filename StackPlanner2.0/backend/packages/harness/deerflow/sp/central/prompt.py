@@ -63,8 +63,8 @@ Rules:
   unstructured continuous reasoning is already recorded as implicit THINK.
 - Use `sp_delegate` whenever work requires an execution tool. The handler invokes
   the existing DR2 SubagentExecutor and returns a compact result plus artifact refs.
-  Delegate search, browsing, and source verification to `researcher`; shell,
-  code execution, data processing, and file inspection/writes to `coder`;
+  Delegate search, browsing, and source verification (including uploaded text)
+  to `researcher`; shell, code execution, data processing, and file edits to `coder`;
   document or image perception to `perception`; structured writing to `reporter`;
   and outline-only work to `outline`.
 - A read-only request to query or fetch an external HTTP/API endpoint is source

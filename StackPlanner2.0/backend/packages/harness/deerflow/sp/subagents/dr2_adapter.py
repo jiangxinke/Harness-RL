@@ -94,6 +94,72 @@ def _compact_result(value: Any, *, max_chars: int = DEFAULT_RESULT_SUMMARY_MAX_C
     return f"{text[: max_chars - len(suffix)]}{suffix}"
 
 
+def _research_handoff(summary, artifact, messages):
+    """Pack whole source references before prose in the bounded Central receipt."""
+    rows = []
+    for body in (summary, artifact):
+        if not isinstance(body, str):
+            continue
+        for block in re.findall(r"<dcc_evidence>(.*?)</dcc_evidence>", body, re.S):
+            try:
+                entries = json.loads(block)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(entries, list):
+                rows.extend(entries)
+
+    # If the researcher omitted citations, retain a short excerpt of each
+    # line range it actually selected. Full tool logs stay in the child scope.
+    if not rows:
+        reads = {}
+        for message in messages or ():
+            if not isinstance(message, Mapping):
+                continue
+            if message.get("type") == "ai":
+                for call in message.get("tool_calls") or ():
+                    if isinstance(call, Mapping) and call.get("name") == "read_file":
+                        reads[call.get("id")] = call.get("args") or {}
+            args = reads.get(message.get("tool_call_id"))
+            if message.get("type") != "tool" or not isinstance(args, Mapping) or message.get("status") == "error":
+                continue
+            body = _message_text(message.get("content"))
+            start, end = args.get("start_line"), args.get("end_line")
+            if type(start) != int or type(end) != int or not 1 <= start <= end or not _tool_result_succeeded(body):
+                continue
+            for offset, line in enumerate(body.splitlines()[:end - start + 1]):
+                if line.strip() and line != "(empty)" and "[truncated:" not in line:
+                    rows.append({"source": args.get("path"), "line": start + offset, "quote": line.strip()})
+                    break
+        rows.reverse()
+
+    kept = []
+    truncated = False
+    for entry in rows:
+        if not isinstance(entry, dict):
+            continue
+        path, line, quote = (entry.get(key) for key in ("source", "line", "quote"))
+        if not isinstance(path, str) or not path.strip() or type(line) != int or line < 1 or not isinstance(quote, str) or not quote.strip():
+            continue
+        row = {"source": path, "line": line, "quote": quote[:160]}
+        if row in kept:
+            continue
+        encoded = json.dumps([*kept, row], ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) <= DEFAULT_RESULT_SUMMARY_MAX_CHARS - 110:
+            kept.append(row)
+        else:
+            truncated = True
+        truncated |= len(quote) > 160
+    if not kept:
+        return _compact_result(summary), "missing"
+    block = "<dcc_evidence>" + json.dumps(kept, ensure_ascii=False, separators=(",", ":")) + "</dcc_evidence>"
+    prose = re.sub(r"<dcc_evidence>.*?</dcc_evidence>", "", str(summary or ""), flags=re.S).strip()
+    body = f"{block} {prose}".strip()
+    if len(body) > DEFAULT_RESULT_SUMMARY_MAX_CHARS:
+        body = body[:DEFAULT_RESULT_SUMMARY_MAX_CHARS - 14] + "...<truncated>"
+        truncated = True
+    return body, "truncated" if truncated else "returned"
+
+
 def _parse_result_payload(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, str):
         return None
@@ -445,6 +511,8 @@ def normalize_dr2_subagent_result(result: Any, *, task: SPSubagentTask | None = 
                     artifact_metadata["evidence_gaps"].append(_UNVERIFIED_EXECUTION_GAP)
 
     normalized_result = _compact_result(summary)
+    if task is not None and task.metadata.get("dcc_file_research"):
+        normalized_result, artifact_metadata["dcc_handoff"] = _research_handoff(summary, artifact_content, ai_messages)
     if is_memory_recaller:
         normalized_result = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) if payload is not None else raw_result
 
@@ -529,9 +597,15 @@ def _merge_research_continuations(
             normalized_gaps.append(failure)
         metadata["evidence_gaps"] = normalized_gaps[:12]
 
+    summary = " | ".join(summaries)
+    if "dcc_handoff" in metadata:
+        summary, status = _research_handoff(summary, None, ())
+        metadata["dcc_handoff"] = "truncated" if any(r.artifact_metadata.get("dcc_handoff") == "truncated" for r in successful) else status
+    else:
+        summary = _compact_result(summary)
     return SPSubagentResult(
         status=base.status,
-        result=_compact_result(" | ".join(summaries)),
+        result=summary,
         error=failed_tail.error if failed_tail is not None else base.error,
         stop_reason=failed_tail.stop_reason if failed_tail is not None else base.stop_reason,
         task_id=results[0].task_id or base.task_id,
