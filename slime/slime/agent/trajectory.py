@@ -40,6 +40,7 @@ class TurnRecord:
     # supervision without decoding/re-tokenizing a completed trajectory.
     output_token_metadata: dict[str, list[Any]] = dataclasses.field(default_factory=dict)
     ill_formed: bool = False
+    weight_version: str | None = None
 
 
 # ===========================================================================

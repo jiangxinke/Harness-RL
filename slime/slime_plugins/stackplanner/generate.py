@@ -222,7 +222,10 @@ def _app_config(config: TrainingConfig):
     # Keep DCC model calls inside the active episode policy. StackPlanner's
     # explicit sp_summarize action remains available to Central.
     if config.dcc_merge != "off":
+        limits = {"max_turns": config.subagent_max_turns, "timeout_seconds": config.subagent_timeout_seconds}
+        subagents = app_config.subagents.model_copy(update={k: v for k, v in limits.items() if v is not None})
         app_config = app_config.model_copy(update={
+            "subagents": subagents,
             "summarization": app_config.summarization.model_copy(update={"enabled": False}),
             "title": app_config.title.model_copy(update={"model_name": None}),
         })
@@ -365,12 +368,14 @@ class _WorkerAdapterService:
     app_handle: Any
 
 
-_SERVICES: dict[tuple[str, int], _WorkerAdapterService] = {}
+_SERVICES: dict[tuple[str, str], _WorkerAdapterService] = {}
 _SERVICES_LOCK = threading.Lock()
 
 
-def _adapter_service(args: Any, config: TrainingConfig) -> _WorkerAdapterService:
-    key = (str(args.sglang_router_ip), int(args.sglang_router_port))
+def _adapter_service(args: Any, config: TrainingConfig, policy=None) -> _WorkerAdapterService:
+    url = policy["sglang_url"].rstrip("/") if policy else f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+    checkpoint = policy["checkpoint"] if policy else args.hf_checkpoint
+    key = (url, checkpoint)
     with _SERVICES_LOCK:
         existing = _SERVICES.get(key)
         if existing is not None:
@@ -380,13 +385,13 @@ def _adapter_service(args: Any, config: TrainingConfig) -> _WorkerAdapterService
         from slime.agent.aiohttp_threaded import FilteredAccessLogger, run_app_in_thread
         from slime.utils.processing_utils import load_tokenizer
 
-        tokenizer = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
+        tokenizer = load_tokenizer(checkpoint, trust_remote_code=True)
         turn_annotator = None
         if config.capability_decoupling:
             turn_annotator = _load_function(config.capability_annotator_function)
         adapter = OpenAIAdapter(
             tokenizer=tokenizer,
-            sglang_url=f"http://{args.sglang_router_ip}:{args.sglang_router_port}",
+            sglang_url=url,
             tool_parser=getattr(args, "sglang_tool_call_parser", None) or None,
             reasoning_parser=getattr(args, "sglang_reasoning_parser", None) or None,
             turn_annotator=turn_annotator,
@@ -394,7 +399,7 @@ def _adapter_service(args: Any, config: TrainingConfig) -> _WorkerAdapterService
         handle = run_app_in_thread(
             adapter.app,
             host=config.adapter_host,
-            port=config.adapter_port,
+            port=0 if policy else config.adapter_port,
             thread_name="stackplanner-openai-adapter",
             runner_kwargs={
                 "handler_cancellation": True,
@@ -510,14 +515,25 @@ async def generate(
             recover_qwen_tool_calls=True,
             context_window=config.max_context_tokens if dcc is not None else None,
         )
+        actor_routes = {}
+        for role, policy in (config.dcc_role_policies.items() if dcc else ()):
+            routed = _adapter_service(args, config, policy)
+            builder = make_openai_model_builder(
+                base_url=f"http://{config.adapter_host}:{routed.app_handle.port}/v1", model=policy["id"],
+                model_kwargs={**actor_kwargs, "custom_get_token_ids": routed.adapter.tokenizer.encode},
+                trace_decisions=True, context_window=config.max_context_tokens,
+            )
+            actor_routes[role] = routed.adapter, builder, policy["id"]
         factory = EpisodeModelFactory(
             config=config,
             episode_id=episode_id,
             policy_roles=set(SP_SUBAGENT_REGISTRY_NAMES),
+            dataset=dcc.context[0] if dcc else "",
+            actor_routes=actor_routes,
             adapter=service.adapter,
             actor_model_builder=actor_builder,
             frozen_model_builder=frozen_builder,
-            model_version=str(args.hf_checkpoint),
+            model_version=config.dcc_actor_policy or str(args.hf_checkpoint),
             trace_observer=dcc.observe if dcc is not None else None,
         )
         state = await _invoke_stackplanner(

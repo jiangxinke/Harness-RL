@@ -177,16 +177,19 @@ class EpisodeModelFactory:
         actor_model_builder: ModelBuilder,
         frozen_model_builder: ModelBuilder,
         model_version: str,
+        dataset: str = "",
+        actor_routes: dict[str, tuple[SlimeAdapter, ModelBuilder, str]] | None = None,
         trace_observer: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.config = config
         self.episode_id = episode_id
+        self.actor_routes = actor_routes or {}
         self.adapter = adapter
         self.actor_model_builder = actor_model_builder
         self.frozen_model_builder = frozen_model_builder
         self.model_version = model_version
         self.trace_observer = trace_observer
-        self.router = training_routes(config, policy_roles)
+        self.router = training_routes(config, policy_roles, dataset)
         self.sessions = SessionManager(episode_id)
         self._actor_sessions: dict[str, ActorSession] = {}
         self._attempts: dict[tuple[str, str, str, int], int] = {}
@@ -249,11 +252,15 @@ class EpisodeModelFactory:
         with self._lock:
             self._actor_sessions[sid] = actor_session
         try:
-            return self.actor_model_builder(session_id=sid, **metadata)
+            _, builder, _ = self._actor_route(role)
+            return builder(session_id=sid, **metadata)
         except BaseException:
             # Keep the session registered so the episode runner's exception
             # path can await abort() and cancel/drop it safely.
             raise
+
+    def _actor_route(self, role):
+        return self.actor_routes.get(role, (self.adapter, self.actor_model_builder, self.model_version))
 
     def _open_actor_session(
         self,
@@ -282,7 +289,8 @@ class EpisodeModelFactory:
                 continuation=continuation,
             )
             try:
-                self.adapter.open_session(
+                adapter, _, policy = self._actor_route(role)
+                adapter.open_session(
                     sid,
                     sampling_defaults={
                         "temperature": self.config.temperature,
@@ -292,6 +300,9 @@ class EpisodeModelFactory:
                     max_context_tokens=self.config.max_context_tokens,
                     annotation_context={
                         "role": role,
+                        "policy_id": policy,
+                        "policy_checkpoint": self.config.dcc_role_policies.get(role, {}).get("checkpoint", self.config.hf_checkpoint),
+                        "trainable": self.router.route(role).trainable,
                         "episode_id": self.episode_id,
                         "action_id": action_id,
                         "task_id": task_id,
@@ -334,7 +345,8 @@ class EpisodeModelFactory:
                 "continuation_attempt": session.key.continuation,
                 "attempt": session.key.attempt,
             }
-            samples = await self.adapter.finish_session(
+            adapter, _, policy = self._actor_route(session.key.role)
+            samples = await adapter.finish_session(
                 session.session_id,
                 base_sample=base_sample,
                 reward=reward,
@@ -349,7 +361,7 @@ class EpisodeModelFactory:
                 role=session.key.role,
                 session_id=session.session_id,
                 mode=self.config.mode.value,
-                model_version=self.model_version,
+                model_version=policy,
                 trainable=session.route.trainable,
                 reward=reward,
                 reward_components=reward_components,
@@ -367,7 +379,7 @@ class EpisodeModelFactory:
         if failed:
             await asyncio.gather(
                 *(
-                    self.adapter.drop_session(
+                    self._actor_route(session.key.role)[0].drop_session(
                         session.session_id,
                         wait_timeout=wait_timeout,
                     )
@@ -391,7 +403,7 @@ class EpisodeModelFactory:
             pending = list(self._actor_sessions.values())
         await asyncio.gather(
             *(
-                self.adapter.drop_session(
+                self._actor_route(session.key.role)[0].drop_session(
                     session.session_id,
                     wait_timeout=wait_timeout,
                 )

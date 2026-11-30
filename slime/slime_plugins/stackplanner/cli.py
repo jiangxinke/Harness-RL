@@ -187,17 +187,28 @@ def build_parser() -> argparse.ArgumentParser:
     add("hardware", "--fully-async", action=argparse.BooleanOptionalAction)
     add("reward", "--reward-function")
     add("reward", "--reward-config", type=_json_object, metavar="JSON")
-    add("reward", "--dcc-merge", choices=["off", "exact", "distance"])
+    add("reward", "--dcc-role-policies", type=_json_object, metavar="JSON")
+    add("reward", "--dcc-actor-policy", help="identity of this worker's training policy")
+    add("reward", "--dcc-actor-version", help="accepted behavior version for policy replay")
+    add("reward", "--dcc-train-roles", nargs="+", metavar="ROLE")
+    add("reward", "--dcc-merge", choices=["off", "exact", "jaccard", "embedding", "judge"])
+    add("reward", "--dcc-credit", choices=["terminal", "local", "conserved"],
+        help="DCC token credit: terminal group advantage (default), terminal plus local advantage, "
+             "or undiscounted return from conserved decision rewards on fully scored trajectories")
     add("reward", "--dcc-benchmark-bundle", help="bundle directory containing public/samples.jsonl and private/gold.jsonl")
     add("reward", "--dcc-success-threshold", type=float)
+    add("reward", "--dcc-strong-episode-ids", nargs="+", metavar="ID")
+    add("reward", "--dcc-strong-traces", nargs="+", metavar="PATH",
+        help="reuse reference episodes from NBA/FinAuditing benchmark run directories or DCC episode JSON[.gz] files")
     add("reward", "--dcc-strong-model", help="model name for the one-time reference rollouts")
     add("reward", "--dcc-strong-base-url", help="OpenAI-compatible reference model endpoint")
     add("reward", "--dcc-strong-api-key-env", help="environment variable holding the reference endpoint credential")
     add("reward", "--dcc-strong-rollouts", type=int, help="reference rollouts per training context")
     add("reward", "--dcc-strong-concurrency", type=int, help="maximum concurrent reference rollouts")
     add("reward", "--dcc-strong-temperature", type=float)
-    add("reward", "--dcc-distance-alpha", type=float)
-    add("reward", "--dcc-distance-threshold", type=float)
+    add("reward", "--dcc-merge-model")
+    add("reward", "--dcc-conclusion-weight", type=float)
+    add("reward", "--dcc-similarity-threshold", type=float)
     add("reward", "--dcc-loss-token-budget", type=int)
     add("reward", "--infrastructure-failure-policy", choices=["remove", "retry", "fail"])
     add("debug", "--dry-run", action=argparse.BooleanOptionalAction)
@@ -495,11 +506,10 @@ def _routing_checks(config: TrainingConfig, router: RoleRouter) -> list[CheckRes
     checks = [CheckResult("Central route", central_ok, str(central))]
     subagents = [route for route in routes if route["role"] != "central"]
     if config.dcc_merge != "off":
-        backend = Backend.ACTOR if config.rollout_only else Backend.FROZEN
-        expected = all(route["backend"] is backend and route["trainable"] is False for route in subagents)
-        complete = config.rollout_only or config.train_only or bool(config.frozen_model and config.frozen_base_url)
-        detail = str(subagents) if complete else "live DCC training requires frozen_model and frozen_base_url for specialists"
-        checks.append(CheckResult("DCC Central-only routes", expected and complete, detail))
+        valid = all(not route["trainable"] or route["backend"] is Backend.ACTOR for route in routes)
+        complete = (config.train_only or not any(route["backend"] is Backend.FROZEN for route in routes)
+                    or bool(config.frozen_model and config.frozen_base_url))
+        checks = [CheckResult("DCC role routes", valid and complete, str(routes))]
     elif config.mode is TrainingMode.CENTRAL_ONLY:
         expected = all(route["backend"] is Backend.FROZEN and route["trainable"] is False for route in subagents)
         complete = bool(config.frozen_model and config.frozen_base_url)
@@ -617,6 +627,7 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
             "--rollout-function-path", "slime_plugins.stackplanner.dcc_training.generate_rollout",
             "--custom-advantage-function-path", "slime_plugins.stackplanner.dcc_training.token_advantages",
             "--custom-pg-loss-reducer-function-path", "slime_plugins.stackplanner.dcc_training.fixed_budget_pg_reducer",
+            "--custom-train-sample-transform-path", "slime_plugins.stackplanner.dcc_training.route_training_samples",
             "--use-rollout-logprobs",
         ))
     if uses_kl_loss and config.kl_coefficient != 0:
@@ -630,8 +641,7 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
     if config.capability_decoupling and not config.capability_probe_bootstrap:
         args.extend(
             (
-                "--custom-train-sample-transform-path",
-                config.capability_loss_function,
+                *(("--custom-train-sample-transform-path", config.capability_loss_function) if config.dcc_merge == "off" else ()),
                 "--custom-megatron-before-train-step-hook-path",
                 config.capability_gradient_router_function,
                 "--custom-megatron-train-batch-hook-path",
@@ -717,7 +727,8 @@ def build_plan(config: TrainingConfig) -> LaunchPlan:
         "SP_TRAINING_RESOLVED_CONFIG": str(config.run_dir / "resolved_config.yaml"),
         "SP_TRAINING_REWARD_FUNCTION": config.reward_function,
         "SP_TRAINING_REWARD_CONFIG": json.dumps(config.reward_config, sort_keys=True),
-        "SP_DCC_STRONG_API_KEY_ENV": config.dcc_strong_api_key_env if config.dcc_merge != "off" else "",
+        "SP_DCC_STRONG_API_KEY_ENV": (config.dcc_strong_api_key_env
+                                      if config.dcc_merge != "off" and not config.dcc_strong_traces else ""),
         "SP_TRAINING_MAX_ITERATIONS": str(config.max_iterations),
         "SP_TRAINING_MAX_PARALLEL_DELEGATES": str(config.max_parallel_delegates),
         "SP_TRAINING_EPISODE_TIMEOUT_SECONDS": str(config.episode_timeout_seconds),

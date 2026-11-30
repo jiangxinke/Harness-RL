@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from slime_plugins.stackplanner.dcc_graph import build_distance_graph, build_exact_graph
+from slime_plugins.stackplanner.dcc_graph import build_graph
 from slime_plugins.stackplanner.dcc_replay import (
     ReplayHistory,
     extend_replay,
@@ -159,7 +159,7 @@ def _delegation_episode(
                 tools=list(next_tools),
                 conditions={
                     "tool_choice": next_tool_choice,
-                    "tool_permissions": "captured",
+                    "tool_permissions": tuple(next_tools),
                     "remaining_graph_steps": 7,
                 },
                 pending_calls=[],
@@ -180,22 +180,23 @@ def test_replay_builds_central_actions_and_preserves_delegate_receipt():
         if event["kind"] == "tool_result" and event["scope"] == "central"
     )
     rollouts, checks = replay_group([episode], reference_only=True)
-    graph = build_exact_graph(rollouts, checks, score=False)
+    graph = build_graph(rollouts, checks, score=False)
 
-    assert len(rollouts) == 1
+    assert {r["role"] for r in rollouts} == {"central", "researcher"}
     assert [edge["decision_id"] for edge in graph["edges"]] == [
         "reference-1-delegate",
         "reference-1-answer",
+        "specialist-read",
     ]
     delegation = graph["edges"][0]
     assert delegation["calls"] == (delegate["call"],)
     assert delegation["visible_receipts"] == delegate["receipts"]
     assert delegation["raw_receipts"] == delegate["receipts"]
-    assert all(edge["actor_lane"] == "central" for edge in graph["edges"])
-    assert all(row["state"]["evidence"] == () for row in graph["occurrences"])
+    assert graph["edges"][-1]["actor_lane"] == "researcher"
+    assert all(set(row["state"]) == {"context", "phase", "facts", "verification", "unknown"} for row in graph["occurrences"])
     assert (
         graph["trajectories"][0]["terminal_occurrence"]
-        == graph["edges"][-1]["target_occurrence"]
+        == graph["edges"][1]["target_occurrence"]
     )
 
 
@@ -203,13 +204,13 @@ def test_replay_preserves_one_unknown_observation_without_central_decisions():
     episode = _episode(_researcher_trace())
 
     rollouts, checks = replay_group([episode], reference_only=True)
-    graph = build_exact_graph(rollouts, checks, score=False)
+    graph = build_graph(rollouts, checks, score=False)
 
-    assert len(rollouts) == len(graph["occurrences"]) == len(graph["nodes"]) == 1
-    assert graph["occurrences"][0]["state"]["unknown"]
-    assert graph["edges"] == []
-    assert graph["trajectories"][0]["terminal_occurrence"] is None
-    assert graph["trajectories"][0]["terminal_score"] == 1.0
+    central, = [r for r in rollouts if r["role"] == "central"]
+    assert len(central["states"]) == 1 and central["states"][0].unknown
+    assert [edge["decision_id"] for edge in graph["edges"]] == ["specialist-read"]
+    assert all(r["terminal_occurrence"] is None for r in graph["trajectories"])
+    assert graph["episode_scores"] == {"reference-1": 1.0}
 
 
 @pytest.mark.parametrize(
@@ -220,36 +221,26 @@ def test_replay_preserves_one_unknown_observation_without_central_decisions():
     ],
     ids=["tool-permissions", "tool-choice"],
 )
-def test_workflow_keeps_different_effective_central_requests_separate(changed_request):
+def test_tool_constraints_stay_on_actions_sharing_a_local_state(changed_request):
     episodes = [
         _delegation_episode("one"),
         _delegation_episode("two", **changed_request),
     ]
     rollouts, checks = replay_group(episodes, reference_only=True)
-    first, second = (rollout["states"] for rollout in rollouts)
+    first, second = (r["states"] for r in rollouts if r["role"] == "central")
 
     assert first[0] == second[0]
-    assert (
-        first[1].phase,
-        first[1].evidence,
-        first[1].facts,
-        first[1].verification,
-    ) == (
-        second[1].phase,
-        second[1].evidence,
-        second[1].facts,
-        second[1].verification,
-    )
-    assert first[1].workflow != second[1].workflow
+    assert first[1] == second[1]
     for graph in (
-        build_exact_graph(rollouts, checks, score=False),
-        build_distance_graph(rollouts, checks, alpha=0.5, threshold=1.0, score=False),
+        build_graph(rollouts, checks, score=False),
+        build_graph(rollouts, checks, merge="jaccard", threshold=1.0, score=False),
     ):
-        edges = graph["edges"]
+        edges = [e for e in graph["edges"] if e["actor_lane"] == "central"]
+        assert edges[1]["conditions"] != edges[3]["conditions"]
         assert edges[0]["source"] == edges[2]["source"]
         assert edges[0]["target"] == edges[1]["source"]
         assert edges[2]["target"] == edges[3]["source"]
-        assert edges[0]["target"] != edges[2]["target"]
+        assert edges[0]["target"] == edges[2]["target"]
 
 
 def _check_with_citation(name, quote, line):
@@ -300,7 +291,7 @@ def test_only_visible_grounded_delegate_quote_can_support_a_central_check(handof
     rollouts, checks = replay_group([episode], reference_only=True)
     before_delegate, after_delegate, terminal = rollouts[0]["states"]
 
-    assert before_delegate.evidence == ()
+    assert before_delegate.facts == ()
     assert bool(rollouts[0]["actions"][0]["visible_receipts"]) is (
         handoff != "raw-only"
     )
@@ -314,27 +305,114 @@ def test_only_visible_grounded_delegate_quote_can_support_a_central_check(handof
             4,
             _HANDOFF_QUOTE,
         )
-        assert after_delegate.evidence == (ref.id,)
-        assert terminal.evidence == (ref.id,)
-        assert terminal.progress == ((check.id, (1, 1, 1, 1)),)
+        assert (check.id, "evidence") in rollouts[0]["event_boundaries"][1]["active_milestones"]
+        assert (check.id, "knowledge") in rollouts[0]["event_boundaries"][2]["active_milestones"]
+        assert all(fact[0] != "check progress" for state in rollouts[0]["states"] for fact in state.facts)
+        assert any(row["evidence"] for row in rollouts[0]["actions"][0]["deliveries"])
+        assert not terminal.verification  # A located quotation is not a verified conclusion.
     else:
         assert checks == ()
-        assert after_delegate.evidence == terminal.evidence == ()
-        assert terminal.knowledge == ()
+        assert not terminal.verification
 
 
-def test_old_central_state_schema_replays_workflow_even_without_new_episodes():
-    fresh, expected, _ = extend_replay(
-        None, [_delegation_episode()], reference_only=True
-    )
-    legacy_checkpoint = fresh.to_checkpoint()
-    legacy_checkpoint.pop("state_schema")
-    old = ReplayHistory.from_checkpoint(legacy_checkpoint)
+def test_old_checkpoint_requires_raw_rollouts():
+    with pytest.raises(ValueError, match="raw rollout"):
+        ReplayHistory.from_checkpoint({"state_schema": 10})
 
-    current, reprojected, rebuilt = extend_replay(old, [], reference_only=True)
 
-    assert rebuilt
-    assert current.graph_scope == fresh.graph_scope
-    assert current.state_schema == fresh.state_schema
-    assert current.state_schema != old.state_schema
-    assert reprojected == expected
+@pytest.mark.parametrize("late", [False, True])
+def test_private_work_and_delivery_credit_belong_to_original_decision(late):
+    child = _researcher_trace()
+    request, response, result, end = child
+    receipt = result["receipts"][0]
+    quote = receipt["content"]
+    refs = [{"source": "rules.txt", "line": 1, "quote": quote}]
+    finding = {"scope": "trade", "check": "candidate", "object": "Team A",
+               "facts": {"clause": {"value": quote, "refs": refs}},
+               "verdict": "satisfied", "refs": refs}
+    body = json.dumps(finding)
+    child[3:3] = _turn(request["scope"], "child-finding", end["messages"], {"type": "ai", "content": body})
+    episode = _delegation_episode(result=f"<dcc_evidence>{json.dumps(refs)}</dcc_evidence><dcc_progress>{json.dumps([finding])}</dcc_progress>",
+                                  specialist_trace=child)
+    if late:
+        receipt_pos = next(i for i, ev in enumerate(episode["trace"])
+                           if ev["scope"] == "central" and ev["kind"] == "tool_result")
+        episode["trace"][receipt_pos:receipt_pos] = _turn(
+            "central", "intervening", [*episode["trace"][0]["messages"], episode["trace"][1]["messages"][0]],
+            {"type": "ai", "content": ""}, tools=list(_CENTRAL_TOOLS), pending_calls=["delegate-call"],
+        )
+    runs, checks = replay_group([episode])
+    assert len(checks) == 1
+    states = runs[0]["states"]
+    assert states[0].facts == ()
+    if late:
+        assert (checks[0].id, "knowledge_delivered") not in runs[0]["event_boundaries"][1]["active_milestones"]
+    graphs = [build_graph(runs, checks, score=True),
+              build_graph(runs, checks, merge="jaccard", threshold=0.2, score=True)]
+    for graph in graphs:
+        edges = graph["edges"]
+        rewards = {edge["decision_id"]: edge["reward"] for edge in edges}
+        expected = {"specialist-read": .15, "child-finding": .125,
+                    "reference-1-delegate": .125, "reference-1-answer": 0}
+        if late:
+            expected["intervening"] = 0
+        assert rewards == pytest.approx(expected)
+        assert edges[0]["deliveries"][0]["visible_at_decision_id"] == "reference-1-answer"
+    # Withholding the receipt preserves the private execution and its partial
+    # credit, but the Central evidence remains empty at the next decision.
+    private_episode = _delegation_episode(specialist_trace=child, receipt_visible=False)
+    private_runs, private_checks = replay_group([private_episode])
+    private_graph = build_graph(private_runs, private_checks, score=True)
+    edge = private_graph["edges"][0]
+    assert (private_checks[0].id, "knowledge_delivered") not in private_runs[0]["event_boundaries"][1]["active_milestones"]
+    assert edge["deliveries"] == []
+    assert edge["reward"] is None
+    assert "handoff_never_observed" in edge["reward_missing"]
+    private_rewards = {e["decision_id"]: e["reward"] for e in private_graph["edges"]}
+    assert private_rewards["specialist-read"] == pytest.approx(.15)
+
+
+def test_structured_goal_preserves_period_order_and_reference_scope():
+    from slime_plugins.stackplanner.dcc_replay import _delegation_goal
+
+    def goal(text, refs=("source",)):
+        return _delegation_goal(dict(task=text, input_refs=list(refs)), {"source": "doc", "/uploads/source": "doc"})
+
+    assert goal("Verify A's salary in 2025") == goal("Look up A's annual salary for 2025", ("/uploads/source",))
+    assert goal("Verify A's salary in 2025") != goal("Verify A's salary in 2026")
+    assert goal("Verify A's salary in 2025") != goal("Verify A's salary in 2025", ("other",))
+    assert goal("Determine the relationship type between Foo and Bar.") != goal(
+        "Determine the relationship type between Bar and Foo.")
+
+
+def test_visible_clipped_read_survives_compaction_without_private_tail():
+    from slime_plugins.stackplanner.dcc_replay import Evidence
+
+    trace = _researcher_trace()
+    end = trace.pop()
+    request, call, full = end["messages"]
+    clipped = {**full, "content": "The complete clause\n...<truncated>", "truncated": True}
+    answer = {"type": "ai", "content": "Reviewing."}
+    scope = end["scope"]
+    trace.extend(_turn(scope, "clipped", [request, call, clipped], answer, effective_history=True))
+    trace.extend(_turn(scope, "compacted", [request], answer, effective_history=True))
+    trace.append({**end, "messages": [request, answer]})
+    lanes, _ = replay_group([_episode(trace)], reference_only=True)
+    lane = next(r for r in lanes if r["role"] == "researcher")
+    assert "parent_delegation_ambiguous_or_absent" in lane["missing"]
+    expected = (Evidence("CBA", "v1", 1, 0, "The complete clause").id,)
+    assert lane["actions"][0]["deliveries"][0]["evidence"] == expected
+    assert all(state.complete for state in lane["states"][1:])
+
+
+def test_finre_assignment_pair_is_ordered_and_independent_of_phrasing():
+    from slime_plugins.stackplanner.dcc_environment import Observation, environment_extractor
+
+    def pair(task):
+        envelope = "<sp-subagent-task>" + json.dumps(dict(task=task)) + "</sp-subagent-task>"
+        return environment_extractor("finauditing_finre")(Observation(envelope, (), ()))["target_elements"]
+
+    assert pair("Search for 'AlphaMember' and 'BetaAxis' in the filing.") == (
+        ("AlphaMember", "BetaAxis"),)
+    assert pair("Determine the relationship between AlphaMember and BetaAxis.") != pair(
+        "Determine the relationship between BetaAxis and AlphaMember.")

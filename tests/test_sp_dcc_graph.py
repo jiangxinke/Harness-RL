@@ -5,26 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from slime_plugins.stackplanner import dcc_graph
-from slime_plugins.stackplanner.dcc_graph import (
-    State,
-    build_distance_graph,
-    build_exact_graph,
-)
+from slime_plugins.stackplanner.dcc_graph import State, build_graph
 
 
-def _state(*evidence, phase="review", progress=(), unknown=False):
-    return State(
-        context=("nba", "trade-006", "rule-v1"),
-        phase=phase,
-        evidence=evidence,
-        knowledge=(),
-        verification=(),
-        progress=progress,
-        critical=(),
-        facts=(),
-        unknown=unknown,
-    )
+def _state(*items, phase="ongoing", unknown=False):
+    return State(("nba", "audit"), phase, tuple(("located", "concept", item) for item in items), (), unknown)
 
 
 def _rollout(
@@ -42,6 +27,7 @@ def _rollout(
         "actions": [
             {
                 "decision_id": f"{identity}:{lane}:{step}",
+                "terminal_delivery": episode_terminal and step == len(states) - 2,
                 "receipts": [{"source": "CBA", "line": step + 1}],
             }
             for step in range(len(states) - 1)
@@ -51,13 +37,13 @@ def _rollout(
 
 def test_exact_graph_preserves_distinct_terminal_results_on_same_observed_state():
     review = _state("scenario", "CBA")
-    ended = _state("scenario", "CBA", phase="ended")
+    ended = _state("scenario", "CBA", phase="delivered")
     runs = [
         _rollout("reference", (review, review, ended), score=1.0, reference=True),
         _rollout("weak", (_state("CBA", "scenario"), ended), score=0.0),
     ]
 
-    graph = build_exact_graph(runs, (), score=False)
+    graph = build_graph(runs, (), score=False)
 
     assert [row["node"] for row in graph["state_mapping"]] == [0, 0, 1, 0, 1]
     assert [row["occurrences"] for row in graph["exact_nodes"]] == [[0, 1, 3], [2, 4]]
@@ -81,11 +67,7 @@ def test_exact_graph_preserves_distinct_terminal_results_on_same_observed_state(
         False,
     ]
     assert graph["edges"][1]["receipts"] == [{"source": "CBA", "line": 2}]
-    assert all(
-        edge[field] is None
-        for edge in graph["edges"]
-        for field in ("phi_before", "phi_after", "reward")
-    )
+    assert all(edge["reward"] is None for edge in graph["edges"])
     assert graph["comparison_groups"] == []
     assert [
         (row["terminal_occurrence"], row["terminal_score"])
@@ -94,13 +76,13 @@ def test_exact_graph_preserves_distinct_terminal_results_on_same_observed_state(
 
 
 def test_only_marked_actor_lane_carries_terminal_occurrence():
-    states = (_state("scenario"), _state("scenario", phase="ended"))
+    states = (_state("scenario"), _state("scenario", phase="delivered"))
     runs = [
         _rollout("one", states, score=1.0),
         _rollout("one", states, score=1.0, lane="researcher", episode_terminal=False),
     ]
 
-    graph = build_exact_graph(runs, (), score=False)
+    graph = build_graph(runs, (), score=False)
 
     assert [edge["target"] for edge in graph["edges"]] == [1, 1]
     assert [row.get("terminal_occurrence") for row in graph["trajectories"]] == [
@@ -112,15 +94,15 @@ def test_only_marked_actor_lane_carries_terminal_occurrence():
 @pytest.mark.parametrize("distance", [False, True], ids=["exact", "distance"])
 def test_graph_keeps_unknown_occurrences_and_their_actions(distance):
     visible = _state("scenario")
-    unknown = _state("scenario", phase="ended", unknown=True)
+    unknown = _state("scenario", phase="delivered", unknown=True)
     runs = [
         _rollout("one", (visible, unknown), score=None),
         _rollout("two", (visible, unknown), score=0.0),
     ]
     if distance:
-        graph = build_distance_graph(runs, (), alpha=0.5, threshold=1.0, score=False)
+        graph = build_graph(runs, (), merge="jaccard", threshold=1.0, score=False)
     else:
-        graph = build_exact_graph(runs, (), score=False)
+        graph = build_graph(runs, (), score=False)
 
     assert [row["node"] for row in graph["state_mapping"]] == [0, 1, 0, 2]
     assert [(edge["source"], edge["target"]) for edge in graph["edges"]] == [
@@ -131,70 +113,93 @@ def test_graph_keeps_unknown_occurrences_and_their_actions(distance):
     assert graph["occurrences"][3]["state"]["unknown"]
 
 
-@pytest.mark.parametrize(
-    "with_checks", [False, True], ids=["no-checks", "frozen-check"]
-)
-def test_distance_graph_builds_without_scores_and_updates_historical_edges(
-    monkeypatch, with_checks
-):
-    def reject_potential(*_args):
-        pytest.fail("Building a topology-only graph calculated a potential")
+def test_team_nodes_share_conclusions_across_roles_and_materials():
+    start = _state()
+    conclusion = replace(start, facts=(("conclusion", "contract salary", "120 USD"),))
+    runs = [_rollout("a", [start, conclusion], lane="coder", score=1.0),
+            _rollout("b", [start, conclusion], lane="researcher", score=0.0)]
+    for lane, material in zip(runs, ["contract", "ledger"], strict=True):
+        lane["actions"][0]["receipts"] = [material]
+    graph = build_graph(runs, ())
+    first, second = graph["edges"]
+    assert first["target"] == second["target"]
+    assert first["decision_id"] != second["decision_id"]
+    assert first["receipts"] != second["receipts"]
+    assert graph["statistics"]["intermediate_node_share"] == 1
 
-    monkeypatch.setattr(dcc_graph, "_potential", reject_potential)
+
+def test_similarity_preserves_directional_evidence_and_verification():
+    concepts = _state("parent", "child")
+    relation = replace(concepts, facts=(*concepts.facts, ("located", "directed relation", ("parent", "child"))))
+    verified = replace(relation, verification=(("verification", ("parent", "child"), "satisfied"),))
+    run = _rollout("a", [concepts, relation, verified], score=1)
+    graph = build_graph([run], (), merge="jaccard", threshold=0)
+    assert len(graph["nodes"]) == 3
+    assert all(edge["source"] != edge["target"] for edge in graph["edges"])
+
+
+def test_scored_graph_requires_attributed_process_reward():
     check = SimpleNamespace(id="trade", scope="CBA")
-    checks = (check,) if with_checks else ()
-    progress = ((check.id, (1, 0, 0, 0)),) if with_checks else ()
-    first = _state("a", "b", progress=progress)
-    second = _state("a", "b", "c", "d", progress=progress)
-    third = _state("b", "c", "d", progress=progress)
-    ended = _state("a", "b", phase="ended", progress=progress)
-    refs = [
-        _rollout("one", (first, ended), score=1.0, reference=True),
-        _rollout("two", (second, ended), score=0.0, reference=True),
-    ]
-    weak = _rollout("three", (third, ended), score=0.0)
-    options = {"alpha": 0.5, "threshold": 0.25, "score": False}
-
-    base = build_distance_graph(refs, checks, **options)
-    extended = build_distance_graph([weak], checks, previous=base, **options)
-    batch = build_distance_graph([*refs, weak], checks, **options)
-
-    assert [node["exact_nodes"] for node in base["nodes"]] == [[0, 2], [1]]
-    assert [node["exact_nodes"] for node in extended["nodes"]] == [[0], [1], [2, 3]]
-    assert [(edge["source"], edge["target"]) for edge in extended["edges"]] == [
-        (0, 1),
-        (2, 1),
-        (2, 1),
-    ]
-    assert extended == batch
-
-
-def test_distance_graph_preserves_different_progress_and_conflicting_facts():
-    check = SimpleNamespace(id="trade", scope="CBA")
-    pending = ((check.id, (0, 0, 0, 0)),)
-    observed = ((check.id, (1, 0, 0, 0)),)
-    first = replace(_state("a", progress=pending), facts=((check.id, "team", "A"),))
-    different_progress = _state("a", "b", progress=observed)
-    conflicting = replace(
-        _state("a", "c", progress=pending), facts=((check.id, "team", "B"),)
-    )
-    runs = [
-        _rollout("one", (first, different_progress), score=1.0, episode_terminal=False),
-        _rollout("two", (conflicting,), score=0.0, episode_terminal=False),
-    ]
-
-    graph = build_distance_graph(runs, (check,), alpha=0.5, threshold=1.0, score=False)
-
-    assert [row["node"] for row in graph["state_mapping"]] == [0, 1, 2]
-
-
-def test_scored_graph_remains_available_to_existing_callers():
-    check = SimpleNamespace(id="trade", scope="CBA")
-    before = _state(progress=((check.id, (0, 0, 0, 0)),))
-    after = _state("CBA", progress=((check.id, (1, 0, 0, 0)),))
-    graph = build_exact_graph(
-        [_rollout("one", (before, after), score=1.0, episode_terminal=False)], (check,)
+    before = _state()
+    after = _state("CBA")
+    graph = build_graph(
+        [_rollout("one", (before, after), score=1.0, episode_terminal=False)], (check,), score=True
     )
 
     edge = graph["edges"][0]
-    assert (edge["phi_before"], edge["phi_after"], edge["reward"]) == (0.0, 0.15, 0.15)
+    assert edge["reward"] is None
+    assert edge["conserved_reward"] is None
+
+
+@pytest.mark.parametrize("choices,comparable", [
+    (("auto", "auto"), True), (("auto", "required"), False), ((None, None), False),
+])
+def test_local_comparison_requires_known_matching_tool_choices(choices, comparable):
+    states = (_state("scenario"), _state("scenario", phase="delivered"))
+    runs = []
+    for index, choice in enumerate(choices):
+        run = _rollout(str(index), states, score=float(index))
+        conditions = dict(visible_input="same", materials=("scenario",), tool_permissions="read", pending=False, remaining_graph_steps=5)
+        if choice is not None:
+            conditions["tool_choice"] = choice
+        run["actions"][0].update(goal="audit", conditions=conditions, process_reward=float(index), decision_order=0)
+        runs.append(run)
+    graph = build_graph(runs, (SimpleNamespace(id="rule", scope="trade"),), score=True)
+    assert bool(graph["comparison_groups"]) == comparable
+    assert [e["action_advantage"] for e in graph["edges"]] == pytest.approx([-1, 1] if comparable else [0, 0], abs=0.001)
+
+def test_team_progress_cannot_supply_private_input_to_local_comparison():
+    shared = _state("grounded rule")
+    runs = [_rollout(str(i), [shared, shared], score=i) for i in range(2)]
+    for i, run in enumerate(runs):
+        run["actions"][0].update(goal="audit", process_reward=float(i), decision_order=0,
+            conditions=dict(visible_input=("no receipt", "received rule")[i], materials=(), pending=False,
+                            tool_permissions="read", tool_choice="auto", remaining_graph_steps=4))
+    graph = build_graph(runs, (), score=True)
+    assert len(graph["nodes"]) == 1
+    assert not graph["comparison_groups"]
+    assert all(edge["action_advantage"] == 0 for edge in graph["edges"])
+
+
+def test_judge_compares_both_directions_and_keeps_one_sided_progress(monkeypatch):
+    import json
+    import sys
+
+    prompts = []
+    def create(**request):
+        prompts.append(json.loads(request["messages"][1]["content"]))
+        verdict = "equivalent" if len(prompts) == 1 else "A ahead"
+        body = json.dumps(dict(verdict=verdict, facts=["located concept"]))
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=body))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda: client))
+    runs = [_rollout("a", [_state("term")], score=1), _rollout("b", [_state("word")], score=0)]
+    for run in runs:
+        run["question"] = "Locate the relevant concept."
+    graph = build_graph(runs, (), merge="judge", model="mock-revision")
+    assert len(graph["nodes"]) == 2
+    assert len(prompts) == 2
+    assert prompts[0]["A"] == prompts[1]["B"] and prompts[0]["B"] == prompts[1]["A"]
+    assert all(set(prompt) == {"A", "B", "question"} for prompt in prompts)
+    assert not next(iter(graph["comparisons"].values()))["accepted"]

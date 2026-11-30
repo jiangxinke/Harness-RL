@@ -77,8 +77,8 @@ class TrainingConfig:
     episode_timeout_seconds: int = 900
     max_iterations: int = 20
     max_parallel_delegates: int = 1
-    subagent_max_turns: int = 20
-    subagent_timeout_seconds: int = 600
+    subagent_max_turns: int | None = None
+    subagent_timeout_seconds: int | None = None
     adapter_host: str = "127.0.0.1"
     # Zero asks the rollout worker to bind an ephemeral local port. This is the
     # safe default when several colocated rollout workers share one host.
@@ -102,16 +102,26 @@ class TrainingConfig:
     reward_function: str = "slime_plugins.stackplanner.rewards:deterministic_reward"
     reward_config: dict[str, Any] = dataclasses.field(default_factory=dict)
     dcc_merge: str = "off"
+    # Role-specific SGLang policies can export the same scored batch to
+    # independent train-only workers, each selecting its own policy/version.
+    dcc_role_policies: dict[str, dict[str, str]] = dataclasses.field(default_factory=dict)
+    dcc_actor_policy: str = ""
+    dcc_actor_version: str = ""
+    dcc_train_roles: list[str] | None = None
+    dcc_credit: str = "terminal"
     dcc_benchmark_bundle: str = ""
     dcc_success_threshold: float = 1.0
+    dcc_strong_episode_ids: list[str] = dataclasses.field(default_factory=list)
+    dcc_strong_traces: list[str] = dataclasses.field(default_factory=list)
     dcc_strong_model: str = ""
     dcc_strong_base_url: str = ""
     dcc_strong_api_key_env: str = ""
     dcc_strong_rollouts: int = 2
     dcc_strong_concurrency: int = 4
     dcc_strong_temperature: float = 0.2
-    dcc_distance_alpha: float | None = None
-    dcc_distance_threshold: float | None = None
+    dcc_conclusion_weight: float = 2.0
+    dcc_merge_model: str | None = None
+    dcc_similarity_threshold: float = 0.85
     dcc_loss_token_budget: int | None = None
     infrastructure_failure_policy: str = "remove"
     role_overrides: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
@@ -191,8 +201,21 @@ class TrainingConfig:
             raise ValueError("run_id must not be empty")
         if self.train_steps < 1:
             raise ValueError("train_steps must be positive")
-        if self.dcc_merge not in {"off", "exact", "distance"}:
-            raise ValueError("dcc_merge must be off, exact, or distance")
+        if self.dcc_merge not in {"off", "exact", "jaccard", "embedding", "judge"}:
+            raise ValueError("dcc_merge must be off, exact, jaccard, embedding, or judge")
+        if self.dcc_credit not in {"terminal", "local", "conserved"}:
+            raise ValueError("dcc_credit must be terminal, local, or conserved")
+        if not isinstance(self.dcc_strong_traces, list) or any(
+            not isinstance(path, str) or not path.strip() for path in self.dcc_strong_traces
+        ):
+            raise ValueError("dcc_strong_traces must be a list of paths")
+        if self.dcc_strong_episode_ids and (not self.dcc_strong_traces or not isinstance(self.dcc_strong_episode_ids, list)
+                                          or not all(isinstance(key, str) and key for key in self.dcc_strong_episode_ids)):
+            raise ValueError("dcc_strong_episode_ids requires archive paths and a list of episode IDs")
+        if self.dcc_strong_traces and (self.dcc_merge == "off" or not self.dcc_benchmark_bundle):
+            raise ValueError("Archived DCC references require graph merging and a benchmark bundle")
+        if self.dcc_merge == "off" and self.dcc_credit != "terminal":
+            raise ValueError("DCC process credit requires a team graph")
         if self.dcc_merge != "off":
             self._validate_dcc()
         if not isinstance(self.ole_enabled, bool):
@@ -218,6 +241,8 @@ class TrainingConfig:
             raise ValueError("sglang_engine_port_base must reserve a complete 1024-port block within 1024..65535")
         if self.sglang_engine_port_base <= self.sglang_router_port < engine_port_limit:
             raise ValueError("sglang_router_port must not overlap this run's reserved SGLang engine-port block")
+        if any(limit is not None and limit < 1 for limit in (self.subagent_max_turns, self.subagent_timeout_seconds)):
+            raise ValueError("Subagent turn and timeout budgets must be positive")
         if self.max_parallel_delegates < 1:
             raise ValueError("max_parallel_delegates must be positive")
         if self.data_start < 0 or self.data_limit < 0:
@@ -276,8 +301,22 @@ class TrainingConfig:
             require_capability_runtime(self)
 
     def _validate_dcc(self) -> None:
-        if self.mode is not TrainingMode.CENTRAL_ONLY:
-            raise ValueError("DCC is supported with central-only training (experiment A or C)")
+        if not isinstance(self.dcc_role_policies, dict):
+            raise ValueError("dcc_role_policies must map roles to policy specifications")
+        policies = {}
+        for role, spec in self.dcc_role_policies.items():
+            if not isinstance(spec, dict) or not all(isinstance(spec.get(k), str) and spec[k].strip()
+                                                     for k in ("id", "checkpoint", "sglang_url", "version")):
+                raise ValueError(f"DCC policy for {role} requires id, checkpoint, sglang_url and version")
+            if policies.setdefault(spec["id"], spec) != spec:
+                raise ValueError(f"Conflicting routes for DCC policy {spec['id']}")
+        if self.train_only and self.dcc_role_policies and not (self.dcc_actor_policy and self.dcc_actor_version):
+            raise ValueError("Independent replay requires dcc_actor_policy and dcc_actor_version")
+        if self.dcc_train_roles is not None and (
+            not isinstance(self.dcc_train_roles, list) or not self.dcc_train_roles
+            or any(not isinstance(role, str) or not role.strip() for role in self.dcc_train_roles)
+        ):
+            raise ValueError("dcc_train_roles must contain role names")
         if self.algorithm != "grpo" or self.custom_generate_function != "slime_plugins.stackplanner.generate.generate":
             raise ValueError("DCC requires GRPO and the production StackPlanner generator")
         if self.clip_epsilon != 0.2:
@@ -298,8 +337,6 @@ class TrainingConfig:
         if (not isinstance(self.dcc_strong_model, str) or not isinstance(self.dcc_strong_base_url, str)
                 or bool(self.dcc_strong_model.strip()) != bool(self.dcc_strong_base_url.strip())):
             raise ValueError("DCC strong bootstrap requires both dcc_strong_model and dcc_strong_base_url")
-        if not (self.train_only or self.resume_from or self.dcc_strong_model.strip()):
-            raise ValueError("A new DCC training run requires a strong-model bootstrap endpoint")
         if self.dcc_strong_api_key_env and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", self.dcc_strong_api_key_env):
             raise ValueError("dcc_strong_api_key_env must name an environment variable")
         if any(type(value) is not int or value < 1 for value in (self.dcc_strong_rollouts, self.dcc_strong_concurrency)):
@@ -307,18 +344,16 @@ class TrainingConfig:
         temperature = self.dcc_strong_temperature
         if type(temperature) not in {float, int} or not math.isfinite(temperature) or temperature < 0:
             raise ValueError("dcc_strong_temperature must be finite and nonnegative")
-        if self.dcc_merge == "distance":
-            alpha, distance = self.dcc_distance_alpha, self.dcc_distance_threshold
-            if type(alpha) not in {int, float} or not 0 < alpha < 1:
-                raise ValueError("DCC distance merge requires dcc_distance_alpha in (0, 1)")
-            if type(distance) not in {int, float} or not 0 <= distance <= 1:
-                raise ValueError("DCC distance merge requires dcc_distance_threshold in [0, 1]")
+        if self.dcc_merge in {"judge", "embedding"} and not self.dcc_merge_model:
+            raise ValueError("Set dcc_merge_model to a versioned model identifier")
+        if not 0 <= self.dcc_similarity_threshold <= 1 or not math.isfinite(self.dcc_conclusion_weight) or self.dcc_conclusion_weight <= 0:
+            raise ValueError("Invalid team similarity threshold or conclusion weight")
         owned = {
             "--advantage-estimator", "--custom-advantage-function-path", "--custom-reward-post-process-path",
             "--custom-convert-samples-to-train-data-path", "--rollout-function-path", "--normalize-advantages",
             "--rollout-temperature", "--rollout-top-p", "--eps-clip", "--eps-clip-high", "--eps-clip-c",
             "--disable-compute-advantages-and-returns", "--loss-type", "--reward-key", "--group-rm",
-            "--calculate-per-token-loss", "--custom-pg-loss-reducer-function-path", "--use-opd",
+            "--custom-train-sample-transform-path", "--calculate-per-token-loss", "--custom-pg-loss-reducer-function-path", "--use-opd",
         }
         conflicts = [arg for arg in self.extra_slime_args if arg.split("=", 1)[0] in owned]
         if conflicts:

@@ -1513,8 +1513,6 @@ class SPControlActionMiddleware(AgentMiddleware[AgentState]):
                     "stop_reason": stop_reason,
                 }
             )
-            if observation is not None and observation.metadata.get("dcc_handoff"):
-                content_payload["dcc_handoff"] = observation.metadata["dcc_handoff"]
             additional_kwargs.update(
                 make_subagent_additional_kwargs(
                     "completed" if delegate_succeeded else "failed",

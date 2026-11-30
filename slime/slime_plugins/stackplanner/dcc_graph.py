@@ -7,14 +7,11 @@ import json
 from collections import defaultdict
 from collections.abc import Hashable, Mapping
 from dataclasses import asdict, dataclass
-from fractions import Fraction
-from itertools import combinations, pairwise
-from math import fsum, isclose, isfinite, sqrt
+from math import fsum, isfinite, sqrt
 from typing import Any
 
 
-Progress = tuple[int | None, int | None, int | None, int | None]
-Fact = tuple[str, str, Any]
+FOREST_SCHEMA = 14
 
 
 def _canonical(value: Any) -> str:
@@ -23,56 +20,31 @@ def _canonical(value: Any) -> str:
 
 @dataclass(frozen=True, slots=True)
 class State:
-    """Canonical replay snapshot at one original trajectory position.
+    """Current grounded team information, independent of reward/path history.
 
-    Context identifies the task, review target and material/rule versions. Evidence
-    and knowledge hold current unit IDs. Verification holds the per-check result,
-    objects and reporting status. Progress contains the four saved indicators per
-    check. Facts identify the check, field and value of each knowledge record;
-    critical is the subset that must agree before distance comparisons. Unknown
-    marks positions whose necessary fields cannot be recovered from the log.
-    Workflow records Central's observed execution state and action constraints.
+    Proof paths, acquisition milestones and credit stay on the occurrence/event
+    ledger. They must never become semantic facts or split equivalent states.
     """
-
     context: Hashable
     phase: str
-    evidence: tuple[str, ...]
-    knowledge: tuple[str, ...]
-    verification: tuple[tuple, ...]
-    progress: tuple[tuple[str, Progress], ...]
-    critical: tuple[Fact, ...]
-    facts: tuple[Fact, ...]
+    facts: tuple
+    verification: tuple
     unknown: bool = False
-    workflow: tuple = ()
-    environment: tuple = ()
+
+    def __post_init__(self):
+        if any(fact[0] == "check progress" for fact in self.facts):
+            raise ValueError("Recompute DCC state from raw rollout traces: reward milestones are not state facts")
 
     @property
-    def complete(self) -> bool:
-        return not self.unknown and all(bit is not None for _, bits in self.progress for bit in bits)
+    def complete(self):
+        return not self.unknown
 
-    def signature(self) -> tuple:
-        return (
-            self.phase,
-            _canonical(self.workflow),
-            _canonical(self.environment),
-            frozenset(self.evidence),
-            frozenset(self.knowledge),
-            tuple(sorted(map(_canonical, self.verification))),
-        )
-
-    def bucket(self) -> tuple:
-        return (
-            self.context,
-            self.phase,
-            _canonical(self.workflow),
-            _canonical(self.environment),
-            frozenset(map(_canonical, self.critical)),
-            tuple(sorted(map(_canonical, self.verification))),
-            tuple(sorted(self.progress)),
-        )
+    def signature(self):
+        return (self.phase, tuple(sorted(map(_canonical, self.facts))),
+                tuple(sorted(map(_canonical, self.verification))))
 
 
-def _checks_by_scope(checks):
+def checks_by_scope(checks):
     by_scope = defaultdict(list)
     seen = set()
     for check in checks:
@@ -83,52 +55,19 @@ def _checks_by_scope(checks):
     return tuple(by_scope.values())
 
 
-def _potential(state, scopes):
-    if not scopes or state.unknown:
-        return None
-    progress = dict(state.progress)
-    if len(progress) != len(state.progress):
-        raise ValueError("Duplicate DCC progress records")
-    potential = Fraction()
-    for checks in scopes:
-        points = 0
-        for check in checks:
-            bits = progress.get(check)
-            if bits is None or any(bit is None for bit in bits):
-                return None
-            if len(bits) != 4 or any(bit not in (0, 1) for bit in bits) or any(
-                earlier < later for earlier, later in pairwise(bits)
-            ):
-                raise ValueError(f"Invalid DCC progress for {check!r}: {bits}")
-            points += sum(bit * weight for bit, weight in zip(bits, (3, 5, 8, 4), strict=True))
-        potential += Fraction(points, 20 * len(scopes) * len(checks))
-    return potential
-
-
-def state_potential(state, checks):
-    """Compute the scope-balanced potential, or None when progress is unknown."""
-    score = _potential(state, _checks_by_scope(checks))
-    return None if score is None else float(score)
-
-
-def _complete_signature(state, check_ids):
-    if state.complete and check_ids.issubset(check for check, _ in state.progress):
-        return state.context, state.signature()
-    return None
-
-
-def _exact_partition(states, check_ids, previous):
+def _exact_partition(states, previous):
     nodes = [list(node["occurrences"]) for node in previous.get("exact_nodes", ())]
     prior_states = previous.get("occurrences", ())
     mapping, by_signature, comparable = [], {}, {}
     for node, members in enumerate(nodes):
         state = State(**prior_states[members[0]]["state"])
-        if (key := _complete_signature(state, check_ids)) is not None:
+        if state.complete:
+            key = state.context, state.signature()
             comparable[node] = state
             by_signature[key] = node
 
     for index, state in enumerate(states, start=len(prior_states)):
-        key = _complete_signature(state, check_ids)
+        key = (state.context, state.signature()) if state.complete else None
         node = by_signature.get(key)
         if node is None:
             node = len(nodes)
@@ -136,58 +75,9 @@ def _exact_partition(states, check_ids, previous):
             if key is not None:
                 by_signature[key] = node
                 comparable[node] = state
-        elif state.bucket() != comparable[node].bucket():
-            raise ValueError("Equal DCC state signatures must have equal saved progress and critical knowledge")
         nodes[node].append(index)
         mapping.append(node)
     return nodes, mapping, comparable
-
-
-def _intersecting_pairs(nodes, sets):
-    """Index pairs sharing a member, including two empty sets."""
-    postings = defaultdict(list)
-    for node in nodes:
-        for key in sets[node] or (None,):
-            postings[key].append(node)
-    return {pair for posting in postings.values() for pair in combinations(posting, 2)}
-
-
-def _fact_values(state):
-    fields = defaultdict(set)
-    for check, field, value in state.facts:
-        fields[check, field].add(_canonical(value))
-    return fields
-
-
-def _distance(left_e, right_e, left_k, right_k, alpha):
-    union = len(left_e | right_e)
-    total = len(left_k) + len(right_k)
-    evidence = 1 - len(left_e & right_e) / union if union else 0.0
-    knowledge = 1 - 2 * len(left_k & right_k) / total if total else 0.0
-    return alpha * evidence + (1 - alpha) * knowledge
-
-
-def _within_threshold(value, threshold):
-    return value <= threshold or isclose(value, threshold, rel_tol=0, abs_tol=1e-15)
-
-
-def _candidate_distances(nodes, comparable, alpha, threshold):
-    evidence = {node: frozenset(comparable[node].evidence) for node in nodes}
-    knowledge = {node: frozenset(comparable[node].knowledge) for node in nodes}
-    facts = {node: _fact_values(comparable[node]) for node in nodes}
-    indexed_pairs = None
-    for weight, sets in ((alpha, evidence), (1 - alpha, knowledge)):
-        if not _within_threshold(weight, threshold):
-            pairs = _intersecting_pairs(nodes, sets)
-            indexed_pairs = pairs if indexed_pairs is None else indexed_pairs & pairs
-    pairs = combinations(nodes, 2) if indexed_pairs is None else indexed_pairs
-    for left, right in pairs:
-        common_fields = facts[left].keys() & facts[right].keys()
-        if any(facts[left][field] != facts[right][field] for field in common_fields):
-            continue
-        distance = _distance(evidence[left], evidence[right], knowledge[left], knowledge[right], alpha)
-        if _within_threshold(distance, threshold):
-            yield left, right, distance
 
 
 def _complete_link(nodes, candidates):
@@ -216,23 +106,6 @@ def _complete_link(nodes, candidates):
     return [sorted(cluster) for cluster in members.values()]
 
 
-def _distance_partition(size, comparable, previous, alpha, threshold):
-    old_size = len(previous.get("exact_nodes", ()))
-    buckets = {node: state.bucket() for node, state in comparable.items()}
-    reuse = previous.get("merge") == "distance" and (previous["alpha"], previous["threshold"]) == (alpha, threshold)
-    changed = {bucket for node, bucket in buckets.items() if node >= old_size or not reuse}
-    candidates = defaultdict(list)
-    for node, bucket in buckets.items():
-        if bucket in changed:
-            candidates[bucket].append(node)
-
-    clusters = [node["exact_nodes"] for node in previous.get("nodes", ()) if buckets.get(node["exact_nodes"][0]) not in changed]
-    clusters.extend([node] for node in range(old_size, size) if node not in comparable)
-    for nodes in candidates.values():
-        clusters.extend(_complete_link(nodes, _candidate_distances(nodes, comparable, alpha, threshold)))
-    return sorted(clusters, key=lambda cluster: cluster[0])
-
-
 def _zscores(values):
     if not values or min(values) == max(values):
         return [0.0] * len(values)
@@ -249,6 +122,11 @@ def _known_conditions(conditions):
     return conditions is not None
 
 
+def _observed_model(action, lane):
+    sampled = action.get("sampled") or {}
+    return action.get("request_model") or sampled.get("policy_checkpoint") or lane.get("model")
+
+
 def _make_edges(rollouts, positions, prior_decisions):
     edges = []
     seen_decisions = set(prior_decisions)
@@ -261,12 +139,18 @@ def _make_edges(rollouts, positions, prior_decisions):
                 raise ValueError(f"Invalid or repeated sampled decision ID {decision!r}")
             seen_decisions.add((episode, decision))
             origin, destination = positions[identity, step], positions[identity, step + 1]
-            edge = {
+            # One sampled response is one action. Its attempts share the
+            # observed endpoints and stay attached to the decision edge.
+            edges.append({
                 **action,
+                "executions": action.get("executions") or [{"call": call} for call in action.get("calls") or ()],
                 "rollout": identity,
                 "episode_id": episode,
                 "production_episode_id": rollout.get("production_episode_id", episode),
+                "behavior_policy_version": (action.get("sampled") or {}).get("policy_version"),
+                "model": _observed_model(action, rollout),
                 "policy": rollout["policy"],
+                "policy_complete": rollout.get("policy_complete", True),
                 "posterior_reference": rollout.get("posterior_reference") is True,
                 "step": step,
                 "actor_lane": action.get("actor_lane", rollout.get("actor_lane")),
@@ -276,30 +160,48 @@ def _make_edges(rollouts, positions, prior_decisions):
                 "exact_target": destination["exact_node"],
                 "source": origin["node"],
                 "target": destination["node"],
-                "phi_before": None,
-                "phi_after": None,
                 "reward": None,
                 "comparison_group": None,
                 "terminal_score": rollout["terminal_score"],
-            }
-            # Parallel tools share one sampled response and the same two
-            # observed states. Their private intermediate order is unknown.
-            attempts = action.get("executions") or [{"call": call} for call in action.get("calls") or (None,)]
-            for attempt in attempts:
-                call = attempt["call"]
-                edges.append({**edge, **attempt, "tool_call_id": call.get("id") if call else None})
+            })
     return edges
 
 
-def _assign_progress_rewards(edges, states, scopes, offset):
-    potentials = [_potential(state, scopes) for state in states]
+def _conserve_rewards(edges, trajectories):
+    by_episode = defaultdict(list)
     for edge in edges:
-        before = potentials[edge["source_occurrence"] - offset]
-        after = potentials[edge["target_occurrence"] - offset]
-        edge["phi_before"] = None if before is None else float(before)
-        edge["phi_after"] = None if after is None else float(after)
-        if not edge.get("external_material") and before is not None and after is not None:
-            edge["reward"] = float(after - before)
+        edge["conserved_reward"] = edge["conserved_return"] = None
+        by_episode[edge["episode_id"]].append(edge)
+    empty = {row["episode_id"] for row in trajectories if row.get("empty_checks")}
+    incomplete = {row["episode_id"] for row in trajectories if row.get("missing")}
+    for episode, steps in by_episode.items():
+        finals = [step for step in steps if step.get("terminal_delivery")]
+        reasons = []
+        if episode in incomplete:
+            reasons.append("incomplete_episode")
+        if len(finals) != 1:
+            reasons.append("terminal_delivery_unresolved")
+        if episode in empty:
+            reasons.append("empty_check_set")
+        if any(step["reward"] is None for step in steps):
+            reasons.append("incomplete_process_rewards")
+        terminal = steps[0]["terminal_score"]
+        if terminal is None:
+            reasons.append("terminal_score_unavailable")
+        for step in steps:
+            step["conservation_missing"] = reasons
+        if reasons:
+            continue
+        final, = finals
+        for step in steps:
+            step["conserved_reward"] = step["reward"]
+        final["conserved_reward"] = terminal - fsum(step["reward"] for step in steps if step is not final)
+        # Undiscounted team return from each decision's request. The terminal
+        # residual belongs to the delivery, even if an artifact was authored early.
+        remaining = 0.0
+        for step in sorted(steps, key=lambda row: row["decision_order"], reverse=True):
+            remaining += step["conserved_reward"]
+            step["conserved_return"] = remaining
 
 
 def _check_terminal_scores(trajectories):
@@ -318,41 +220,42 @@ def terminal_advantages(trajectories):
     """Normalize measured terminal scores among weak episodes in one policy/context."""
     terminal_groups = defaultdict(dict)
     for row in trajectories:
-        if not row["posterior_reference"]:
-            terminal_groups[row["policy"], row["context"]][row["episode_id"]] = row["terminal_score"]
+        if not row["posterior_reference"] and row.get("policy_complete", True):
+            episode = row.get("production_episode_id", row["episode_id"])
+            scores = terminal_groups[row["policy"], row["context"]]
+            scores.setdefault(episode, set()).add(row["terminal_score"])
     by_episode = {}
     for group, scores in terminal_groups.items():
-        available = [(episode, score) for episode, score in scores.items() if score is not None]
+        available = [(episode, next(iter(values))) for episode, values in scores.items()
+                     if len(values) == 1 and None not in values]
         advantages = _zscores([score for _, score in available])
         for (episode, _), advantage in zip(available, advantages, strict=True):
             by_episode[group, episode] = advantage
-    return {row["id"]: by_episode.get(((row["policy"], row["context"]), row["episode_id"]), 0.0)
+    return {row["id"]: by_episode.get(((row["policy"], row["context"]), row.get("production_episode_id", row["episode_id"])), 0.0)
             for row in trajectories if not row["posterior_reference"]}
 
 
-def _score_edges(edges, trajectories, *, group_offset=0):
+def _score_decisions(edges, trajectories, *, group_offset=0):
     terminals = terminal_advantages(trajectories)
     action_groups = defaultdict(dict)
-    for edge in edges:
-        episode, step = edge["episode_id"], edge["step"]
-        reward, conditions = edge["reward"], edge.get("conditions")
-        if edge["source"] == edge["target"] and reward not in (None, 0.0):
-            raise ValueError("A DCC self-loop cannot change saved progress")
-        edge.update(action_advantage=0.0, comparison_group=None)
-        if edge.get("posterior_reference") is True:
-            edge.update(trajectory_advantage=0.0, advantage=0.0)
+    for row in edges:
+        episode, step = row["production_episode_id"], row["step"]
+        reward, conditions = row["reward"], row.get("conditions")
+        row.update(action_advantage=0.0, comparison_group=None)
+        if row.get("posterior_reference") is True:
+            row.update(trajectory_advantage=0.0, advantage=0.0)
             continue
         if (
-            reward is not None
-            and isinstance(conditions, Mapping)
+            row.get("policy_complete", True) and row.get("local_eligible", True) and reward is not None
+            and row.get("actor_lane") and row.get("goal") and isinstance(conditions, Mapping) and conditions.get("visible_input")
             and conditions.get("pending") is False
-            and {"materials", "tool_permissions", "remaining_graph_steps"} <= conditions.keys()
+            and {"materials", "tool_permissions", "tool_choice", "remaining_graph_steps"} <= conditions.keys()
             and _known_conditions(conditions)
         ):
-            group = (edge["source"], edge["policy"], _canonical(edge["actor_lane"]), _canonical(conditions))
+            group = (row["source"], row["policy"], _canonical(row["actor_lane"]), _canonical((row["goal"], conditions)))
             first = action_groups[group].get(episode)
-            if first is None or edge.get("decision_order", step) < first.get("decision_order", first["step"]):
-                action_groups[group][episode] = edge
+            if first is None or (row.get("branch_order", 0), step) < (first.get("branch_order", 0), first["step"]):
+                action_groups[group][episode] = row
 
     comparison_groups = []
     for (source, policy, _, _), selected in action_groups.items():
@@ -363,31 +266,35 @@ def _score_edges(edges, trajectories, *, group_offset=0):
             "id": group_id,
             "source": source,
             "policy": policy,
-            "decisions": [edge["decision_id"] for edge in selected.values()],
+            "decisions": [(row["episode_id"], row["decision_id"]) for row in selected.values()],
         })
-        advantages = _zscores([edge["reward"] for edge in selected.values()])
-        for edge, advantage in zip(selected.values(), advantages, strict=True):
-            edge.update(action_advantage=advantage, comparison_group=group_id)
+        advantages = _zscores([row["reward"] for row in selected.values()])
+        for row, advantage in zip(selected.values(), advantages, strict=True):
+            row.update(action_advantage=advantage, comparison_group=group_id)
 
-    for edge in edges:
-        if edge.get("posterior_reference") is True:
+    for row in edges:
+        if row.get("posterior_reference") is True:
             continue
-        terminal = terminals[edge["rollout"]]
-        edge["trajectory_advantage"] = terminal
-        edge["advantage"] = terminal + 0.5 * edge["action_advantage"]
+        terminal = terminals[row["rollout"]]
+        row["trajectory_advantage"] = terminal
+        row["advantage"] = terminal + 0.5 * row["action_advantage"]
     return comparison_groups
 
 
-def _build_graph(rollouts, checks, distance=None, *, score, previous=None):
-    scopes = _checks_by_scope(checks)
-    merge = "exact" if distance is None else "distance"
+def build_graph(rollouts, checks, *, merge="exact", threshold=0.85, conclusion_weight=2.0, model=None, score=False, previous=None):
+    from .dcc_merge import partition
+    scopes = checks_by_scope(checks)
+
     if previous is not None:
-        if previous.get("score") is not score:
-            raise ValueError("Rebuild DCC graphs from their observations before changing scoring mode or appending a legacy graph")
+        if previous.get("schema") != FOREST_SCHEMA or previous.get("score") is not score:
+            raise ValueError("Rebuild DCC graphs from raw rollout traces before changing scoring mode or appending a legacy graph")
         if previous["check_scopes"] != scopes:
             raise ValueError("DCC graph extension requires the original check definitions")
     previous = previous if previous is not None else {}
     rollouts = tuple(rollouts)
+    questions = dict(previous.get("questions", {}))
+    for lane in rollouts:
+        questions[_canonical(lane["states"][0].context)] = lane.get("question", "")
     historical_trajectories = previous.get("trajectories", [])
     offset = len(previous.get("occurrences", ()))
     trajectories = []
@@ -406,28 +313,57 @@ def _build_graph(rollouts, checks, distance=None, *, score, previous=None):
         seen.add(identity)
         states.extend(snapshots)
         locations.extend((identity, step) for step in range(len(snapshots)))
-        for step, action in enumerate(rollout["actions"]):
-            original_steps[identity, step] = {"decision_id": action["decision_id"], "decision_order": action.get("decision_order", step)}
-        terminal_occurrence = offset + len(states) - 1 if rollout.get("episode_terminal") else None
+        for step in range(len(snapshots)):
+            action = rollout["actions"][step] if step < len(rollout["actions"]) else {}
+            request = action.get("request", {})
+            original_steps[identity, step] = {
+                "model": _observed_model(action or (rollout["actions"] or [{}])[-1], rollout),
+                "boundary": rollout.get("event_boundaries", {}).get(step),
+                "supports": rollout.get("observation_supports", {}).get(step, []),
+                "decision_id": action.get("decision_id"), "decision_order": action.get("decision_order", step),
+                "episode_id": rollout.get("episode_id", identity), "branch": rollout.get("branch"),
+                "role": rollout.get("role"), "archive_row": request.get("archive_row"),
+                "archive_message_index": request.get("archive_message_index"),
+            }
+        delivery = next((i for i, action in enumerate(rollout["actions"]) if action.get("terminal_delivery")), None)
+        terminal_occurrence = offset + len(states) - len(snapshots) + delivery + 1 if delivery is not None else None
         trajectories.append({
             "id": identity,
             "episode_id": rollout.get("episode_id", identity),
             "production_episode_id": rollout.get("production_episode_id", rollout.get("episode_id", identity)),
             "policy": rollout["policy"],
             "posterior_reference": rollout.get("posterior_reference") is True,
+            "policy_complete": rollout.get("policy_complete", True),
+            "empty_checks": not bool(scopes),
             "context": snapshots[0].context,
             "terminal_score": rollout["terminal_score"],
+            "role": rollout.get("role"),
+            "model": rollout.get("model"),
+            "branch": rollout.get("branch"),
+            "goal": rollout.get("goal"),
+            "parent_decision_id": rollout.get("parent_decision_id"),
+            "parent_tool_call_id": rollout.get("parent_tool_call_id"),
+            "missing": rollout.get("missing", ()),
+            "additional_proofs": rollout.get("additional_proofs", {}),
+            "causal_events": rollout.get("causal_events", ()),
+            "team_events": rollout.get("team_events", ()),
+            "unowned_executions": rollout.get("unowned_executions", ()),
             "termination": rollout.get("termination"),
             "terminal_occurrence": terminal_occurrence,
         })
 
     _check_terminal_scores(historical_trajectories + trajectories)
-    check_ids = {check for scope in scopes for check in scope}
-    exact_nodes, exact_mapping, comparable = _exact_partition(states, check_ids, previous)
-    if distance is None:
-        clusters = [[node] for node in range(len(exact_nodes))]
-    else:
-        clusters = _distance_partition(len(exact_nodes), comparable, previous, *distance)
+    exact_nodes, exact_mapping, comparable = _exact_partition(states, previous)
+    semantic_observations = defaultdict(list)
+    for row in previous.get("occurrences", ()):
+        semantic_observations[row["exact_node"]].append(row)
+    for occurrence, (location, exact_node) in enumerate(zip(locations, exact_mapping, strict=True), start=offset):
+        semantic_observations[exact_node].append(dict(original_steps[location], occurrence=occurrence,
+                                                     rollout=location[0], step=location[1]))
+    semantic_metadata = {}
+    clusters, comparisons = partition(len(exact_nodes), comparable, merge, threshold, conclusion_weight,
+                                      model, previous.get("comparisons", {}), questions,
+                                      observations=semantic_observations, semantic_metadata=semantic_metadata)
     merged_mapping = {exact: node for node, cluster in enumerate(clusters) for exact in cluster}
     positions = {
         (row["rollout"], row["step"]): dict(row, node=merged_mapping[row["exact_node"]])
@@ -450,35 +386,40 @@ def _build_graph(rollouts, checks, distance=None, *, score, previous=None):
                        for location, state in zip(locations, states, strict=True))
     historical_edges = previous.get("edges", [])
     edges = _make_edges(rollouts, positions, ((edge["episode_id"], edge["decision_id"]) for edge in historical_edges))
+    for edge in edges:
+        edge["reward"] = edge.get("process_reward") if score else None
     topology_changed = any(merged_mapping[exact] != node["id"]
                            for node in previous.get("nodes", ()) for exact in node["exact_nodes"])
-    shared_cohort = False
-    if score:
-        _assign_progress_rewards(edges, states, scopes, offset)
-        historical_cohorts = {
-            (row["policy"], row["context"]) for row in historical_trajectories if not row["posterior_reference"]
-        }
-        shared_cohort = any(
-            not row["posterior_reference"] and (row["policy"], row["context"]) in historical_cohorts
-            for row in trajectories
-        )
-    if topology_changed or shared_cohort:
+    if topology_changed:
         historical_edges = [
             dict(edge, source=merged_mapping[edge["exact_source"]], target=merged_mapping[edge["exact_target"]])
             for edge in historical_edges
         ]
     comparison_groups = []
     if score:
+        _conserve_rewards(edges, trajectories)
+        historical_cohorts = {(r["policy"], r["context"]) for r in historical_trajectories if not r["posterior_reference"]}
+        shared_cohort = any(not r["posterior_reference"] and (r["policy"], r["context"]) in historical_cohorts
+                            for r in trajectories)
         if topology_changed or shared_cohort:
-            comparison_groups = _score_edges(historical_edges + edges, historical_trajectories + trajectories)
+            if not topology_changed:
+                historical_edges = [dict(edge) for edge in historical_edges]
+            comparison_groups = _score_decisions(historical_edges + edges, historical_trajectories + trajectories)
         else:
-            historical_groups = previous.get("comparison_groups", [])
-            comparison_groups = historical_groups + _score_edges(edges, trajectories, group_offset=len(historical_groups))
+            comparison_groups = list(previous.get("comparison_groups", ()))
+            comparison_groups.extend(_score_decisions(edges, trajectories, group_offset=len(comparison_groups)))
     return {
+        "schema": FOREST_SCHEMA, "questions": questions, "comparisons": comparisons,
+        "state_representation": "current-grounded-team-information-v1",
+        "merge_settings": dict(model=model, threshold=threshold, conclusion_weight=conclusion_weight),
+        **({"semantic_equivalence": semantic_metadata} if semantic_metadata else {}),
+        "statistics": _statistics(occurrences, historical_trajectories + trajectories, len(historical_edges) + len(edges)),
         "merge": merge,
         "score": score,
+        "edge_unit": "decision",
         "posterior_checks_available": bool(scopes),
         "check_scopes": scopes,
+        "episode_scores": {row["episode_id"]: row["terminal_score"] for row in historical_trajectories + trajectories},
         "trajectories": historical_trajectories + trajectories,
         "occurrences": occurrences,
         "exact_nodes": [{"id": node, "occurrences": members} for node, members in enumerate(exact_nodes)],
@@ -489,33 +430,26 @@ def _build_graph(rollouts, checks, distance=None, *, score, previous=None):
     }
 
 
-def build_exact_graph(rollouts, checks, *, score=False, previous=None):
-    """Group complete snapshots by context, workflow and (p, E, K, V).
-
-    Each rollout supplies id, policy, terminal_score, states and actions. Split
-    actor lanes use an additional shared episode_id. Each action supplies its
-    decision_id and may carry receipts and any other raw execution fields.
-    Mark the original episode's terminal lane with episode_terminal=True to
-    preserve its terminal occurrence independently of the merged state. For
-    local comparisons supply known conditions (materials, permissions and budgets),
-    with pending=False only when no tool call is outstanding. actor_lane identifies
-    comparable actor roles. decision_order can specify absolute episode order when
-    there are multiple lanes of the same role. Set external_material for edges
-    affected by independently delivered inputs.
-
-    Rollouts marked posterior_reference share the graph topology and retain
-    their measured rewards. Training advantage comparisons use the other rollouts.
-
-    Use score=False to build topology and preserve raw outcomes without scoring.
-    Supply previous to append under unchanged check definitions and scoring mode.
-    Original occurrence and exact node IDs remain valid after the append.
-    """
-    return _build_graph(rollouts, checks, score=score, previous=previous)
-
-
-def build_distance_graph(rollouts, checks, *, alpha, threshold, score=False, previous=None):
-    """Apply complete linkage to complete snapshots, with optional edge scoring."""
-    if not 0 < alpha < 1 or not 0 <= threshold <= 1:
-        raise ValueError("DCC distance grouping requires 0 < alpha < 1 and 0 <= threshold <= 1")
-    graph = _build_graph(rollouts, checks, distance=(alpha, threshold), score=score, previous=previous)
-    return dict(graph, alpha=alpha, threshold=threshold)
+def _statistics(occurrences, trajectories, edge_count):
+    lanes = {row["id"]: row for row in trajectories}
+    episodes, models = defaultdict(set), defaultdict(set)
+    initial = {lanes[row["rollout"]]["episode_id"]: set(map(_canonical, row["state"]["facts"] + row["state"]["verification"]))
+               for row in occurrences if row["step"] == 0 and lanes[row["rollout"]]["role"] == "central"}
+    intermediate = defaultdict(set)
+    for row in occurrences:
+        node, state = row["node"], row["state"]
+        lane = lanes[row["rollout"]]
+        episodes[node].add(lane["production_episode_id"])
+        if row.get("model"):
+            models[node].add(row["model"])
+        progress = set(map(_canonical, state["facts"] + state["verification"]))
+        if state["phase"] == "ongoing" and progress - initial.get(lane["episode_id"], set()) and not state["unknown"]:
+            intermediate[node].add(lane["production_episode_id"])
+    memberships = sum(map(len, episodes.values()))
+    shared = sum(len(members) > 1 for members in intermediate.values())
+    return dict(observations=len(occurrences), nodes=len(episodes), action_edges=edge_count,
+                within_episode_compression=len(occurrences)-memberships,
+                cross_episode_compression=memberships-len(episodes),
+                cross_model_nodes=sum(len(m) > 1 for m in models.values()),
+                intermediate_shared_nodes=shared, intermediate_nodes=len(intermediate),
+                intermediate_node_share=shared / len(intermediate) if intermediate else None)

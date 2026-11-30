@@ -354,7 +354,6 @@ class DR2SPExecutorProvider:
             )
             available_tools = self._available_tools()
             if self.training_trace_observer is not None and task.subagent_type == "researcher":
-                task.metadata["dcc_file_research"] = True
                 requested = task.metadata.get("tool_names")
                 if isinstance(requested, list) and all(isinstance(item, str) for item in requested):
                     local = [name for tool in available_tools if (name := getattr(tool, "name", None)) in {"ls", "glob", "grep", "read_file"}]
@@ -406,6 +405,7 @@ class DR2SPExecutorProvider:
                         run_id=run_id,
                         action_id=task.action_id,
                         task_id=stream_task_id,
+                        parent_action_id=task.action_id,
                         continuation_attempt=continuation_attempt,
                         app_config=self.app_config,
                     )

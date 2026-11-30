@@ -1,4 +1,4 @@
-"""Dataset-specific projections of the environment observed by Central during replay."""
+"""Dataset-specific projections of the environment visible to one role during replay."""
 
 from __future__ import annotations
 
@@ -32,6 +32,16 @@ def public_statement(text: str) -> str:
 
 
 def _payloads(text):
+    # A JSON string can itself contain Markdown code fences. Decode the
+    # complete value before looking for the outer closing fence.
+    for opening in re.finditer(r"(?im)^[ \t]*`{3}(?:json)?[ \t]*\n", text):
+        rest = text[opening.end():].lstrip()
+        try:
+            value, end = json.JSONDecoder().raw_decode(rest)
+        except (ValueError, RecursionError):
+            continue
+        if rest[end:].lstrip().startswith("```"):
+            yield value
     for candidate in [text, *_FENCE.findall(text)]:
         try:
             yield json.loads(candidate)
@@ -39,8 +49,21 @@ def _payloads(text):
             continue
 
 
+def public_result_bodies(text):
+    """Read public prose in archived artifact envelopes without mining metadata."""
+    clean = public_statement(text).removesuffix("<|im_end|>").strip()
+    for value in _payloads(clean):
+        if isinstance(value, dict) and value.keys() & {"summary", "artifact_content", "artifact_metadata"}:
+            yield from (value[key] for key in ("summary", "artifact_content", "answer", "content")
+                        if isinstance(value.get(key), str))
+            return
+    if clean:
+        yield clean
+
+
 def _nba(view):
     salaries, contracts, operations, articles = set(), set(), set(), set()
+    trade_terms = set()
     for body in (view.task, *(part.text for part in view.fragments)):
         for match in re.finditer(r"(?im)^\s*(Team [\w -]+?) has a team salary of \$([\d,]+(?:\.\d+)?)", body):
             salaries.add((match[1].strip(), match[2].replace(",", "")))
@@ -48,9 +71,19 @@ def _nba(view):
                          if re.match(r"^Player\s+.+?\s+signed\s+", line, re.I))
         operations.update((label, statement.strip()) for label, statement in
                           re.findall(r"(?im)^\s*([A-Z])\.\s+(Team\s+[^\n]+)", body))
+        trade_terms.update(" ".join(line.split()) for line in body.splitlines()
+                           if re.search(r"\b(?:trade exception|traded player exception|trade bonus|salary cap|"
+                                        r"first apron|second apron|sign-and-trade|matching salary)\b", line, re.I))
         articles.update(re.findall(r"(?im)^#+\s*(Article\s+[IVXLCDM]+(?:,\s*Section\s+\d+[a-z]?)?)\b", body))
     verdict = operation = team = None
+    reported_provisions = set()
     for text in view.statements:
+        for body in public_result_bodies(text):
+            for article, section in re.findall(
+                r"\bArt(?:icle|\.)\s+([IVXLCDM]+)[,\s]+(?:§|Sec(?:tion|\.))\s*(\d+(?:\([a-z0-9]+\))*)",
+                body, re.I,
+            ):
+                reported_provisions.add((article.upper(), section.lower()))
         match = re.search(r"\bAnswer:\s*(True|False)\b", text.replace("**", ""), re.I)
         if match:
             verdict = match[1].lower() == "true"
@@ -58,7 +91,7 @@ def _nba(view):
             who = re.search(r"Problematic Team:\s*([^.;\n]+)", text, re.I)
             operation = op[1].strip() if verdict and op else None
             team = who[1].strip() if verdict and who else None
-    return dict(team_salaries=tuple(sorted(salaries)), player_contracts=tuple(sorted(contracts)),
+    return dict(reported_provisions=tuple(sorted(reported_provisions)), trade_conditions=tuple(sorted(trade_terms)), team_salaries=tuple(sorted(salaries)), player_contracts=tuple(sorted(contracts)),
                 scenario_operations=tuple(sorted(operations)), observed_articles=tuple(sorted(articles)),
                 claimed_violation=verdict, claimed_operation=operation, claimed_team=team)
 
@@ -106,7 +139,18 @@ def _arcs(view, kinds):
 def _finre(view):
     from .dcc_scoring import _finre_label
 
-    pair = re.search(r"\bbetween\s+([\w:.-]+)\s+and\s+([\w:-]+)", view.task, re.I)
+    task = view.task
+    envelope = re.search(r"<sp-subagent-task>(.*?)</sp-subagent-task>", task, re.S)
+    if envelope:
+        assignment = next(_payloads(envelope[1]), None)
+        if isinstance(assignment, dict) and isinstance(assignment.get("task"), str):
+            task = assignment["task"]
+    concept = r"""['"`]?([A-Za-z_][\w:-]*)['"`]?"""
+    pair = re.search(r"\bbetween\s+" + concept + r"\s+and\s+" + concept, task, re.I)
+    if not pair:
+        match = re.search(r"\bsearch for\s+" + concept + r"\s+and\s+" + concept, task, re.I)
+        if match and all(":" in name or re.search(r"[a-z][A-Z]", name) for name in match.groups()):
+            pair = match
     label = None
     for text in view.statements:
         candidates = [text]
@@ -118,7 +162,7 @@ def _finre(view):
         for candidate in candidates:
             if isinstance(candidate, str) and (new := _finre_label(candidate)):
                 label = new
-    return dict(target_elements=pair.groups() if pair else (), element_locators=_locators(view),
+    return dict(target_elements=(pair.groups(),) if pair else (), element_locators=_locators(view),
                 observed_relationships=_arcs(view, {"presentation", "calculation", "definition"}),
                 claimed_relation_error=label)
 
@@ -206,6 +250,37 @@ def _clause(view):
         candidates = tuple(sorted(rows))
     return dict(observed_sections=tuple(sorted(sections)), referenced_sections=tuple(sorted(references)),
                 defined_terms=tuple(sorted(terms)), proposed_discrepancies=candidates)
+
+
+def material_assertions(dataset, text, fragments):
+    """Yield stated domain facts with enough identifiers to verify the binding."""
+    clean = "\n".join(public_result_bodies(text)).replace("**", "").replace("`", "")
+    if not clean:
+        return
+    for part in fragments:
+        if dataset == "rulearena_nba":
+            pattern = r"(?im)^\s*(Team [\w -]+?) has a team salary of \$([\d,]+(?:\.\d+)?)"
+            for match in re.finditer(pattern, part.text):
+                team, value = match.groups()
+                number = re.escape(value).replace(",", ",?")
+                assertion = rf"(?<!\w){re.escape(team)}(?:'s|’s| has a)?\s+team salary(?: of| is|:)?\s*\$\s*{number}(?!\w|[.,]\d)"
+                if any(re.search(assertion, clause, re.I) and
+                       not re.search(r"\b(?:not|never|incorrect|hypothetical|suppose)\b|\?", clause, re.I)
+                       for clause in re.split(r"\n|(?<=[.;])\s+", clean)):
+                    yield "team salary", team.strip(), value, part, match
+        elif dataset.startswith("finauditing"):
+            for match in _INSTANCE.finditer(part.text):
+                attrs = _attrs(match[2])
+                context = attrs.get("contextRef")
+                if not context or match[1] not in clean or context not in clean:
+                    continue
+                # Keep the concept, period identity and value in one assertion.
+                amount = re.compile(r"(?<![\w.,])" + re.escape(match[3]) + r"(?!\w|[.,]\d)")
+                if not any(match[1] in line and context in line and amount.search(line)
+                           for line in clean.splitlines()):
+                    continue
+                obj = (match[1], context, attrs.get("unitRef", ""))
+                yield "reported metric", json.dumps(obj, ensure_ascii=False), match[3], part, match
 
 
 _EXTRACTORS: dict[str, Extractor] = {

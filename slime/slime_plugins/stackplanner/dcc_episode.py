@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 from collections.abc import Mapping
@@ -22,6 +23,11 @@ _OUTPUT_PREFIX = "/mnt/user-data/outputs/"
 
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+@lru_cache(maxsize=8)
+def _tool_config_version(path):
+    return _digest(Path(path).read_text(encoding="utf-8"))
 
 
 @lru_cache(maxsize=8)
@@ -47,6 +53,14 @@ class DCCEpisode:
         self.record_id = f"{episode_id}:{uuid4().hex}"
         self.trace: list[dict[str, Any]] = []
         self._trace_lock = threading.Lock()
+        self.team_config = {
+            "actor": config.dcc_actor_policy or config.hf_checkpoint, "frozen": config.frozen_model,
+            "frozen_endpoint": config.frozen_base_url, "roles": config.dcc_train_roles,
+            "overrides": config.role_overrides, "role_policies": config.dcc_role_policies,
+            "tool_config": _tool_config_version(config_path) if (config_path := os.environ.get("DEER_FLOW_CONFIG_PATH")) else None,
+            "limits": (config.max_iterations, config.max_response_tokens, config.max_context_tokens,
+                       config.max_parallel_delegates, config.subagent_max_turns),
+        }
         self.task_text = self.prompt = prompt
         self.bundle: Path | None = None
         self.public_row: dict[str, Any] | None = None
@@ -66,6 +80,8 @@ class DCCEpisode:
             self.public_row = public
             self._load_sources(public)
             self._append_upload_paths()
+            if question := public.get("question", "").strip():
+                self.task_text = question if question in prompt else prompt
             material = tuple(sorted((row["id"], row["sha256"]) for row in public["documents"]))
             rules = tuple(sorted((row["id"], row["sha256"]) for row in public["rules"]))
             self.context = (public["dataset"], task_id, str(goal), _digest(self.prompt), material, rules)
@@ -145,7 +161,7 @@ class DCCEpisode:
 
     def observe(self, event: dict[str, Any]) -> None:
         with self._trace_lock:
-            self.trace.append(event)
+            self.trace.append(dict(event, episode_id=self.record_id, event_index=len(self.trace)))
 
     def snapshot(self) -> tuple[dict[str, Any], ...]:
         with self._trace_lock:
@@ -168,6 +184,7 @@ class DCCEpisode:
         return {
             "id": self.id,
             "record_id": self.record_id,
+            "team_config": self.team_config,
             "context": self.context,
             "policy": policy,
             "posterior_reference": posterior_reference,

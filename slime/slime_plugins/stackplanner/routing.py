@@ -60,7 +60,7 @@ class RoleRouter:
             route = RoleRoute(role=role, backend=Backend.ACTOR, trainable=True)
         else:
             route = RoleRoute(role=role, backend=Backend.FROZEN, trainable=False)
-        override = self.overrides.get(normalized)
+        override = self.overrides.get(normalized, self.overrides.get("central") if is_central else None)
         if override:
             route = RoleRoute(
                 role=role,
@@ -74,15 +74,26 @@ class RoleRouter:
         return [dataclasses.asdict(self.route(role)) for role in roles]
 
 
-def training_routes(config: TrainingConfig, policy_roles: Iterable[str]) -> RoleRouter:
-    """Keep DCC training on Central and reproduce shared serving in rollout-only runs."""
+def training_routes(config: TrainingConfig, policy_roles: Iterable[str], dataset: str = "") -> RoleRouter:
     if config.dcc_merge == "off":
         return RoleRouter(config.mode, policy_roles, config.role_overrides)
 
-    router = RoleRouter(TrainingMode.CENTRAL_ONLY, policy_roles, force_actor=config.rollout_only)
-    for role, override in config.role_overrides.items():
-        route = router.route(role)
-        if (Backend(override.get("backend", route.backend)) is not route.backend
-                or bool(override.get("trainable", route.trainable)) != route.trainable):
-            raise ValueError(f"DCC role override for {role!r} conflicts with Central-only training")
-    return router
+    roles = tuple(policy_roles)
+    selected = config.dcc_train_roles
+    if selected is None:
+        selected = ["central"]
+        if dataset.startswith("finauditing"):
+            selected.extend(("perception", "coder"))
+        elif dataset in {"nba", "rulearena_nba"}:
+            selected.append("researcher")
+    enabled = {_normalize_role(role) for role in selected}
+    unknown = enabled - {"central", *map(_normalize_role, roles)}
+    if unknown:
+        raise ValueError(f"Unknown DCC training roles: {sorted(unknown)}")
+    overrides = {}
+    for role in ("central", *roles):
+        trainable = _normalize_role(role) in enabled
+        overrides[role] = {"backend": "actor" if trainable or not config.frozen_base_url else "frozen", "trainable": trainable}
+    for role, settings in config.role_overrides.items():
+        overrides.setdefault(role, {}).update(settings)
+    return RoleRouter(config.mode, roles, overrides)

@@ -81,12 +81,11 @@ def test_dcc_routes_train_only_central(rollout_only, specialist_backend):
         assert router.route(role).trainable is False
 
 
-def test_dcc_rejects_shared_training_and_trainable_specialist_overrides():
-    with pytest.raises(ValueError, match="DCC is supported with central-only training"):
-        TrainingConfig(run_id="dcc-shared", mode=TrainingMode.SHARED_ALL_AGENTS, dcc_merge="exact").validate()
-    config = TrainingConfig(dcc_merge="exact", role_overrides={"researcher": {"trainable": True}})
-    with pytest.raises(ValueError, match="role override.*conflicts with Central-only training"):
-        training_routes(config, POLICY_ROLES)
+def test_team_graph_routes_configured_roles_for_training():
+    config = TrainingConfig(dcc_merge="exact", dcc_train_roles=["central", "researcher"])
+    router = training_routes(config, POLICY_ROLES)
+    assert router.route("central").trainable and router.route("researcher").trainable
+    assert not router.route("coder").trainable
 
 
 def test_backend_and_trainable_overrides_are_independent():

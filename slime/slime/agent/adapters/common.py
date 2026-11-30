@@ -585,6 +585,7 @@ def _turn_from_sglang_response(prompt_ids: list[int], data: Any) -> TurnRecord:
         output_ids=output_ids,
         finish_reason=str(finish),
         output_log_probs=output_log_probs,
+        weight_version=str(meta["weight_version"]) if meta.get("weight_version") is not None else None,
     )
 
 

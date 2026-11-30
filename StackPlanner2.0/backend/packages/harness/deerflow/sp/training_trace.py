@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import threading
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -64,6 +63,14 @@ def _message(message: BaseMessage) -> dict[str, Any]:
 
 def _state_messages(state: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     return [_message(message) for message in (state or {}).get("messages", []) if isinstance(message, BaseMessage)]
+
+
+def memory_origins(state):
+    stack = state.get("sp_task_memory")
+    entries = stack.get("entries", ()) if isinstance(stack, Mapping) else ()
+    return {row["id"]: row["metadata"]["action_id"] for row in entries
+            if isinstance(row, Mapping) and row.get("id") and isinstance(row.get("metadata"), Mapping)
+            and row["metadata"].get("action_id") and row.get("action") == "observe"}
 
 
 def record_central_scope_end(observer: TraceObserver, state: Mapping[str, Any]) -> None:
@@ -136,22 +143,16 @@ def _bounded_receipts(request, tools):
                     payload = None
                 if isinstance(payload, dict):
                     minimal = {k: payload[k] for k in ("action_type", "completion_status", "stop_reason") if k in payload}
-                    minimal["dcc_handoff"] = "truncated"
-                    compact = json.dumps(minimal, ensure_ascii=False)
-                    if cost(compact) <= remaining:
-                        replacement = compact
-                    kept = []
-                    for block in re.findall(r"<dcc_evidence>(.*?)</dcc_evidence>", str(payload.get("result") or ""), re.S):
-                        try:
-                            entries = json.loads(block)
-                        except (ValueError, RecursionError):
-                            continue
-                        for entry in entries if isinstance(entries, list) else ():
-                            evidence = json.dumps([*kept, entry], ensure_ascii=False, separators=(",", ":"))
-                            compact = json.dumps({**minimal, "result": f"<dcc_evidence>{evidence}</dcc_evidence>"}, ensure_ascii=False)
-                            if cost(compact) <= remaining:
-                                kept.append(entry)
-                                replacement = compact
+                    result = str(payload.get("result") or "")
+                    lo, hi = 0, len(result)
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        compact = json.dumps({**minimal, "result": result[:mid] + "...<truncated>"}, ensure_ascii=False)
+                        if cost(compact) <= remaining:
+                            replacement = compact
+                            lo = mid + 1
+                        else:
+                            hi = mid - 1
             elif isinstance(body, str):
                 lo, hi = 0, len(body)
                 while lo < hi:
@@ -192,9 +193,10 @@ class SPTrainingTraceScope:
         self.assignment = _digest(tuple(" ".join(part.split()) for part in assignment)) if assignment is not None else None
         self.max_parallel_delegates = max_parallel_delegates
         self._lock = threading.Lock()
-        self._last_decision: str | None = None
         self._owners: dict[str, str] = {}
         self._pending: set[str] = set()
+        self._undelivered: set[str] = set()
+        self._visible: set[tuple] = set()
 
     def emit(self, kind: str, **event: Any) -> None:
         self.observer(
@@ -241,12 +243,24 @@ class SPTrainingTraceScope:
             conditions["delegated_assignment"] = self.assignment
         if "web_search" in names:
             conditions["web_search"] = web_search_limits(list(state.get("messages", [])))
+        first_visible = []
         with self._lock:
-            self._last_decision = decision_id
-            pending = sorted(self._pending)
+            for message in request.messages:
+                if isinstance(message, ToolMessage):
+                    receipt = message.tool_call_id, _digest(message.content)
+                    if receipt not in self._visible:
+                        first_visible.append({"tool_call_id": message.tool_call_id, "content_digest": receipt[1],
+                                              "origin_decision_id": self._owners.get(message.tool_call_id)})
+                        self._visible.add(receipt)
+                    self._undelivered.discard(message.tool_call_id)
+                    self._undelivered.discard(message.additional_kwargs.get("source_tool_call_id"))
+            pending = sorted(self._pending | self._undelivered)
         self.emit(
             "model_request",
             decision_id=decision_id,
+            effective_history=True,
+            memory_origins=memory_origins(request.state),
+            first_visible_receipts=first_visible,
             messages=[_message(message) for message in request.messages],
             system=_message(request.system_message) if request.system_message is not None else None,
             tools=names,
@@ -268,13 +282,14 @@ class SPTrainingTraceScope:
                 for call in message["tool_calls"]:
                     if call.get("id"):
                         self._owners[call["id"]] = decision_id
+                        self._undelivered.add(call["id"])
         self.emit("model_response", decision_id=decision_id, messages=messages)
 
     def begin_tool(self, request: ToolCallRequest) -> tuple[str | None, dict[str, Any]]:
         call = deepcopy(dict(request.tool_call))
         call_id = call.get("id")
         with self._lock:
-            decision_id = self._owners.get(call_id, self._last_decision)
+            decision_id = self._owners.get(call_id)
             if call_id:
                 self._pending.add(call_id)
         self.emit("tool_start", decision_id=decision_id, call=call)
