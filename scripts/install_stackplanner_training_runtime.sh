@@ -25,13 +25,13 @@ fi
 python -m pip install --editable "${sglang_source}/python" \
   --no-deps --no-build-isolation
 
-# Install only the embedded graph runtime.  The full DeerFlow HTTP server uses
-# the harness `server` extra in StackPlanner2.0/backend and has a gRPC contract
+# Install only the external native graph runtime.  The full DeerFlow HTTP server uses
+# the harness `server` extra in the external SP backend and has a gRPC contract
 # that cannot coexist with SGLang in this process.  The complete transitive
 # closure is hashed so a later PyPI release cannot silently change a rebuild.
 python -m pip install --require-hashes --requirement "${runtime_lock}"
 python -m pip install --no-deps --editable \
-  "${repo_root}/StackPlanner2.0/backend/packages/harness"
+  "${SP_NATIVE_ROOT}/backend/packages/harness"
 python -m pip uninstall -y \
   langgraph-api \
   langgraph-cli \

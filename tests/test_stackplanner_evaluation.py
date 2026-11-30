@@ -315,7 +315,7 @@ def test_prediction_resume_ignores_only_search_verification_timestamp(tmp_path):
     records = tmp_path / "records.jsonl"
     metadata = tmp_path / "metadata.json"
     search = {
-        "provider": "deerflow.community.search_r1.tools:web_search_tool",
+        "provider": "dcc_harness.search_r1:web_search_tool",
         "endpoint": "http://retriever.example:8000",
         "index_sha256": "a" * 64,
         "corpus_sha256": "b" * 64,
@@ -527,3 +527,13 @@ def test_judge_state_resumes_success_and_publishes_only_complete(tmp_path):
     assert report["complete"] is True
     assert report["overall_micro"]["judge_successes"] == 630
     assert len((tmp_path / "results.jsonl").read_text().splitlines()) == 630
+
+
+def test_retired_prediction_entrypoint_stops_before_any_service_or_output():
+    import asyncio
+    from types import SimpleNamespace
+
+    from scripts.generate_evaluation_predictions import _run
+
+    with pytest.raises(RuntimeError, match="retired SP model-factory hook"):
+        asyncio.run(_run(SimpleNamespace()))

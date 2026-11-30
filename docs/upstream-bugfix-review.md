@@ -1,5 +1,9 @@
 # StackPlanner training branch review
 
+Historical record for the retired embedded SP checkout. The commands and
+results below describe that snapshot, not the current DCCv2 runtime.
+Use `clause_training.md` for the active workflow.
+
 Reviewed on 2026-10-16 against Harness-RL's original tree (`740f24c`).
 That tree is identical to the upstream common base (`eacd95be`); the projects
 have different Git histories. Changes are selectively ported so the optional
@@ -56,7 +60,7 @@ constitute a full distributed model-training run.
 
 Validation: 232 training/normalization/scheduling tests passed
 with one skipped; all 11 Search-R1 tool tests passed. The OLE policy-gradient
-and optimizer tests passed in FP32/BF16 across eight independent GPU workers
-(48 GPU checks). Ruff lint/format checks and `git diff --check` passed.
+and optimizer tests passed in FP32/BF16 (48 GPU checks). Ruff lint/format
+checks and `git diff --check` passed.
 The post-change full-backend attempt still stopped at collection because
 Blockbuster was unavailable.

@@ -19,18 +19,18 @@ import sys
 from pathlib import Path
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tests.test_agent._fakes import FakeSGLangServer, FakeTokenizer  # noqa: E402
-
 from slime.agent.adapters import anthropic, openai  # noqa: E402
-from slime.agent.adapters.common import _turn_from_sglang_response  # noqa: E402
+from slime.agent.adapters.common import Session, _sampling_params, _turn_from_sglang_response  # noqa: E402
 from slime.agent.parsing import parse_model_output, parse_xml_tool_uses  # noqa: E402
 from slime.utils.types import Sample  # noqa: E402
+from tests.test_agent._fakes import FakeSGLangServer, FakeTokenizer  # noqa: E402
 
 NUM_GPUS = 0
 
@@ -94,6 +94,46 @@ def test_openai_session_id_prefers_bearer_then_body():
     assert openai._request_session_id(req, {}) == "default"
 
 
+@pytest.mark.parametrize("defaults", [{"seed": 42}, {"sampling_seed": 42}, {"seed": 42, "sampling_seed": 42}])
+@pytest.mark.parametrize("body", [{}, {"seed": 17}])
+def test_sampling_defaults_normalize_seed_without_mutation_and_body_takes_priority(defaults, body):
+    original_defaults, original_body = dict(defaults), dict(body)
+    session = Session(sampling_defaults=defaults)
+    params = _sampling_params(session, body, max_token_keys=(), stop_keys=())
+    assert params["sampling_seed"] == body.get("seed", 42)
+    assert "seed" not in params
+    assert session.sampling_defaults == original_defaults
+    assert defaults == original_defaults and body == original_body
+
+
+def test_sampling_defaults_reject_conflicting_seed_spellings_locally():
+    defaults = {"seed": 42, "sampling_seed": 43}
+    with pytest.raises(ValueError, match="seed and sampling_seed conflict"):
+        _sampling_params(Session(sampling_defaults=defaults), {}, max_token_keys=(), stop_keys=())
+    assert defaults == {"seed": 42, "sampling_seed": 43}
+
+
+@pytest.mark.parametrize("defaults,body,expected", [
+    ({"seed": None}, {}, None),
+    ({"sampling_seed": None}, {}, None),
+    ({"seed": None, "sampling_seed": None}, {"seed": None}, None),
+    ({"seed": None, "sampling_seed": 42}, {"seed": None}, 42),
+    ({"seed": 42, "sampling_seed": None}, {"seed": None}, 42),
+    ({"seed": 42, "sampling_seed": 42}, {"seed": None}, 42),
+    ({}, {"seed": None}, None),
+    ({"seed": None, "sampling_seed": None}, {"seed": 17}, 17),
+])
+def test_null_seeds_are_unspecified_without_mutating_defaults_or_body(defaults, body, expected):
+    original_defaults, original_body = dict(defaults), dict(body)
+    params = _sampling_params(Session(sampling_defaults=defaults), body, max_token_keys=(), stop_keys=())
+    assert "seed" not in params
+    if expected is None:
+        assert "sampling_seed" not in params
+    else:
+        assert params["sampling_seed"] == expected
+    assert defaults == original_defaults and body == original_body
+
+
 # ===========================================================================
 # §2 translation (wire -> chat-template messages)
 # ===========================================================================
@@ -124,12 +164,8 @@ def test_anthropic_translation_keeps_tool_results_thinking_and_tools():
         },
         {"role": "tool", "content": "result"},
     ]
-    tools = anthropic._tools_to_chat_tools(
-        [{"name": "lookup", "description": "search", "input_schema": {"type": "object"}}]
-    )
-    assert tools == [
-        {"type": "function", "function": {"name": "lookup", "description": "search", "parameters": {"type": "object"}}}
-    ]
+    tools = anthropic._tools_to_chat_tools([{"name": "lookup", "description": "search", "input_schema": {"type": "object"}}])
+    assert tools == [{"type": "function", "function": {"name": "lookup", "description": "search", "parameters": {"type": "object"}}}]
 
 
 def test_openai_translation_developer_to_system_and_tool_calls_to_dict():
@@ -140,9 +176,7 @@ def test_openai_translation_developer_to_system_and_tool_calls_to_dict():
             {
                 "role": "assistant",
                 "content": None,
-                "tool_calls": [
-                    {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": '{"q": "slime"}'}}
-                ],
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": '{"q": "slime"}'}}],
             },
             {"role": "tool", "tool_call_id": "call_1", "content": "found"},
         ]
@@ -163,10 +197,7 @@ def test_openai_translation_developer_to_system_and_tool_calls_to_dict():
 
 def test_openai_reply_preserves_all_parallel_tool_calls_for_wire_and_replay():
     parsed = parse_model_output(
-        (
-            "<tool_call><function=lookup><parameter=q>slime</parameter></function></tool_call>"
-            "<tool_call><function=fetch><parameter=url>docs</parameter></function></tool_call>"
-        ),
+        ("<tool_call><function=lookup><parameter=q>slime</parameter></function></tool_call><tool_call><function=fetch><parameter=url>docs</parameter></function></tool_call>"),
         tools_schema=[
             {"function": {"name": "lookup"}},
             {"function": {"name": "fetch"}},
@@ -220,9 +251,113 @@ def test_sglang_response_preserves_exact_tokens_logprobs_and_finish_reason():
     assert turn.finish_reason == "length"
 
 
+@pytest.mark.parametrize("reference_ids", [[101, 102, 103], [102]])
+def test_sglang_response_rejects_missing_or_extra_logprob_tokens(reference_ids):
+    with pytest.raises(RuntimeError, match="output token/logprob count mismatch"):
+        _turn_from_sglang_response(
+            [1, 2],
+            {
+                "output_ids": reference_ids,
+                "meta_info": {"output_token_logprobs": [[-0.1, 102], [-0.2, 103]]},
+            },
+        )
+
+
+def test_sglang_response_rejects_same_length_token_stream_substitution():
+    with pytest.raises(RuntimeError, match="id mismatch at output position 1"):
+        _turn_from_sglang_response(
+            [1, 2],
+            {
+                "output_ids": [101, 102],
+                "meta_info": {"output_token_logprobs": [[-0.1, 101], [-0.2, 999]]},
+            },
+        )
+
+
+@pytest.mark.parametrize("reference_ids", [None, "101", [True], [101.0]])
+def test_sglang_response_rejects_malformed_independent_token_ids(reference_ids):
+    with pytest.raises(RuntimeError, match="output_ids"):
+        _turn_from_sglang_response(
+            [1, 2],
+            {"output_ids": reference_ids, "meta_info": {"output_token_logprobs": [[-0.1, 101]]}},
+        )
+
+
+@pytest.mark.parametrize("completion_tokens", [None, True, -1, 1.0, "1", 0, 2])
+def test_sglang_response_rejects_invalid_or_inconsistent_completion_count(completion_tokens):
+    with pytest.raises(RuntimeError, match="completion.token"):
+        _turn_from_sglang_response(
+            [1, 2],
+            {"meta_info": {"completion_tokens": completion_tokens, "output_token_logprobs": [[-0.1, 101]]}},
+        )
+
+
+@pytest.mark.parametrize("include_ids,include_count", [(False, False), (False, True), (True, False), (True, True)])
+def test_sglang_response_keeps_legacy_optional_field_compatibility(include_ids, include_count):
+    data = {"meta_info": {"output_token_logprobs": [[-0.1, 101], [-0.2, 102]]}}
+    if include_ids:
+        data["output_ids"] = [101, 102]
+    if include_count:
+        data["meta_info"]["completion_tokens"] = 2
+    turn = _turn_from_sglang_response([1, 2], data)
+    assert turn.output_ids == [101, 102]
+    assert turn.output_log_probs == [-0.1, -0.2]
+
+
+@pytest.mark.parametrize("finish", [{"type": "stop", "matched": 202}, {"type": "stop", "matched": "<STOP>"}, {"type": "length"}])
+def test_sglang_response_preserves_eos_and_stop_ids_without_retokenizing_text(finish):
+    turn = _turn_from_sglang_response(
+        [1, 2],
+        {
+            "text": "visible answer without the terminal marker",
+            "output_ids": [201, 202],
+            "meta_info": {
+                "completion_tokens": 2,
+                "output_token_logprobs": [[-0.3, 201], [-0.2, 202]],
+                "finish_reason": finish,
+            },
+        },
+    )
+    assert turn.output_ids == [201, 202]
+    assert turn.output_log_probs == [-0.3, -0.2]
+    assert turn.finish_reason == finish["type"]
+
+
+def test_sglang_response_accepts_consistent_empty_output():
+    turn = _turn_from_sglang_response(
+        [1, 2],
+        {"output_ids": [], "meta_info": {"completion_tokens": 0, "output_token_logprobs": []}},
+    )
+    assert turn.output_ids == [] and turn.output_log_probs == []
+
+
 # ===========================================================================
 # §3 non-stream JSON + token capture (real HTTP, real /generate)
 # ===========================================================================
+
+
+def test_openai_rejects_inconsistent_upstream_ids_before_recording_a_trajectory():
+    class MissingPrefixServer(FakeSGLangServer):
+        async def _handle(self, request):
+            response = await super()._handle(request)
+            data = json.loads(response.body)
+            data["meta_info"]["output_token_logprobs"] = data["meta_info"]["output_token_logprobs"][1:]
+            return web.json_response(data)
+
+    async def run_case():
+        async with MissingPrefixServer([[(-0.1, 101), (-0.2, 102)]]) as sglang:
+            adapter = openai.OpenAIAdapter(tokenizer=FakeTokenizer(), sglang_url=sglang.url)
+            adapter.open_session("sid-corrupt")
+            async with TestClient(TestServer(adapter.app)) as client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer sid-corrupt"},
+                    json={"model": "m", "messages": [{"role": "user", "content": "public synthetic input"}]},
+                )
+                assert response.status == 500
+            assert await _drain(adapter, "sid-corrupt") == []
+
+    asyncio.run(run_case())
 
 
 def test_anthropic_messages_nonstream_records_token_segments():
@@ -286,6 +421,118 @@ def test_openai_chat_completions_nonstream_records_token_segments():
         assert data["choices"][0]["finish_reason"] == "stop"
         assert sglang.requests[0]["sampling_params"]["max_new_tokens"] == 4
         assert len(samples) == 1 and samples[0].tokens[-1] == 201 and samples[0].loss_mask[-1] == 1
+
+    asyncio.run(run_case())
+
+
+def test_openai_lora_thinking_and_sampling_overrides_reach_generation():
+    class Tokenizer(FakeTokenizer):
+        def apply_chat_template(self, *args, enable_thinking=True, **kwargs):
+            assert enable_thinking is False
+            return super().apply_chat_template(*args, **kwargs)
+
+    async def run_case():
+        async with FakeSGLangServer([[(-0.3, 201)]]) as sglang:
+            adapter = openai.OpenAIAdapter(
+                tokenizer=Tokenizer(outputs={(201,): "hello"}),
+                sglang_url=sglang.url,
+                generation_kwargs={"lora_path": "central-adapter"},
+            )
+            adapter.open_session("sid-lora")
+            async with TestClient(TestServer(adapter.app)) as client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer sid-lora"},
+                    json={"model": "m", "max_tokens": 4, "temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "seed": 17,
+                          "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user", "content": "hi"}]},
+                )
+                assert response.status == 200
+            samples = await _drain(adapter, "sid-lora")
+            assert sglang.requests[0]["lora_path"] == "central-adapter"
+            params = sglang.requests[0]["sampling_params"]
+            assert {key: params[key] for key in ("temperature", "top_p", "top_k", "min_p", "sampling_seed")} == {
+                "temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "sampling_seed": 17}
+            assert samples[0].tokens[-1] == 201
+
+    asyncio.run(run_case())
+
+
+@pytest.mark.parametrize("adapter_class,path", [(openai.OpenAIAdapter, "/v1/chat/completions"), (anthropic.AnthropicAdapter, "/v1/messages")])
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_seed_defaults_never_post_the_invalid_seed_key_to_sglang(adapter_class, path, conflicting):
+    async def run_case():
+        defaults = {"seed": 42, "sampling_seed": 43 if conflicting else 42}
+        async with FakeSGLangServer([[(-0.3, 201)]]) as sglang:
+            adapter = adapter_class(tokenizer=FakeTokenizer(outputs={(201,): "hello"}), sglang_url=sglang.url)
+            adapter.open_session("sid-seed-defaults", sampling_defaults=defaults)
+            async with TestClient(TestServer(adapter.app)) as client:
+                response = await client.post(
+                    path,
+                    headers={"Authorization": "Bearer sid-seed-defaults"},
+                    json={"model": "m", "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]},
+                )
+                assert response.status == (500 if conflicting else 200)
+            samples = await _drain(adapter, "sid-seed-defaults")
+            if conflicting:
+                assert sglang.requests == []
+                assert samples == []
+            else:
+                assert len(sglang.requests) == 1
+                params = sglang.requests[0]["sampling_params"]
+                assert "seed" not in params and params["sampling_seed"] == 42
+                assert len(samples) == 1
+        assert defaults == {"seed": 42, "sampling_seed": 43 if conflicting else 42}
+
+    asyncio.run(run_case())
+
+
+@pytest.mark.parametrize("default_seed", [None, 42])
+def test_openai_null_seed_reaches_sglang_without_null_or_invalid_seed_keys(default_seed):
+    async def run_case():
+        async with FakeSGLangServer([[(-0.3, 201)]]) as sglang:
+            adapter = openai.OpenAIAdapter(tokenizer=FakeTokenizer(outputs={(201,): "hello"}), sglang_url=sglang.url)
+            adapter.open_session("sid-null-seed", sampling_defaults={"seed": default_seed, "sampling_seed": None})
+            async with TestClient(TestServer(adapter.app)) as client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer sid-null-seed"},
+                    json={"model": "m", "seed": None, "messages": [{"role": "user", "content": "hi"}]},
+                )
+                assert response.status == 200
+            assert len(sglang.requests) == 1
+            params = sglang.requests[0]["sampling_params"]
+            assert "seed" not in params
+            assert params.get("sampling_seed") == default_seed
+            if default_seed is None:
+                assert "sampling_seed" not in params
+            assert len(await _drain(adapter, "sid-null-seed")) == 1
+
+    asyncio.run(run_case())
+
+
+def test_generation_override_cannot_replace_tokens_or_sampling():
+    with pytest.raises(ValueError, match="only lora_path"):
+        openai.OpenAIAdapter(tokenizer=FakeTokenizer(), sglang_url="http://unused", generation_kwargs={"input_ids": [1]})
+
+
+def test_terminal_eos_is_hidden_on_wire_and_preserved_in_trajectory():
+    async def run_case():
+        async with FakeSGLangServer([[(-0.3, 201), (-0.2, 202)]]) as sglang:
+            tok = FakeTokenizer(outputs={(201,): "hello", (201, 202): "hello<|im_end|>"})
+            tok.eos_token_id = 202
+            adapter = openai.OpenAIAdapter(tokenizer=tok, sglang_url=sglang.url)
+            adapter.open_session("sid-eos")
+            async with TestClient(TestServer(adapter.app)) as client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer sid-eos"},
+                    json={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+                )
+                result = await response.json()
+            samples = await _drain(adapter, "sid-eos")
+            assert result["choices"][0]["message"]["content"] == "hello"
+            assert samples[0].tokens[-2:] == [201, 202]
+            assert samples[0].rollout_log_probs[-2:] == [-0.3, -0.2]
 
     asyncio.run(run_case())
 
@@ -406,9 +653,7 @@ def test_anthropic_multiturn_wire_roundtrip_and_token_capture():
             adapter.open_session("sid-mt")
             client = TestClient(TestServer(adapter.app))
             await client.start_server()
-            tools = [
-                {"name": "lookup", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}}
-            ]
+            tools = [{"name": "lookup", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}}]
             try:
                 first = await client.post(
                     "/v1/messages",
@@ -434,9 +679,7 @@ def test_anthropic_multiturn_wire_roundtrip_and_token_capture():
                             {"role": "assistant", "content": fdata["content"]},
                             {
                                 "role": "user",
-                                "content": [
-                                    {"type": "tool_result", "tool_use_id": tool_use["id"], "content": "found"}
-                                ],
+                                "content": [{"type": "tool_result", "tool_use_id": tool_use["id"], "content": "found"}],
                             },
                         ],
                     },
@@ -451,9 +694,7 @@ def test_anthropic_multiturn_wire_roundtrip_and_token_capture():
         assert tool_use["name"] == "lookup" and tool_use["input"] == {"query": "slime"}
         # both turns routed to the same sid; the adapter posted the growing prompt.
         assert sglang.routing_keys == ["sid-mt", "sid-mt"]
-        assert (
-            sglang.requests[1]["input_ids"][: len(sglang.requests[0]["input_ids"])] == sglang.requests[0]["input_ids"]
-        )
+        assert sglang.requests[1]["input_ids"][: len(sglang.requests[0]["input_ids"])] == sglang.requests[0]["input_ids"]
         # finish_session produces at least one aligned, partly-trained sample.
         assert samples
         for s in samples:

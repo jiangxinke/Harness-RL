@@ -31,7 +31,7 @@ from .routing import Backend, RoleRouter
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SENSITIVE_OPTION_MARKERS = ("api-key", "password", "secret", "credential", "auth-token")
-_SEARCH_R1_PROVIDER = "deerflow.community.search_r1.tools:web_search_tool"
+_SEARCH_R1_PROVIDER = "dcc_harness.search_r1:web_search_tool"
 
 
 class PreflightError(RuntimeError):
@@ -153,6 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("train", "--clip-epsilon", type=float)
     add("train", "--optimizer")
     add("train", "--save-interval", type=int)
+    add("train", "--checkpoint-save-mode", choices=("full", "weights_only"))
     add("train", "--eval-interval", type=int)
     add("train", "--ole-enabled", action=argparse.BooleanOptionalAction)
     add("train", "--ole-threshold-percent", type=float)
@@ -162,6 +163,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("rollout", "--rollout-batch-size", type=int)
     add("rollout", "--temperature", type=float)
     add("rollout", "--top-p", type=float)
+    add("rollout", "--frozen-use-eval-sampling", action=argparse.BooleanOptionalAction)
     add("rollout", "--max-context-tokens", type=int)
     add("rollout", "--max-response-tokens", type=int)
     add("rollout", "--episode-timeout-seconds", type=int)
@@ -182,6 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("hardware", "--context-parallel-size", type=int)
     add("hardware", "--data-parallel-size", type=int)
     add("hardware", "--expert-parallel-size", type=int)
+    add("hardware", "--rollout-num-gpus", type=int)
     add("hardware", "--colocate", action=argparse.BooleanOptionalAction)
     add("hardware", "--offload", action=argparse.BooleanOptionalAction)
     add("hardware", "--fully-async", action=argparse.BooleanOptionalAction)
@@ -343,6 +346,29 @@ def _search_r1_config_check(config: TrainingConfig) -> CheckResult:
     )
 
 
+def _retrieval_identity(config: TrainingConfig, *, live: bool = False) -> dict[str, Any]:
+    """Keep legacy retrieval gates; document benchmarks use native file tools."""
+    if config.experiment != Experiment.BENCHMARK:
+        return _search_r1_service_identity(config) if live else _search_r1_identity(config)
+    path = _path(config.deer_flow_config_path)
+    raw = _read_mapping(path)
+    tools = raw.get("tools", [])
+    names = {item.get("name") for item in tools if isinstance(item, dict)}
+    if "read_file" not in names or names & {"web_search", "web_fetch"}:
+        raise ValueError("CLAUSE benchmark requires native file tools, without Search-R1/web retrieval")
+    return {"provider": "native-benchmark-files", "config_path": str(path), "config_sha256": _sha256(path), "tools": sorted(names)}
+
+
+def _retrieval_config_check(config: TrainingConfig) -> CheckResult:
+    if config.experiment != Experiment.BENCHMARK:
+        return _search_r1_config_check(config)
+    try:
+        identity = _retrieval_identity(config)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return CheckResult("benchmark file configuration", False, str(exc))
+    return CheckResult("benchmark file configuration", True, str(identity))
+
+
 def _search_r1_service_identity(config: TrainingConfig) -> dict[str, Any]:
     identity = _search_r1_identity(config)
     request_body = json.dumps(
@@ -461,6 +487,32 @@ def _output_check(config: TrainingConfig) -> CheckResult:
     return CheckResult("run output", ok, f"{run_dir}; writable ancestor={probe}")
 
 
+def _benchmark_checkpoint_space_check(config: TrainingConfig) -> CheckResult:
+    """Check a conservative floor, not a promise that optimizer state will fit."""
+    model = _path(config.hf_checkpoint)
+    try:
+        index = model / "model.safetensors.index.json"
+        weights = int(json.loads(index.read_text(encoding="utf-8"))["metadata"]["total_size"]) if index.exists() else sum(p.stat().st_size for p in model.glob("*.safetensors"))
+        if weights <= 0:
+            raise ValueError("cannot determine local safetensors weight bytes")
+        # BF16 Adam saves model (2 bytes/parameter), FP32 master parameters and
+        # two FP32 moments: seven HF-weight copies, plus one HF export. The
+        # measured 8B checkpoint confirms this ratio. Other optimizers retain
+        # the weight-only floor; custom state dtypes/temporary files may add more.
+        if config.checkpoint_save_mode == "weights_only":
+            minimum = 2 * weights + max(1024 ** 3, weights // 20)
+        else:
+            copies = 8 if config.optimizer == "adam" else 2
+            minimum = weights * (copies + (not _path(config.reference_checkpoint).exists()))
+        probe = config.run_dir.parent
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free = shutil.disk_usage(probe).free
+        return CheckResult("benchmark checkpoint disk floor", free >= minimum, f"mode={config.checkpoint_save_mode}; free={free}; checkpoint/export estimate={minimum} bytes; weights_only reserves two HF versions plus headroom; full Adam assumes BF16 weights and FP32 master/moments")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return CheckResult("benchmark checkpoint disk floor", False, str(exc))
+
+
 def _topology_check(config: TrainingConfig) -> CheckResult:
     total = config.num_nodes * config.gpus_per_node
     model_parallel = config.tensor_parallel_size * config.pipeline_parallel_size * config.context_parallel_size
@@ -537,12 +589,14 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
         str(run_dir / "checkpoints/hf_step_{rollout_id}"),
         "--save-interval",
         str(config.save_interval),
+        "--checkpoint-save-mode",
+        config.checkpoint_save_mode,
         "--prompt-data",
         prompt_data,
         "--custom-generate-function-path",
-        config.custom_generate_function,
+        config.custom_generate_function.replace(":", "."),
         "--custom-reward-post-process-path",
-        config.reward_post_process_function,
+        config.reward_post_process_function.replace(":", "."),
         "--input-key",
         config.input_key,
         "--label-key",
@@ -620,6 +674,11 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
         )
     if config.colocate:
         args.append("--colocate")
+    else:
+        rollout_gpus = config.rollout_num_gpus
+        if rollout_gpus is None:
+            rollout_gpus = config.num_nodes * config.gpus_per_node
+        args.extend(("--rollout-num-gpus", str(rollout_gpus)))
     if config.offload:
         args.append("--offload")
     if config.rollout_only:
@@ -636,16 +695,25 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
     return tuple(args)
 
 
+def _runtime_integration_check(config: TrainingConfig) -> CheckResult:
+    if config.custom_generate_function.replace(":", ".") != "slime_plugins.stackplanner.benchmark_training.generate":
+        return CheckResult("native training integration", False, "Legacy generation hooks require the retired SP runtime; use a BENCHMARK profile such as configs/clause_central.yaml")
+    root = _path(config.stackplanner_path)
+    ok = (root / "dcc_harness/datasets/benchmark_plugins.py").is_file()
+    return CheckResult("native training integration", ok, f"native DCCv2 dataset plugin: {root}")
+
+
 def build_plan(config: TrainingConfig) -> LaunchPlan:
     stackplanner = _path(config.stackplanner_path)
     slime = _path(config.slime_path)
     megatron = _path(config.megatron_path)
     checks = [
+        _runtime_integration_check(config),
         _path_check("StackPlanner repository", config.stackplanner_path, directory=True),
         _path_check("slime repository", config.slime_path, directory=True),
         _path_check("Megatron repository", config.megatron_path, directory=True),
         _path_check("StackPlanner runtime config", config.deer_flow_config_path),
-        _search_r1_config_check(config),
+        _retrieval_config_check(config),
         _module_check("StackPlanner Python package", "deerflow", stackplanner / "backend/packages/harness"),
         _module_check("slime Python package", "slime", slime),
         _module_check("Megatron training package", "megatron.training", megatron),
@@ -654,7 +722,9 @@ def build_plan(config: TrainingConfig) -> LaunchPlan:
         _function_check("StackPlanner reward post-process hook", config.reward_post_process_function, slime),
         _data_check(config),
         _model_check("actor checkpoint", config.hf_checkpoint),
-        _model_check("reference checkpoint", config.reference_checkpoint, require_hf_config=False),
+        CheckResult("reference checkpoint", True, "benchmark rollout-only loads HF weights without a Megatron reference")
+        if config.experiment is Experiment.BENCHMARK and config.rollout_only and config.kl_coefficient == 0
+        else _model_check("reference checkpoint", config.reference_checkpoint, require_hf_config=False),
         _tokenizer_check(config),
         _port_check("adapter port", config.adapter_host, config.adapter_port),
         _port_check("SGLang/router port", config.sglang_router_host, config.sglang_router_port),
@@ -662,6 +732,8 @@ def build_plan(config: TrainingConfig) -> LaunchPlan:
         _topology_check(config),
         _output_check(config),
     ]
+    if (config.experiment is Experiment.BENCHMARK or config.checkpoint_save_mode == "weights_only") and not config.rollout_only:
+        checks.append(_benchmark_checkpoint_space_check(config))
     if config.ole_enabled:
         for name in ("generate_rollout", "apply_selection_to_advantages"):
             checks.append(_function_check(f"OLE {name} hook", f"slime_plugins.stackplanner.ole.{name}", slime))
@@ -708,6 +780,7 @@ def build_plan(config: TrainingConfig) -> LaunchPlan:
                 str(_REPO_ROOT),
                 str(slime),
                 str(stackplanner / "backend/packages/harness"),
+                *([str(stackplanner)] if config.experiment is Experiment.BENCHMARK else []),
                 os.environ.get("PYTHONPATH", ""),
             )
         ),
@@ -772,7 +845,8 @@ def _environment_record(plan: LaunchPlan, search_r1_identity: dict[str, Any]) ->
         "container_image": os.environ.get("CONTAINER_IMAGE_NAME"),
         "policy_roles": list(plan.policy_roles),
         "route_table": [{**route, "backend": route["backend"].value if isinstance(route["backend"], Backend) else route["backend"]} for route in plan.route_table],
-        "search_r1": search_r1_identity,
+        "retrieval": search_r1_identity,
+        **({"search_r1": search_r1_identity} if plan.config.experiment != Experiment.BENCHMARK else {}),
     }
 
 
@@ -842,7 +916,7 @@ def _prepare_run(plan: LaunchPlan) -> None:
     # This network gate runs before the output directory, GPU monitor, Ray
     # actors, or trainer process exists. A configured-but-dead retriever can
     # therefore never silently turn into a formal run.
-    search_r1_identity = _search_r1_service_identity(plan.config)
+    search_r1_identity = _retrieval_identity(plan.config, live=True)
     run_dir = plan.config.run_dir
     # Preflight has already established collision freedom; exist_ok=False also
     # closes the race between checking and creating the formal run directory.

@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 
 from slime_plugins.stackplanner.generate import (
+    EpisodeDeadlineExceeded,
     _artifacts,
     _episode_id,
     _exception_policy_termination,
@@ -122,7 +123,12 @@ def test_exception_policy_termination_is_narrow_and_fail_closed():
         == "invalid_action"
     )
     assert _exception_policy_termination(TimeoutError("endpoint timeout")) is None
+    assert _exception_policy_termination(EpisodeDeadlineExceeded("budget")) == "episode_deadline_exhausted"
     assert _exception_policy_termination(RuntimeError("unknown")) is None
+    for name, expected in [("SPCentralInvalidToolCall", "invalid_tool_call"),
+                           ("SPCentralToolProtocolError", "invalid_tool_call"),
+                           ("SPCentralEmptyResponse", "empty_model_response")]:
+        assert _exception_policy_termination(type(name, (RuntimeError,), {})("bad response")) == expected
 
 
 def test_finish_policy_failure_drains_actor_trajectory_without_removal():
@@ -154,3 +160,28 @@ def test_finish_policy_failure_drains_actor_trajectory_without_removal():
     assert captured["termination"] == "loop_capped"
     assert sample.remove_sample is False
     assert "infrastructure_failure" not in sample.metadata
+
+
+def test_frozen_thinking_setting_keeps_actor_and_evaluation_independent():
+    from slime_plugins.stackplanner.config import TrainingConfig
+    from slime_plugins.stackplanner.generate import _model_kwargs
+
+    cfg = TrainingConfig(enable_thinking=False, frozen_enable_thinking=True)
+    assert (
+        _model_kwargs(cfg)["extra_body"]["chat_template_kwargs"]["enable_thinking"]
+        is False
+    )
+    assert (
+        _model_kwargs(cfg, frozen=True)["extra_body"]["chat_template_kwargs"][
+            "enable_thinking"
+        ]
+        is True
+    )
+    assert _model_kwargs(cfg, frozen=True, evaluation=True)["temperature"] == 0
+    cfg.frozen_enable_thinking = None
+    assert (
+        _model_kwargs(cfg, frozen=True)["extra_body"]["chat_template_kwargs"][
+            "enable_thinking"
+        ]
+        is False
+    )

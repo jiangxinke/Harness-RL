@@ -1,0 +1,3 @@
+# SGLang 0.5.5's client pin predates the native graph's OpenAI SDK requirement.
+# Serving remains isolated; rollout workers use the parsers with this newer SDK.
+openai==2.54.0

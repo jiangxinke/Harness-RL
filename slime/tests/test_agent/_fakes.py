@@ -161,8 +161,10 @@ class FakeSGLangServer:
         pairs = self.turns.pop(0)
         return web.json_response(
             {
+                "output_ids": [tid for _, tid in pairs],
                 "meta_info": {
                     "output_token_logprobs": [[lp, tid] for lp, tid in pairs],
+                    "completion_tokens": len(pairs),
                     "finish_reason": {"type": self.finish_reason},
                 }
             }

@@ -24,11 +24,40 @@ training. StackPlanner provides the production agent harness, while slime
 provides distributed rollout, SGLang serving, Megatron training, checkpointing,
 and weight synchronization.
 
+## 从这里开始训练（DCC 分支）
+
+`DCC` 统一维护原 `tmp`、三任务混训、CLAUSE 引用／取消／语法修复和 NBA／FinRE 奖励修复。新训练默认异步；公共训练器、原生 Harness 和数据集入口直接共享同一份代码。
+
+当前链路：任务数据 → 原生 SP2.0 Central／子 agent → 数据集奖励 → SLIME／Qwen 参数更新。
+DeepSeek 官网 API 用于独立评测，Qwen 本地权重用于训练。
+
+| 数据集 | 训练操作手册 | 额外依赖 |
+|---|---|---|
+| CLAUSE | [CLAUSE 训练](docs/clause_training.md) | 本地评分资源，自定义训练奖励 |
+| FinAuditing | [FinAuditing 训练](docs/FinAuditing_training.md) | RAGFlow；FinMR 需 Qwen judger |
+| NBA | [NBA 训练](docs/NBA_training.md) | 本地规则与题目，不需要 RAGFlow／训练 judger |
+
+按下面顺序操作，不要直接 `make train`：
+
+1. **取得代码**：按下方 Installation 克隆 DCC 分支。
+2. **准备环境和模型**：按下方 Installation 构建环境并准备 Qwen3 HF 权重及 Megatron 转换基座；模型与数据不在 Git 中。
+3. **准备数据**：依照所选手册准备固定训练划分，保留的 test 分区不进入训练。FinAuditing 的 882／220 内部划分来自上游 test；训练后不能将其结果称为官方 held-out 成绩。CLAUSE 新部署先参考 [数据和资源准备](StackPlanner2-DCCv2/docs/clause_quickstart.md)，再运行 `scripts/prepare_benchmark_training.py --help` 中的数据转换入口。
+4. **按手册顺序执行**：加载环境 → 选空闲 GPU → 检查冻结模型服务及 Ray 绑卡 → 配置数据／评分服务 → 生成 `TRAIN_ARGS` → `--dry-run` → `--no-dry-run`。
+5. **验收后扩大**：先跑 2 条／2 步；检查 `completion_audit.json` 的参数更新次数和 HF 权重。奖励、梯度均为零只代表链路执行，不代表有效学习。
+
+三份手册中的路径与地址均为占位示例；运行前须按当前机器替换账号、仓库、环境、模型、数据、GPU 和端口。默认先 Central-only；`--mode shared-all-agents` 切换共享策略。默认仅保留本次训练最新 HF 权重；需要完整断点续训则选择 `--checkpoint-save-mode full`。
+
+三个数据集共用一个 Central LoRA 的入口见 [NBA / CLAUSE / FinRE 混训与统一评测](experiments/dcc_mixed_20261111/README.md)。其中固定 21 题属于历史评测协议；NBA／FinRE 的新实验使用独立验证与完整保留测试集，见 [两任务训练与评测](experiments/dcc_nba_finre_20261129/README.md)。
+
+训练默认使用异步流水线，训练与 rollout 分卡；卡数配置、LoRA 混训开关和监控指标见 [异步训练说明](docs/async_training.md)。
+
+**验收边界**：文档给出的是小规模试跑流程，不代表 FinAuditing／NBA 全量训练、有效非零奖励、64K、最大 batch 或多模型训练已经完成。运行中不应全局停止共享 Ray 或其他人的 GPU 进程。
+
 ## Repository layout
 
 ```text
 .
-├── StackPlanner2.0/                  # Multi-agent harness and runtime
+├── StackPlanner2-DCCv2/              # Native SP; independent Git checkout
 ├── slime/                            # Distributed RL training framework
 ├── slime/slime_plugins/stackplanner/ # Harness-RL integration and CAPO
 ├── configs/                          # Portable example configurations
@@ -36,13 +65,21 @@ and weight synchronization.
 └── train_stackplanner.py             # Training entry point
 ```
 
+The only SP runtime is the nested `StackPlanner2-DCCv2/` checkout.
+The GitHub DCC branch includes its complete source snapshot, so a normal clone
+has everything needed without submodule initialization. Local development may
+keep a separate nested Git checkout; the published tree contains source files,
+not that checkout's `.git` or ignored datasets/model weights.
+The old `StackPlanner-DCC` checkout and embedded `StackPlanner2.0` copy
+are retired; do not restore either to run this project.
+
 ## Installation
 
 The supported setup is Linux x86_64 with NVIDIA GPUs, a compatible CUDA driver,
 Git, Make, and Python 3.12.
 
 ```bash
-git clone --branch Harness-RL https://github.com/jiangxinke/Harness-RL.git
+git clone --branch DCC https://github.com/jiangxinke/Harness-RL.git
 cd Harness-RL
 
 make doctor
@@ -54,192 +91,70 @@ The setup is stored under `$HOME/.cache/harness-rl` by default. To use another
 location, set `SP_ENV_PREFIX`, `SP_SOURCE_ROOT`, or `SP_BUILD_CACHE` when running
 `make setup`.
 
-## Prepare data
+## Current training and evaluation workflow
 
-Download and convert the pinned ASearcher training split:
+Use [the concise CLAUSE terminal guide](docs/clause_training.md). It covers
+loading the environment, preparing services, preflight, training and auditing.
+Select `configs/clause_central.yaml` for Central-only or
+`configs/clause_joint.yaml` for shared-policy training. `make preflight` and
+`make train` default to the Central-only CLAUSE profile.
 
-```bash
-make prepare-data
-```
+The native SP source, dataset plugins and benchmark evaluation commands live in
+`StackPlanner2-DCCv2/`; see its `docs/dcc_harness.md` for DeepSeek evaluation.
+Harness-RL supplies the external SLIME training adapter. Dataset-specific tools
+and rewards are injected through the native plugin/provider interfaces.
 
-Prepare the evaluation manifest:
+Episode shutdown propagates as cooperative cancellation through native model
+error handling. An elapsed episode deadline keeps its original failure status
+while active requests and child tasks drain; shutdown cannot create provider
+error fallbacks or start further recovery attempts. This does not extend an
+episode budget or turn an incomplete delivery into a successful result.
 
-```bash
-make prepare-eval
-```
+Evaluation sampling can be set independently with `eval_temperature`,
+`eval_top_p`, and optional `eval_top_k` / `eval_min_p`. Defaults retain the
+legacy `0.0` / `1.0` protocol and omit optional filters. For Qwen3 thinking,
+the [official recommendations](https://huggingface.co/Qwen/Qwen3-30B-A3B#best-practices)
+are `0.6`, `0.95`, `20`, and `0.0`; its model card warns that greedy decoding
+can cause endless repetition. Evaluation uses the configured `seed` for model
+sampling; training sampling remains independent. The paired evaluator records
+actual settings and rejects differences across shards and model arms. See the
+[experiment guide](experiments/dcc_20261104/README.md) for configuration.
+The paired evaluator also accepts `--diagnose-delivery` to retain bounded ordinary
+public final candidates and native completion gaps per attempt. Observation
+preserves inference results, sampling, source/schema checks and retry policy;
+provider reasoning, request prompts and tool-result bodies are omitted.
 
-Generated datasets are written to `data/` and are not tracked by Git.
+The original A/B/C presets and CAPO/OLE helpers remain as historical code and
+unit-test coverage. Their old generation hook is rejected by preflight: native
+SP does not implement `sp_training_model_factory`. The old executable
+`scripts/generate_evaluation_predictions.py` also stops before contacting model
+services. Use the native benchmark evaluator instead; the old commands are not
+supported native workflows.
 
-## Prepare models
+Search-R1 is optional historical tooling, not a CLAUSE dependency. Its tool
+implementation is supplied by `dcc_harness.search_r1` in DCCv2. A change of
+provider path changes experiment identity; do not resume old evaluation results
+as though the configuration were identical. `make configure-runtime` copies the
+native benchmark template and still refuses to overwrite an existing config.
 
-Place the Hugging Face checkpoint and its Megatron torch-distributed conversion
-at locations of your choice. slime includes the conversion utility:
+## CLAUSE with native DCCv2
 
-```bash
-python slime/tools/convert_hf_to_torch_dist.py --help
-```
+CLAUSE can use the nested DCCv2 dataset plugin and native SP through an external
+training adapter. The `BENCHMARK` profile supports `central-only` and
+`shared-all-agents`, using the native model-provider interface instead of the retired A/B/C hook.
+The custom alignment/ROUGE-L training reward is separate from the unchanged
+seven-metric offline evaluation. See [CLAUSE training](docs/clause_training.md)
+for the concise manual terminal sequence. CLAUSE defaults to retaining only the
+latest HF weights after a validated staged save; `--checkpoint-save-mode full`
+keeps optimizer checkpoints for resumption. Existing A/B/C defaults remain full.
+The guide covers frozen Qwen serving, model paths, scope switching, preflight
+and the rollout/update acceptance gates. Source/API tests do not establish GPU
+updates, checkpoint recovery, 64K support or improved task scores.
 
-Update `hf_checkpoint`, `reference_checkpoint`, `tokenizer`, the distributed
-topology, and the model architecture arguments in the selected file under
-`configs/`.
-
-## Configure retrieval
-
-Harness-RL uses the Search-R1 retriever through the standard StackPlanner
-`web_search` interface.
-
-Connection failures and malformed retriever responses invalidate the whole
-training episode, including errors handled inside frozen specialists. Such
-episodes receive zero loss masks and retryable infrastructure metadata;
-ordinary empty search results remain valid tool outcomes.
-
-```bash
-make search-setup
-python scripts/prepare_search_r1_assets.py \
-  --asset-dir "$HOME/.cache/harness-rl/search-r1"
-make search-start
-make configure-runtime
-```
-
-Set `SP_SEARCH_R1_ROOT`, `SP_SEARCH_R1_CUDA_DEVICES`, or `SP_SERVICE_HOST` to
-match your deployment. The committed configuration contains no credentials and
-uses loopback service addresses by default.
-
-Central-only runs also require a frozen OpenAI-compatible specialist endpoint:
-
-```bash
-SP_FROZEN_MODEL_PATH=/path/to/model make frozen-start
-```
-
-## Train
-
-Three portable templates are provided:
-
-| Configuration | Training policy | CAPO scope |
-|---|---|---|
-| `configs/experiment_a_central.yaml` | Central agent only | Disabled |
-| `configs/experiment_b_all_agents.yaml` | Central and specialist policies | Action/argument routes across actor roles |
-| `configs/experiment_c_capability_decoupled.yaml` | Central agent only | Action/argument routes for the central policy |
-
-The templates use relative repository paths and start in dry-run mode. Edit the
-model paths and hardware topology, inspect the resolved command, then set
-`dry_run` to `false`.
-
-```bash
-python train_stackplanner.py \
-  --config configs/experiment_a_central.yaml \
-  --print-command
-
-python train_stackplanner.py \
-  --config configs/experiment_a_central.yaml
-```
-
-Resume from a slime checkpoint with:
-
-```bash
-python train_stackplanner.py \
-  --config configs/experiment_a_central.yaml \
-  --resume-from /path/to/torch-dist-checkpoint
-```
-
-## DCC benchmarks
-
-The `DCC` branch also provides a portable contract and web research harness for
-CUAD and WideSearch. It keeps benchmark labels out of agent context, retains
-separate policy-token trajectories for tool turns, and excludes infrastructure
-failures from policy training. See [the DCC workflow](docs/dcc.md) for data,
-tools, model integration, and evaluation protocols.
-
-## Optional OLE sample selection
-
-OLE is disabled by default in all three templates. Enable it for A, B, or C
-with `ole_enabled: true` in the configuration or the CLI switch:
-
-```bash
-python train_stackplanner.py \
-  --config configs/experiment_a_central.yaml \
-  --ole-enabled --ole-threshold-percent 0.4 --ole-k 1.0 \
-  --ole-init-threshold 0.0
-```
-
-Use `--no-ole-enabled` to override an enabled configuration. The existing
-`dry_run` setting still applies. OLE adds two slime plugin hooks only when
-enabled; the disabled launch command and training behavior are unchanged.
-
-Following the reference implementation in `../OLE`, each prompt group is
-scored as `mean(episode_reward) + ole_k * std(episode_reward)` using the
-population standard deviation. Scores strictly below the **previous rollout
-batch's threshold** have their policy advantages set to zero after advantage
-computation and whitening. The current batch sets the next threshold to the
-`1 - ole_threshold_percent` quantile (0.4 targets the upper 40%; ties and
-batch-to-batch changes can change the actual retained fraction).
-
-Each episode counts once even when it produces many agent/session segments
-or CAPO children. Infrastructure failures and episodes without actor tokens
-are excluded from scoring. Rewards, critic returns, entropy/KL terms, loss
-masks, CAPO routes, and batch scheduling retain their existing behavior.
-Scores use the original episode rewards before GRPO normalization.
-
-Thresholds and discard counts are stored in the standard rollout data-source
-checkpoint under `checkpoints/rollout/`, and `--resume-from` restores them.
-Keep these files together with the model checkpoint. Evaluation bypasses OLE.
-Training-only replay with OLE requires rollout dumps collected with OLE enabled;
-it reuses their recorded selection decisions. The rollout log includes
-`ole/threshold`, `ole/next_threshold`, `ole/discarded_groups`,
-`ole/discarded_episodes`, and cumulative `ole/discarded_total`.
-
-## Build CAPO routing artifacts
-
-Experiments B and C require routing metadata generated from successful rollout
-records. These files are runtime inputs and remain outside version control.
-
-```bash
-torchrun --nproc-per-node 1 scripts/probe_stackplanner_capabilities.py \
-  --model /path/to/hugging-face-checkpoint \
-  --model-digest <sha256> \
-  --rollout-glob "outputs/<run-id>/trajectories/*.jsonl" \
-  --output-dir outputs/capability/central \
-  --taxonomy central-capability
-```
-
-Use `--taxonomy all-agent-action-output` for joint multi-agent training, then
-point the capability fields in the corresponding configuration to the generated
-directory.
-
-## Evaluate
-
-slime's in-training evaluation uses greedy sampling (`temperature=0`,
-`top_p=1`) for both actor and frozen roles. Training keeps the configured
-temperature. The built-in StackPlanner rollout requires `top_p=1`: its adapter
-does not yet retain the exact nucleus-token metadata required by slime's
-training converter. Other values are rejected during configuration, before
-generation. Custom generators can supply their own top-p replay support.
-The upstream branch review and regression commands are
-recorded in [the bug-fix review](docs/upstream-bugfix-review.md).
-
-Generate predictions with the production StackPlanner graph:
-
-```bash
-python scripts/generate_evaluation_predictions.py \
-  --manifest data/evaluation_630.jsonl \
-  --output-dir outputs/evaluation \
-  --checkpoint /path/to/checkpoint \
-  --checkpoint-digest <sha256> \
-  --actor-base-url http://127.0.0.1:18001/v1 \
-  --actor-model Qwen2.5-3B-Instruct \
-  --frozen-base-url http://127.0.0.1:18002/v1 \
-  --frozen-model Qwen2.5-3B-Instruct
-```
-
-Score the generated predictions with an OpenAI-compatible judge:
-
-```bash
-python scripts/evaluate_predictions.py \
-  --manifest data/evaluation_630.jsonl \
-  --predictions outputs/evaluation/predictions.jsonl \
-  --output-dir outputs/evaluation/report \
-  --judge-base-url http://127.0.0.1:18002/v1
-```
+The bundled native RAGFlow tool preserves chunk filename provenance through a
+normalized `document_name` field, accepting existing names before the
+`document_keyword` API alias. XML/content, sample scope and pagination retain
+their existing behavior.
 
 ## Citation
 
@@ -254,3 +169,15 @@ python scripts/evaluate_predictions.py \
   year    = {2026}
 }
 ```
+
+The vendored DCCv2 harness now shares explicit bounded recovery settings between Central schemas and Reporter dispatch, validates published public FinAuditing output shapes inside native recovery, and preserves raw retrieval bytes while previewing chunk evidence with exact read-line references. Recovery exhaustion remains incomplete and is reported explicitly. No private task metadata, gold, machine settings or outputs enter these shared configurations.
+
+Native audit completion now requires observed full public source coverage: successful native reads and complete sample-scoped document pages. Truncation, zero-match semantic queries, previews and model-authored receipts cannot satisfy this gate. CLAUSE retains Reporter/clause and JSON artifact filenames; FinAuditing can enumerate each public scoped document with the existing retrieval tool. Paging loop identities distinguish actual source progress. Missing coverage recovers within the same bounded budgets and remains incomplete if unresolved.
+
+The native CLAUSE harness has a default-disabled single-request syntax grammar
+repair (`SP_CLAUSE_SYNTAX_GRAMMAR=1`). Frozen model builders may explicitly declare
+`syntax_grammar_backend="sglang"`; the lazy benchmark proxy forwards only the
+provider capability and preserves ordinary cancellation and request settings.
+The declaration alone enables nothing. Native scope, exact current-source,
+context, partial/blocked and existing format-budget guards remain mandatory.
+See [native backend usage and service probe](StackPlanner2-DCCv2/backend/README.md#opt-in-clause-syntax-decoding).

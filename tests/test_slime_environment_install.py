@@ -60,3 +60,27 @@ def test_service_launchers_are_configurable_and_repo_relative() -> None:
     assert "SP_RAY_NUM_GPUS" in ray
     for script in (configure, frozen, search, ray):
         assert "repo_root=" in script
+
+
+def test_current_runtime_scripts_select_only_nested_native_source():
+    env = (ROOT / "scripts/training_env.sh").read_text(encoding="utf-8")
+    configure = (ROOT / "scripts/configure_stackplanner_runtime.sh").read_text(encoding="utf-8")
+    install = (ROOT / "scripts/install_stackplanner_training_runtime.sh").read_text(encoding="utf-8")
+    assert 'export SP_NATIVE_ROOT=${SP_NATIVE_ROOT:-' in env
+    assert '${training_repo_root}/StackPlanner2-DCCv2' in env
+    assert '${repo_root}/StackPlanner2-DCCv2' in configure
+    assert '${SP_NATIVE_ROOT}/backend/packages/harness:${SP_NATIVE_ROOT}:' in env
+    assert '${SP_NATIVE_ROOT}/configs/stackplanner_benchmarks.yaml' in configure
+    assert '${SP_NATIVE_ROOT}/backend/packages/harness' in install
+    assert 'StackPlanner2.0/backend' not in install
+
+
+def test_ray_whitelists_dcc_configuration_and_key_file_paths_without_raw_secrets():
+    import ast
+
+    path = ROOT / "slime/slime/ray/utils.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    node = next(node for node in tree.body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "RAY_INHERITED_ENV_VARS" for target in node.targets))
+    names = ast.literal_eval(node.value)
+    assert {"DCC_CONFIG", "RAGFLOW_API_KEY_FILE", "DCC_JUDGE_API_KEY_FILE"} <= set(names)
+    assert "RAGFLOW_API_KEY" not in names and "DCC_JUDGE_API_KEY" not in names

@@ -1,3 +1,0 @@
-# Optional CPU public-page reader for --web-browser-reader.
-# Install into the existing evaluation environment, then install Chromium.
-playwright==1.56.0

@@ -261,6 +261,26 @@ def make_slime_validate_args(**overrides):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("overrides", [{"release_train": True}, {"advantage_estimator": "ppo"}, {"train_backend": "fsdp"}, {"save_hf": None}])
+def test_weights_only_rejects_incompatible_native_training(monkeypatch, overrides):
+    module = load_slime_arguments_module(monkeypatch)
+    values = dict(checkpoint_save_mode="weights_only", save="/tmp/output", save_hf="/tmp/output/hf_step_{rollout_id}")
+    values.update(overrides)
+    with pytest.raises(ValueError, match="weights_only"):
+        module.slime_validate_args(make_slime_validate_args(**values))
+
+
+@pytest.mark.unit
+def test_weights_only_native_arguments_preserve_optimizer_in_memory(monkeypatch):
+    module = load_slime_arguments_module(monkeypatch)
+    args = make_slime_validate_args(checkpoint_save_mode="weights_only", save="/tmp/output", save_hf="/tmp/output/hf_step_{rollout_id}")
+    module.slime_validate_args(args)
+    assert args.checkpoint_save_mode == "weights_only"
+    assert args.use_critic is False
+    assert not getattr(args, "no_save_optim", False)
+
+
+@pytest.mark.unit
 def test_slime_validate_args_preserves_zero_rollout_gpus_under_colocate(monkeypatch):
     module = load_slime_arguments_module(monkeypatch)
     args = make_slime_validate_args(colocate=True, rollout_num_gpus=0)

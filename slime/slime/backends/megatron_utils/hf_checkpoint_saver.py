@@ -1,8 +1,10 @@
+import hashlib
 import json
 import logging
 import math
 import os
 import shutil
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,145 @@ _HF_WEIGHT_FILE_NAMES = {
     "flax_model.msgpack",
 }
 _HF_WEIGHT_FILE_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".msgpack")
+
+
+def validate_hf_checkpoint(path: str | Path) -> int:
+    """Validate HF assets, shard headers and index without loading model tensors."""
+    from safetensors import safe_open
+
+    path = Path(path)
+    for name in ("config.json", "model.safetensors.index.json"):
+        if (path / name).is_symlink():
+            raise ValueError(f"HF checkpoint asset must not be a symlink: {name}")
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("HF checkpoint config must be an object")
+    tokenizer_assets = ("tokenizer.json", "tokenizer.model", "spiece.model", "vocab.json")
+    if not any((path / name).is_file() and not (path / name).is_symlink() for name in tokenizer_assets):
+        raise ValueError("HF checkpoint has no tokenizer assets")
+    index = json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    weight_map = index.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map or not all(isinstance(k, str) and k for k in weight_map):
+        raise ValueError("HF checkpoint weight_map must be nonempty")
+    total = 0
+    for name in set(weight_map.values()):
+        if not isinstance(name, str) or "/" in name or "\\" in name or not name.endswith(".safetensors"):
+            raise ValueError("HF checkpoint shard must be a local safetensors filename")
+        shard = path / name
+        if shard.is_symlink():
+            raise ValueError("HF checkpoint shard must not be a symlink")
+        with safe_open(shard, framework="pt", device="cpu") as tensors:
+            if set(tensors.keys()) != {key for key, value in weight_map.items() if value == name}:
+                raise ValueError("HF checkpoint shard keys do not match index")
+        with shard.open("rb") as handle:
+            header_length = struct.unpack("<Q", handle.read(8))[0]
+            header = json.loads(handle.read(header_length))
+        total += sum(value["data_offsets"][1] - value["data_offsets"][0] for key, value in header.items() if key != "__metadata__")
+    if total <= 0 or index.get("metadata", {}).get("total_size") != total:
+        raise ValueError("HF checkpoint tensor byte count does not match index")
+    return total
+
+
+def read_latest_hf_checkpoint(root: str | Path) -> dict[str, Any]:
+    """Read an owned committed version; never follow a supplied deletion path."""
+    root = Path(root)
+    if root.is_symlink() or (root / "hf_latest.json").is_symlink():
+        raise ValueError("HF checkpoint root/manifest must not be a symlink")
+    root = root.resolve()
+    record = json.loads((root / "hf_latest.json").read_text(encoding="utf-8"))
+    step = record.get("iteration")
+    if type(step) is not int or step < 0 or record.get("directory") != f"hf_step_{step}":
+        raise ValueError("invalid latest HF checkpoint step/directory")
+    if record.get("protocol") != "slime-hf-weights-v1" or record.get("save_root") != str(root):
+        raise ValueError("latest HF checkpoint is not owned by this run")
+    directory = root / record["directory"]
+    marker = directory / "checkpoint_manifest.json"
+    if directory.is_symlink() or marker.is_symlink() or directory.resolve().parent != root:
+        raise ValueError("HF checkpoint version must be a direct, non-symlink child")
+    if json.loads(marker.read_text(encoding="utf-8")) != record:
+        raise ValueError("HF checkpoint ownership marker does not match latest manifest")
+    total = validate_hf_checkpoint(directory)
+    index_hash = hashlib.sha256((directory / "model.safetensors.index.json").read_bytes()).hexdigest()
+    if record.get("weight_bytes") != total or record.get("index_sha256") != index_hash:
+        raise ValueError("HF checkpoint index identity does not match committed manifest")
+    return record
+
+
+def save_latest_hf_model(args, model, *, iteration: int) -> None:
+    """Stage and validate a new HF version before replacing the latest pointer.
+
+    Only the previous committed, owned directory may be removed. Failed staging
+    directories and unreferenced versions are retained; no wildcard cleanup.
+    All model ranks participate in conversion; rank zero publishes and cleans.
+    """
+    root = Path(args.save)
+    final = root / f"hf_step_{iteration}"
+    pending = root / f".hf_step_{iteration}.pending"
+    previous = None
+    error = None
+    if _is_global_rank_zero():
+        try:
+            if type(iteration) is not int or iteration < 0 or root.is_symlink():
+                raise ValueError("invalid HF checkpoint step/root")
+            root = root.resolve()
+            source = Path(args.hf_checkpoint).resolve()
+            if root.is_relative_to(source) or source.is_relative_to(root):
+                raise ValueError("HF checkpoint save root must not overlap original weights")
+            root.mkdir(parents=True, exist_ok=True)
+            if (root / "hf_latest.json").exists() or (root / "hf_latest.json").is_symlink():
+                previous = read_latest_hf_checkpoint(root)
+                if previous["iteration"] >= iteration:
+                    raise ValueError("HF checkpoint steps must increase")
+            for path in (final, pending, root / "hf_latest.json.tmp"):
+                if path.exists() or path.is_symlink():
+                    raise ValueError(f"refusing to overwrite existing HF save path: {path}")
+            index = source / "model.safetensors.index.json"
+            weights = int(json.loads(index.read_text(encoding="utf-8"))["metadata"]["total_size"]) if index.exists() else sum(p.stat().st_size for p in source.glob("*.safetensors"))
+            headroom = max(1024 ** 3, weights // 20)
+            if weights > 0 and shutil.disk_usage(root).free < weights + headroom:
+                raise ValueError("insufficient space for a new HF checkpoint plus headroom; previous version retained")
+            pending.mkdir()
+        except Exception as exc:
+            error = repr(exc)
+    _raise_if_rank_zero_failed("prepare latest HF save", error)
+    save_hf_model_to_path(args, pending, model)
+    error = None
+    if _is_global_rank_zero():
+        try:
+            total = validate_hf_checkpoint(pending)
+            index_bytes = (pending / "model.safetensors.index.json").read_bytes()
+            source_index = Path(args.hf_checkpoint) / "model.safetensors.index.json"
+            if source_index.exists():
+                expected = json.loads(source_index.read_text(encoding="utf-8"))["weight_map"]
+            else:
+                from safetensors import safe_open
+
+                expected = {}
+                for shard in Path(args.hf_checkpoint).glob("*.safetensors"):
+                    with safe_open(shard, framework="pt", device="cpu") as tensors:
+                        expected.update((key, shard.name) for key in tensors.keys())
+            if not expected or set(expected) != set(json.loads(index_bytes)["weight_map"]):
+                raise ValueError("HF checkpoint tensor inventory does not match source model")
+            record = {"protocol": "slime-hf-weights-v1", "save_root": str(root), "iteration": iteration, "directory": final.name, "weight_bytes": total, "index_sha256": hashlib.sha256(index_bytes).hexdigest()}
+            body = json.dumps(record, indent=2) + "\n"
+            (pending / "checkpoint_manifest.json").write_text(body, encoding="utf-8")
+            os.replace(pending, final)
+            with (root / "hf_latest.json.tmp").open("x", encoding="utf-8") as handle:
+                handle.write(body)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(root / "hf_latest.json.tmp", root / "hf_latest.json")
+            if previous is not None:
+                old = root / previous["directory"]
+                # Recheck ownership and confinement immediately before removal.
+                marker = old / "checkpoint_manifest.json"
+                if old.is_symlink() or marker.is_symlink() or old.resolve().parent != root or json.loads(marker.read_text(encoding="utf-8")) != previous:
+                    raise ValueError("previous HF checkpoint ownership changed; refusing cleanup")
+                shutil.rmtree(old)
+            logger.info("Published latest HF checkpoint at step %s: %s", iteration, final)
+        except Exception as exc:
+            error = repr(exc)
+    _raise_if_rank_zero_failed("publish latest HF checkpoint", error)
 
 
 def save_hf_model_to_path(
@@ -219,12 +360,17 @@ class _SafetensorShardWriter:
 def _write_pending_chunk(
     writer: _SafetensorShardWriter, pending_write: tuple[int, Any] | None
 ) -> tuple[int, Any] | None:
-    if pending_write is not None:
-        shard_idx, named_tensors = pending_write
-        writer.write(named_tensors, shard_idx=shard_idx)
-        if torch.cuda.is_available():
-            torch.cuda.ipc_collect()
-            torch.cuda.empty_cache()
+    error = None
+    try:
+        if pending_write is not None:
+            shard_idx, named_tensors = pending_write
+            writer.write(named_tensors, shard_idx=shard_idx)
+            if torch.cuda.is_available():
+                torch.cuda.ipc_collect()
+                torch.cuda.empty_cache()
+    except Exception as exc:
+        error = repr(exc)
+    _raise_if_any_rank_failed("write HF shard", error)
 
     return None
 
@@ -238,7 +384,12 @@ def _finalize_distributed_shards(path: Path, local_state: dict[str, Any]) -> Non
     else:
         states = [local_state]
 
-    _finalize_local_shards(path, local_state, states, write_index=_is_global_rank_zero())
+    error = None
+    try:
+        _finalize_local_shards(path, local_state, states, write_index=_is_global_rank_zero())
+    except Exception as exc:
+        error = repr(exc)
+    _raise_if_any_rank_failed("finalize HF shards", error)
 
     if dist.is_available() and dist.is_initialized():
         dist.barrier()
@@ -371,6 +522,17 @@ def _get_node_save_layout(args) -> tuple[int, int, bool, list[int]]:
     writer_ranks = [node * gpus_per_node for node in range(num_nodes) if node * gpus_per_node < world_size]
     node_rank = min(rank // gpus_per_node, num_nodes - 1)
     return len(writer_ranks), node_rank, rank in writer_ranks, writer_ranks
+
+
+def _raise_if_any_rank_failed(context: str, error: str | None) -> None:
+    import torch.distributed as dist
+
+    errors = [error]
+    if dist.is_available() and dist.is_initialized():
+        errors = [None] * dist.get_world_size()
+        dist.all_gather_object(errors, error)
+    if any(item is not None for item in errors):
+        raise RuntimeError(f"Failed to {context}: {errors}")
 
 
 def _raise_if_rank_zero_failed(context: str, error: str | None) -> None:

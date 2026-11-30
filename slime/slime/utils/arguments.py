@@ -843,6 +843,10 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             reset_arg(parser, "--save", type=str, default=None)
             reset_arg(parser, "--save-interval", type=int, default=None)
             reset_arg(parser, "--async-save", action="store_true")
+            parser.add_argument(
+                "--checkpoint-save-mode", choices=("full", "weights_only"), default="full",
+                help="full saves resumable Megatron checkpoints and optional HF exports; weights_only retains only the latest staged HF export.",
+            )
             reset_arg(
                 parser,
                 "--no-save-optim",
@@ -1865,6 +1869,12 @@ def slime_validate_args(args):
         apply_external_engine_info_to_args(args, logger=logger)
 
     args.use_critic = args.advantage_estimator == "ppo"
+    if getattr(args, "checkpoint_save_mode", "full") == "weights_only":
+        if args.train_backend != "megatron" or args.use_critic or args.release_train:
+            raise ValueError("weights_only requires Megatron actor training without critic or release-train")
+        if args.save is None or args.save_hf is None:
+            raise ValueError("weights_only requires --save and --save-hf")
+
     # Critic always uses the same GPU count as actor.
     args.critic_num_gpus_per_node = args.actor_num_gpus_per_node
     args.critic_num_nodes = args.actor_num_nodes
