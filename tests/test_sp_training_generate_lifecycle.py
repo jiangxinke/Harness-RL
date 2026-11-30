@@ -9,8 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-
-from deerflow.community.search_r1 import tools as search_tools
+from dcc_harness import search_r1 as search_tools
 from slime.utils.types import Sample
 from slime_plugins.stackplanner import generate as generate_module
 from slime_plugins.stackplanner.config import TrainingConfig, TrainingMode
@@ -135,6 +134,30 @@ def failing_search(monkeypatch):
     )
     monkeypatch.setattr(search_tools, "_get_tool_config", lambda: {})
     monkeypatch.setattr(search_tools.httpx, "AsyncClient", client)
+
+
+@pytest.mark.parametrize("endpoint", [None, "http://replica.invalid:2345/v1"])
+@pytest.mark.parametrize("backend", [None, "sglang"])
+def test_frozen_replica_override_and_capability_stay_out_of_actor_route(monkeypatch, endpoint, backend):
+    config = TrainingConfig(frozen_base_url="http://dedicated.invalid/v1",
+                            frozen_syntax_grammar_backend=backend)
+    harness = install_harness(monkeypatch, config=config)
+    if endpoint is not None:
+        harness.args.stackplanner_frozen_base_url = endpoint
+    asyncio.run(generate_module.generate(harness.args, base_sample(), {}))
+    actor, specialist = harness.models
+    assert actor.base_url == "http://127.0.0.1:18001/v1"
+    assert actor.session_id is not None
+    assert specialist.session_id is None
+    assert specialist.base_url == (endpoint or config.frozen_base_url)
+    assert specialist.syntax_grammar_backend == backend
+    assert config.frozen_base_url == "http://dedicated.invalid/v1"
+
+
+@pytest.mark.parametrize("backend", ["vllm", True, "", []])
+def test_invalid_frozen_grammar_capability_fails_before_rollout(backend):
+    with pytest.raises(ValueError, match="frozen_syntax_grammar_backend"):
+        TrainingConfig.from_mapping({"run_id": "test", "frozen_syntax_grammar_backend": backend})
 
 
 @pytest.mark.parametrize("ending", ["answer", "policy_state", "policy_exception"])
@@ -329,20 +352,35 @@ def test_cancellation_during_cleanup_propagates(monkeypatch, stage):
 
 
 @pytest.mark.parametrize("evaluation", [False, True])
+@pytest.mark.parametrize("configured", [False, True])
 @pytest.mark.parametrize(
     "mode", [TrainingMode.CENTRAL_ONLY, TrainingMode.SHARED_ALL_AGENTS]
 )
-def test_evaluation_uses_greedy_sampling_for_all_roles(monkeypatch, evaluation, mode):
+@pytest.mark.parametrize("frozen_use_eval_sampling", [False, True])
+def test_evaluation_uses_configured_sampling_for_all_roles(
+    monkeypatch, evaluation, configured, mode, frozen_use_eval_sampling
+):
     from slime.agent.adapters.common import _sampling_params
 
-    config = TrainingConfig(mode=mode, temperature=0.7, top_p=0.8)
+    config = TrainingConfig(mode=mode, temperature=0.7, top_p=0.8,
+                            enable_thinking=True, frozen_enable_thinking=False,
+                            frozen_use_eval_sampling=frozen_use_eval_sampling,
+                            eval_temperature=0.6 if configured else 0.0,
+                            eval_top_p=0.95 if configured else 1.0,
+                            eval_top_k=20 if configured else None,
+                            eval_min_p=0.0 if configured else None)
     harness = install_harness(monkeypatch, config=config)
     asyncio.run(
         generate_module.generate(harness.args, base_sample(), {}, evaluation=evaluation)
     )
     for model in harness.models:
-        assert model.model_kwargs["temperature"] == (0.0 if evaluation else 0.7)
-        assert model.model_kwargs["top_p"] == (1.0 if evaluation else 0.8)
+        is_frozen = model.session_id is None
+        assert model.model_kwargs["extra_body"]["chat_template_kwargs"]["enable_thinking"] is (not is_frozen)
+        uses_eval = evaluation or (is_frozen and frozen_use_eval_sampling)
+        temperature = config.eval_temperature if uses_eval else 0.7
+        top_p = config.eval_top_p if uses_eval else 0.8
+        assert model.model_kwargs["temperature"] == temperature
+        assert model.model_kwargs["top_p"] == top_p
         if model.session_id is not None:
             session = SimpleNamespace(
                 sampling_defaults=harness.adapter.opened[model.session_id][
@@ -351,9 +389,65 @@ def test_evaluation_uses_greedy_sampling_for_all_roles(monkeypatch, evaluation, 
             )
             effective = _sampling_params(
                 session,
-                model.model_kwargs,
+                {**model.model_kwargs, **model.model_kwargs.get("extra_body", {})},
                 max_token_keys=("max_tokens",),
                 stop_keys=("stop",),
             )
-            assert effective["temperature"] == (0.0 if evaluation else 0.7)
-            assert effective["top_p"] == (1.0 if evaluation else 0.8)
+            assert effective["temperature"] == temperature
+            assert effective["top_p"] == top_p
+            if evaluation:
+                assert effective["sampling_seed"] == config.seed
+            if evaluation and configured:
+                assert effective["top_k"] == 20 and effective["min_p"] == 0.0
+
+
+def test_generate_sets_non_interactive_and_classifies_host_deadline(monkeypatch):
+    seen_runtime = {}
+
+    def make_graph(runtime_config, *, app_config):
+        seen_runtime["configurable"] = dict(runtime_config["configurable"])
+        seen_runtime["context"] = dict(runtime_config["context"])
+        factory = runtime_config["configurable"]["sp_training_model_factory"]
+
+        async def invoke(_inputs, **_kwargs):
+            factory(
+                role="central",
+                model_name="configured-model",
+                episode_id=runtime_config["configurable"]["episode_id"],
+                thread_id=runtime_config["configurable"]["thread_id"],
+                run_id=runtime_config["configurable"]["run_id"],
+                action_id=None,
+                task_id=None,
+                continuation_attempt=0,
+                app_config=app_config,
+            )
+            await asyncio.sleep(0.2)
+            return {"messages": [SimpleNamespace(type="ai", content="right")]}
+
+        return SimpleNamespace(ainvoke=invoke)
+
+    config = TrainingConfig(episode_timeout_seconds=0.05)
+    harness = install_harness(monkeypatch, config=config)
+    monkeypatch.setitem(
+        sys.modules,
+        "deerflow.sp.runtime",
+        SimpleNamespace(
+            SP_SUBAGENT_REGISTRY_NAMES={"researcher"}, make_sp_agent=make_graph
+        ),
+    )
+    [result] = asyncio.run(generate_module.generate(harness.args, base_sample(), {}))
+    assert seen_runtime["configurable"]["non_interactive"] is True
+    assert seen_runtime["context"]["non_interactive"] is True
+    assert result.metadata["termination"] == "episode_deadline_exhausted"
+    assert not result.remove_sample
+    assert result.reward == 0.0
+
+
+def test_provider_timeout_inside_graph_remains_infrastructure_failure(monkeypatch):
+    async def behavior(*_):
+        raise TimeoutError("provider RPC timed out")
+
+    harness = install_harness(monkeypatch, behavior=behavior)
+    [result] = asyncio.run(generate_module.generate(harness.args, base_sample(), {}))
+    assert result.remove_sample is True
+    assert "infrastructure_failure" in result.metadata

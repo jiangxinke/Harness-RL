@@ -32,6 +32,139 @@ POLICY_ROLES = {
 }
 
 
+def test_default_runtime_is_nested_dccv2_and_legacy_hooks_are_rejected():
+    from pathlib import Path
+    from slime_plugins.stackplanner import cli
+
+    config = TrainingConfig(run_id="native-default")
+    assert config.stackplanner_path == "StackPlanner2-DCCv2"
+    check = cli._runtime_integration_check(config)
+    assert not check.ok
+    assert "BENCHMARK" in check.detail
+    config.experiment = Experiment.BENCHMARK
+    config.custom_generate_function = "slime_plugins.stackplanner.benchmark_training:generate"
+    assert cli._runtime_integration_check(config).ok
+    assert Path(cli._path(config.stackplanner_path)).name == "StackPlanner2-DCCv2"
+
+
+def test_potential_rl_dcc_runtime_integration_and_pythonpath():
+    import os
+    from slime_plugins.stackplanner import cli
+
+    config = TrainingConfig(
+        run_id="dcc-potential-rl",
+        dcc_merge="exact",
+        dcc_credit="local",
+        dcc_benchmark_bundle="data/bundle",
+        custom_generate_function="slime_plugins.stackplanner.generate.generate",
+    )
+    assert cli._runtime_integration_check(config).ok
+    plan = cli.build_plan(config)
+    python_paths = plan.environment["PYTHONPATH"].split(os.pathsep)
+    assert str(cli._path(config.stackplanner_path)) in python_paths
+
+
+@pytest.mark.parametrize("mode", list(TrainingMode))
+def test_benchmark_profile_supports_both_scopes_without_changing_capability_experiments(mode):
+    config = TrainingConfig.from_mapping({"experiment": "BENCHMARK", "mode": mode.value, "run_id": "clause-smoke", "custom_generate_function": "slime_plugins.stackplanner.benchmark_training:generate"})
+    assert config.mode is mode
+    assert not config.capability_decoupling
+    with pytest.raises(ValueError, match="requires"):
+        TrainingConfig.from_mapping({"experiment": "B", "mode": "shared-all-agents", "run_id": "invalid-old-B"})
+
+
+def test_benchmark_profile_cannot_silently_use_old_qa_generator():
+    with pytest.raises(ValueError, match="benchmark.*generate"):
+        TrainingConfig.from_mapping({"experiment": "BENCHMARK", "run_id": "wrong-generator"})
+
+
+def test_checkpoint_mode_defaults_full_and_can_select_weights_only():
+    from slime_plugins.stackplanner.cli import build_slime_command
+
+    assert TrainingConfig(run_id="legacy").checkpoint_save_mode == "full"
+    config = TrainingConfig.from_mapping({"run_id": "weights", "checkpoint_save_mode": "weights_only"})
+    command = build_slime_command(config)
+    assert command[command.index("--checkpoint-save-mode") + 1] == "weights_only"
+    with pytest.raises(ValueError, match="checkpoint_save_mode"):
+        TrainingConfig.from_mapping({"run_id": "bad", "checkpoint_save_mode": "typo"})
+    with pytest.raises(ValueError, match="resume"):
+        TrainingConfig.from_mapping({"run_id": "bad", "checkpoint_save_mode": "weights_only", "resume_from": "old"})
+    with pytest.raises(ValueError, match="release-train"):
+        TrainingConfig.from_mapping({"run_id": "bad", "checkpoint_save_mode": "weights_only", "extra_slime_args": ["--release-train"]})
+
+
+def test_weights_only_space_reserves_two_versions_and_headroom(tmp_path, monkeypatch):
+    import json
+    from slime_plugins.stackplanner import cli
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": 100}}))
+    config = TrainingConfig.from_mapping({"run_id": "space", "checkpoint_save_mode": "weights_only", "hf_checkpoint": str(model), "output_root": str(tmp_path)})
+    minimum = 200 + 1024 ** 3
+    monkeypatch.setattr(cli.shutil, "disk_usage", lambda _: SimpleNamespace(free=minimum - 1))
+    assert not cli._benchmark_checkpoint_space_check(config).ok
+    monkeypatch.setattr(cli.shutil, "disk_usage", lambda _: SimpleNamespace(free=minimum))
+    assert cli._benchmark_checkpoint_space_check(config).ok
+
+
+def test_benchmark_hooks_use_slime_dotted_import_protocol():
+    from slime_plugins.stackplanner.cli import build_slime_command
+
+    config = TrainingConfig.from_mapping({"experiment": "BENCHMARK", "run_id": "hook-protocol", "custom_generate_function": "slime_plugins.stackplanner.benchmark_training:generate", "reward_post_process_function": "slime_plugins.stackplanner.rewards:normalize_by_episode"})
+    command = build_slime_command(config)
+    assert command[command.index("--custom-generate-function-path") + 1] == "slime_plugins.stackplanner.benchmark_training.generate"
+    assert command[command.index("--custom-reward-post-process-path") + 1] == "slime_plugins.stackplanner.rewards.normalize_by_episode"
+
+
+def test_benchmark_checkpoint_preflight_checks_disk_before_training(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from slime_plugins.stackplanner import cli
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": 100}}))
+    config = TrainingConfig(run_id="space", hf_checkpoint=str(model), output_root=str(tmp_path), reference_checkpoint=str(tmp_path / "missing-reference"))
+    # BF16 Adam: model + FP32 master/m/v = seven weight copies, plus HF
+    # export and the missing converted base: nine copies in total.
+    monkeypatch.setattr(cli.shutil, "disk_usage", lambda _: SimpleNamespace(free=899))
+    assert not cli._benchmark_checkpoint_space_check(config).ok
+    monkeypatch.setattr(cli.shutil, "disk_usage", lambda _: SimpleNamespace(free=900))
+    assert cli._benchmark_checkpoint_space_check(config).ok
+    config.reference_checkpoint = str(tmp_path / "converted")
+    (tmp_path / "converted").mkdir()
+    monkeypatch.setattr(cli.shutil, "disk_usage", lambda _: SimpleNamespace(free=799))
+    assert not cli._benchmark_checkpoint_space_check(config).ok
+    monkeypatch.setattr(cli.shutil, "disk_usage", lambda _: SimpleNamespace(free=800))
+    assert cli._benchmark_checkpoint_space_check(config).ok
+
+
+def test_benchmark_worker_imports_include_selected_native_repository_root():
+    from pathlib import Path
+    import os
+    from slime_plugins.stackplanner import cli
+
+    root = Path(__file__).resolve().parents[1]
+    native = root / "StackPlanner2-DCCv2"
+    config = TrainingConfig.from_mapping({"experiment": "BENCHMARK", "run_id": "paths", "stackplanner_path": str(native), "deer_flow_config_path": str(native / "configs/stackplanner_benchmarks.yaml"), "custom_generate_function": "slime_plugins.stackplanner.benchmark_training:generate", "reward_function": "slime_plugins.stackplanner.benchmark_data:clause_reward"})
+    plan = cli.build_plan(config)
+    assert str(native.resolve()) in plan.environment["PYTHONPATH"].split(os.pathsep)
+
+
+def test_benchmark_rollout_only_does_not_require_unused_megatron_checkpoint():
+    from slime_plugins.stackplanner import cli
+
+    config = TrainingConfig.from_mapping({"experiment": "BENCHMARK", "run_id": "rollout-check", "rollout_only": True, "custom_generate_function": "slime_plugins.stackplanner.benchmark_training:generate"})
+    checks = {item.name: item for item in cli.build_plan(config).checks}
+    assert checks["reference checkpoint"].ok
+    assert "rollout-only" in checks["reference checkpoint"].detail
+    assert "benchmark checkpoint disk floor" not in checks
+    config.kl_coefficient = 0.01
+    checks = {item.name: item for item in cli.build_plan(config).checks}
+    assert not checks["reference checkpoint"].ok
+
+
 def sample(*, response_length=2, mask=None, logprobs=None):
     return SimpleNamespace(
         tokens=[10, 11, 12, 13],
@@ -71,7 +204,11 @@ def test_non_policy_auxiliary_model_stays_frozen_in_shared_mode():
 
 @pytest.mark.parametrize("rollout_only, specialist_backend", [(True, Backend.ACTOR), (False, Backend.FROZEN)])
 def test_dcc_routes_train_only_central(rollout_only, specialist_backend):
-    config = TrainingConfig(dcc_merge="exact", rollout_only=rollout_only)
+    config = TrainingConfig(
+        dcc_merge="exact",
+        rollout_only=rollout_only,
+        frozen_base_url="http://127.0.0.1:8000/v1",
+    )
     router = training_routes(config, POLICY_ROLES)
 
     assert router.route("central").backend is Backend.ACTOR

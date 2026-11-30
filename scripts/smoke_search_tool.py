@@ -10,10 +10,12 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-HARNESS_SOURCE = str(ROOT / "StackPlanner2.0/backend/packages/harness")
+NATIVE_ROOT = ROOT / "StackPlanner2-DCCv2"
+HARNESS_SOURCE = str(NATIVE_ROOT / "backend/packages/harness")
+sys.path.insert(0, str(NATIVE_ROOT))
 sys.path.insert(0, HARNESS_SOURCE)
 
-from deerflow.community.search_r1.tools import web_search_tool  # noqa: E402
+from dcc_harness.search_r1 import web_search_tool  # noqa: E402
 
 sys.path.remove(HARNESS_SOURCE)
 

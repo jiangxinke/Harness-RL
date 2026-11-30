@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Materialize the committed, key-free service configuration for StackPlanner.
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-SP_STACKPLANNER_CONFIG_SOURCE=${SP_STACKPLANNER_CONFIG_SOURCE:-${repo_root}/configs/deerflow_search_r1_only.yaml}
-SP_STACKPLANNER_CONFIG_TARGET=${SP_STACKPLANNER_CONFIG_TARGET:-${repo_root}/StackPlanner2.0/config.yaml}
+SP_NATIVE_ROOT=${SP_NATIVE_ROOT:-${repo_root}/StackPlanner2-DCCv2}
+SP_STACKPLANNER_CONFIG_SOURCE=${SP_STACKPLANNER_CONFIG_SOURCE:-${SP_NATIVE_ROOT}/configs/stackplanner_benchmarks.yaml}
+SP_STACKPLANNER_CONFIG_TARGET=${SP_STACKPLANNER_CONFIG_TARGET:-${SP_NATIVE_ROOT}/config.yaml}
 SP_SERVICE_HOST=${SP_SERVICE_HOST:-127.0.0.1}
 SP_OVERWRITE_RUNTIME_CONFIG=${SP_OVERWRITE_RUNTIME_CONFIG:-0}
 

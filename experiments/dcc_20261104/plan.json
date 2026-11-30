@@ -1,0 +1,31 @@
+{
+  "run_id": "dcc-qwen3-30b-a3b-central-lora-20261104",
+  "deadline_utc": "2026-11-05T10:45:00Z",
+  "model": "Qwen/Qwen3-30B-A3B",
+  "model_revision": "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39",
+  "datasets": [
+    "nba",
+    "clause",
+    "finauditing"
+  ],
+  "mode": "central-only",
+  "algorithm": "grpo",
+  "questions_per_round": 8,
+  "trajectories_per_question": 8,
+  "optimizer_updates": 50,
+  "max_context_tokens": 73728,
+  "max_response_tokens": 8192,
+  "lora": {
+    "r": 16,
+    "alpha": 32,
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj"
+    ]
+  },
+  "learning_rate": 1e-05,
+  "evaluation_questions_per_dataset": 21,
+  "seed": 42
+}

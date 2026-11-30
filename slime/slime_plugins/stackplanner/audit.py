@@ -48,14 +48,15 @@ def _successful_steps(records: list[dict[str, Any]]) -> tuple[set[int], int]:
 
 
 def audit_run(run_dir: str | Path, expected_updates: int | None = None) -> dict[str, Any]:
-    """Verify optimizer-update metrics and the matching Megatron checkpoint."""
+    """Verify optimizer-update metrics and the selected checkpoint format."""
 
     run_path = Path(run_dir).resolve()
+    try:
+        config = json.loads((run_path / "resolved_config.yaml").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise AuditError(f"cannot read training configuration: {exc}") from exc
     if expected_updates is None:
         try:
-            config = json.loads(
-                (run_path / "resolved_config.yaml").read_text(encoding="utf-8")
-            )
             expected_updates = int(config["train_steps"])
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise AuditError(f"cannot determine expected optimizer updates: {exc}") from exc
@@ -72,6 +73,21 @@ def audit_run(run_dir: str | Path, expected_updates: int | None = None) -> dict[
         )
 
     checkpoint_root = run_path / "checkpoints"
+    if config.get("checkpoint_save_mode", "full") == "weights_only":
+        from slime.backends.megatron_utils.hf_checkpoint_saver import read_latest_hf_checkpoint
+
+        try:
+            latest = read_latest_hf_checkpoint(checkpoint_root)
+        except Exception as exc:
+            raise AuditError(f"HF checkpoint validation failed: {exc}") from exc
+        if latest["iteration"] != max(successful_steps):
+            raise AuditError("HF checkpoint step does not match the latest successful optimizer update")
+        return {
+            "completion_verified": True,
+            "successful_optimizer_updates": len(successful_steps),
+            "deduplicated_metric_records": duplicates,
+            "checkpoint": {"mode": "weights_only", "resumable": False, "iteration": latest["iteration"], "path": str(checkpoint_root / latest["directory"])},
+        }
     tracker = checkpoint_root / "latest_checkpointed_iteration.txt"
     try:
         iteration = int(tracker.read_text(encoding="utf-8").strip())

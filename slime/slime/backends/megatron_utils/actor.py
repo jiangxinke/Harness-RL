@@ -34,7 +34,7 @@ from ...utils.tensor_backper import TensorBackuper
 from .checkpoint import load_checkpoint
 from .cp_utils import prepare_routed_experts_for_routing_replay, slice_log_prob_with_cp
 from .data import DataIterator, get_data_iterator, log_perf_data, log_rollout_data
-from .hf_checkpoint_saver import save_hf_model_to_path
+from .hf_checkpoint_saver import save_hf_model_to_path, save_latest_hf_model
 from .initialize import init, is_megatron_main_rank
 from .loss import compute_advantages_and_returns, get_log_probs_and_entropy, get_values
 from .model import forward_only, initialize_model_and_optimizer, save, train
@@ -178,11 +178,9 @@ class MegatronTrainRayActor(TrainRayActor):
         # empty cache after initialization
         clear_memory()
 
-        # Auxiliary checkpoints are loaded into the live model. Restore the
-        # actor before the first rollout sync, including non-offloaded training.
-        if self._active_model_tag != "actor":
-            self._switch_model("actor")
         if self.args.offload_train:
+            # recover to actor in the end.
+            self._switch_model("actor")
             self.sleep()
 
         self.rollout_engines = None
@@ -557,6 +555,12 @@ class MegatronTrainRayActor(TrainRayActor):
             from megatron.training.async_utils import maybe_finalize_async_save
 
             maybe_finalize_async_save(blocking=True)
+
+        if getattr(self.args, "checkpoint_save_mode", "full") == "weights_only":
+            save_latest_hf_model(self.args, self.model, iteration=rollout_id)
+            if self.args.offload_train:
+                self.sleep()
+            return
 
         save(rollout_id, self.model, self.optimizer, self.opt_param_scheduler)
 

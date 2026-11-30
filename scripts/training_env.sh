@@ -20,4 +20,6 @@ export CPLUS_INCLUDE_PATH="${SP_ENV}/targets/x86_64-linux/include${CPLUS_INCLUDE
 # one.  Keep it in the shared launcher environment so 7B presets behave the
 # same from every documented entrypoint and on a freshly restored node.
 export CUDA_DEVICE_MAX_CONNECTIONS=1
-unset PYTHONPATH
+training_repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+export SP_NATIVE_ROOT=${SP_NATIVE_ROOT:-${training_repo_root}/StackPlanner2-DCCv2}
+export PYTHONPATH="${SP_NATIVE_ROOT}/backend/packages/harness:${SP_NATIVE_ROOT}:${training_repo_root}/slime:${SP_SOURCE_ROOT:-${HOME}/.cache/harness-rl/sources}/Megatron-LM"

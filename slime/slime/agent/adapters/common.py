@@ -26,7 +26,6 @@ from aiohttp import web
 from slime.agent.parsing import parse_model_output
 from slime.agent.trajectory import TrajectoryManager, TurnRecord
 
-
 __all__ = ["TurnRecord"]
 
 STACKPLANNER_TRACE_OBSERVER_KEY = "stackplanner_trace_observer"
@@ -66,6 +65,7 @@ def _render_token_ids(
     *,
     tools: list[dict] | None,
     add_generation_prompt: bool = True,
+    template_kwargs: dict | None = None,
 ) -> list[int]:
     """Render a chat-message list to token ids with the served chat template."""
     enc = tokenizer.apply_chat_template(
@@ -73,6 +73,7 @@ def _render_token_ids(
         tools=tools,
         tokenize=True,
         add_generation_prompt=add_generation_prompt,
+        **(template_kwargs or {}),
     )
     ids = enc["input_ids"] if hasattr(enc, "__getitem__") and "input_ids" in enc else enc
     return list(ids)
@@ -154,6 +155,7 @@ class BaseAdapter:
         fork_threshold_tokens: int | None = None,
         debug_callback: Callable[..., None] | None = None,
         turn_annotator: Callable[..., dict[str, list[Any]]] | None = None,
+        generation_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self.tokenizer = tokenizer
         self.sglang_url = sglang_url.rstrip("/") if isinstance(sglang_url, str) else sglang_url
@@ -173,6 +175,9 @@ class BaseAdapter:
 
         self.debug_callback: Callable[..., None] | None = debug_callback
         self.turn_annotator = turn_annotator
+        self.generation_kwargs = dict(generation_kwargs or {})
+        if set(self.generation_kwargs) - {"lora_path"}:
+            raise ValueError("unsupported generation override; only lora_path is allowed")
         # per-sid turn cap: return 429 to kill the run once exceeded
         self.max_turns_per_sid: int | None = max_turns_per_sid
         self._sid_turn_count: dict[str, int] = {}
@@ -286,9 +291,7 @@ class BaseAdapter:
         )
         for s in samples:
             rlen = int(s.response_length or 0)
-            s.response = (
-                self.tokenizer.decode(s.tokens[-rlen:], skip_special_tokens=False) if rlen and s.tokens else ""
-            )
+            s.response = self.tokenizer.decode(s.tokens[-rlen:], skip_special_tokens=False) if rlen and s.tokens else ""
         return samples
 
     async def drop_session(self, sid: str, *, wait_timeout: float = 5.0) -> None:
@@ -355,11 +358,22 @@ class BaseAdapter:
         t0 = time.monotonic()
         try:
             translated, tools_schema = self._translate(body)
-            prompt_ids = _render_token_ids(translated, tok, tools=tools_schema, add_generation_prompt=True)
+            template_kwargs = body.get("chat_template_kwargs") or {}
+            if set(template_kwargs) - {"enable_thinking"}:
+                raise web.HTTPBadRequest(text="unsupported chat template override")
+            prompt_ids = _render_token_ids(translated, tok, tools=tools_schema, add_generation_prompt=True, template_kwargs=template_kwargs)
 
             turn = await call_sglang_generate(prompt_ids, s, body, adapter=self, session_id=sid)
 
-            raw_output = tok.decode(turn.output_ids, skip_special_tokens=False) if turn.output_ids else ""
+            # Preserve every sampled ID/logprob in the trajectory, while
+            # hiding terminal EOS framing from the client-facing message.
+            # Tool delimiters inside the body must remain available to parsers.
+            visible_ids = list(turn.output_ids)
+            eos = getattr(tok, "eos_token_id", None)
+            eos_ids = set(eos if isinstance(eos, (list, tuple)) else [eos])
+            while visible_ids and visible_ids[-1] in eos_ids:
+                visible_ids.pop()
+            raw_output = tok.decode(visible_ids, skip_special_tokens=False) if visible_ids else ""
             parsed = parse_model_output(
                 raw_output,
                 tools_schema=tools_schema,
@@ -379,10 +393,7 @@ class BaseAdapter:
                     raise TypeError("turn annotator must return a dict of per-token lists")
                 for key, values in annotations.items():
                     if not isinstance(values, list) or len(values) != len(turn.output_ids):
-                        raise ValueError(
-                            f"turn annotation {key!r} must contain exactly "
-                            f"{len(turn.output_ids)} values"
-                        )
+                        raise ValueError(f"turn annotation {key!r} must contain exactly {len(turn.output_ids)} values")
                 turn = dataclasses.replace(turn, output_token_metadata=annotations)
             reply = self._build_reply(parsed, turn.finish_reason, translated, tools_schema)
             turn = dataclasses.replace(turn, ill_formed=parsed.ill_formed)
@@ -456,14 +467,24 @@ def _sampling_params(session: Any, body: dict, *, max_token_keys: tuple[str, ...
         "max_new_tokens": 4096,
         **(session.sampling_defaults or {}),
     }
+    # Session defaults may use the wire-protocol spelling too. Normalize before
+    # posting: SGLang accepts sampling_seed, and rejects seed after LoRA acquire.
+    # OpenAI permits null seeds; SGLang rejects them, so null means unspecified.
+    seed = sp.pop("seed", None)
+    if sp.get("sampling_seed") is None:
+        sp.pop("sampling_seed", None)
+    if seed is not None:
+        if "sampling_seed" in sp and sp["sampling_seed"] != seed:
+            raise ValueError("sampling defaults seed and sampling_seed conflict")
+        sp.setdefault("sampling_seed", seed)
 
     for key in max_token_keys:
         if body.get(key) is not None:
             sp["max_new_tokens"] = min(int(sp.get("max_new_tokens", body[key])), int(body[key]))
             break
 
-    for src_k, dst_k in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k")):
-        if src_k in body:
+    for src_k, dst_k in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"), ("min_p", "min_p"), ("seed", "sampling_seed")):
+        if src_k in body and (src_k != "seed" or body[src_k] is not None):
             sp[dst_k] = body[src_k]
 
     for key in stop_keys:
@@ -507,16 +528,20 @@ async def call_sglang_generate(
     headers = {"X-SMG-Routing-Key": session_id} if session_id and session_id != "default" else None
     timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as sess, sess.post(
-            f"{sglang_url}/generate",
-            json={
-                "rid": rid,
-                "input_ids": prompt_ids,
-                "sampling_params": sp,
-                "return_logprob": True,
-            },
-            headers=headers,
-        ) as r:
+        async with (
+            aiohttp.ClientSession(timeout=timeout) as sess,
+            sess.post(
+                f"{sglang_url}/generate",
+                json={
+                    **getattr(adapter, "generation_kwargs", {}),
+                    "rid": rid,
+                    "input_ids": prompt_ids,
+                    "sampling_params": sp,
+                    "return_logprob": True,
+                },
+                headers=headers,
+            ) as r,
+        ):
             if r.status >= 400:
                 text = await r.text()
                 logger.warning(
@@ -549,7 +574,10 @@ def _turn_from_sglang_response(prompt_ids: list[int], data: Any) -> TurnRecord:
 
     The adapter requests exact rollout log probabilities.  Treat a missing or
     malformed token/logprob payload as an infrastructure failure instead of
-    silently exporting an empty or misaligned training target.
+    silently exporting an empty or misaligned training target. Cross-check
+    independent output ids/counts when supplied; older LP-only responses remain
+    supported. Text is not re-tokenized: EOS and matched stop text may be hidden
+    by the upstream detokenizer while their sampled ids must stay trainable.
     """
     if not isinstance(data, dict) or not isinstance(data.get("meta_info"), dict):
         raise RuntimeError("sglang response missing object meta_info")
@@ -571,10 +599,34 @@ def _turn_from_sglang_response(prompt_ids: list[int], data: Any) -> TurnRecord:
         try:
             output_log_probs.append(float(logprob))
         except (TypeError, ValueError) as exc:
-            raise RuntimeError(
-                f"sglang output_token_logprobs[{position}] has invalid log probability {logprob!r}"
-            ) from exc
+            raise RuntimeError(f"sglang output_token_logprobs[{position}] has invalid log probability {logprob!r}") from exc
         output_ids.append(token_id)
+
+    if "output_ids" in data:
+        reference_ids = data["output_ids"]
+        if not isinstance(reference_ids, list):
+            raise RuntimeError("sglang output_ids must be a list when supplied")
+        for position, token_id in enumerate(reference_ids):
+            if isinstance(token_id, bool) or not isinstance(token_id, int):
+                raise RuntimeError(f"sglang output_ids[{position}] has invalid token id type")
+        if len(reference_ids) != len(output_ids):
+            raise RuntimeError(
+                "sglang output token/logprob count mismatch: "
+                f"{len(reference_ids)} output_ids vs {len(output_ids)} output_token_logprobs"
+            )
+        for position, (reference_id, logprob_id) in enumerate(zip(reference_ids, output_ids, strict=True)):
+            if reference_id != logprob_id:
+                raise RuntimeError(f"sglang output token/logprob id mismatch at output position {position}")
+
+    if "completion_tokens" in meta:
+        completion_tokens = meta["completion_tokens"]
+        if type(completion_tokens) is not int or completion_tokens < 0:
+            raise RuntimeError("sglang meta_info.completion_tokens must be a nonnegative integer when supplied")
+        if completion_tokens != len(output_ids):
+            raise RuntimeError(
+                "sglang completion token/logprob count mismatch: "
+                f"{completion_tokens} completion_tokens vs {len(output_ids)} output_token_logprobs"
+            )
 
     finish_reason = meta.get("finish_reason") or {}
     if not isinstance(finish_reason, dict):

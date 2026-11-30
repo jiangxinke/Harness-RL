@@ -23,6 +23,49 @@ from slime_plugins.stackplanner.config import TrainingMode
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def test_clauses_default_to_weights_only_and_allow_explicit_full_mode():
+    for name in ("clause_central.yaml", "clause_joint.yaml"):
+        config, _, _ = resolve_config(["--config", str(ROOT / "configs" / name)])
+        assert config.checkpoint_save_mode == "weights_only"
+    config, _, _ = resolve_config(["--config", str(ROOT / "configs/clause_central.yaml"), "--checkpoint-save-mode", "full"])
+    assert config.checkpoint_save_mode == "full"
+
+
+def test_benchmark_hooks_load_with_real_slime_loader():
+    from slime.utils.misc import load_function
+    from slime_plugins.stackplanner.cli import build_slime_command
+    from slime_plugins.stackplanner.config import TrainingConfig
+
+    config = TrainingConfig.from_mapping({"experiment": "BENCHMARK", "run_id": "hook-import", "custom_generate_function": "slime_plugins.stackplanner.benchmark_training:generate", "reward_post_process_function": "slime_plugins.stackplanner.rewards:normalize_by_episode"})
+    command = build_slime_command(config)
+    for option in ("--custom-generate-function-path", "--custom-reward-post-process-path"):
+        assert callable(load_function(command[command.index(option) + 1]))
+
+
+def test_benchmark_retrieval_identity_is_file_based_and_does_not_probe_search_r1(tmp_path, monkeypatch):
+    from slime_plugins.stackplanner import cli
+    from slime_plugins.stackplanner.config import TrainingConfig
+
+    runtime = tmp_path / "native.yaml"
+    runtime.write_text("tools:\n  - name: read_file\n    use: deerflow.sandbox.tools:read_file_tool\n", encoding="utf-8")
+    config = TrainingConfig(run_id="files", deer_flow_config_path=str(runtime))
+    config.experiment = "BENCHMARK"
+    monkeypatch.setattr(cli, "_search_r1_service_identity", lambda _: pytest.fail("CLAUSE must not probe Search-R1"))
+    identity = cli._retrieval_identity(config, live=True)
+    assert identity["provider"] == "native-benchmark-files"
+    assert identity["config_sha256"]
+
+
+def test_benchmark_profile_rejects_legacy_search_only_config():
+    from slime_plugins.stackplanner import cli
+    from slime_plugins.stackplanner.config import TrainingConfig
+
+    config = TrainingConfig(run_id="invalid", deer_flow_config_path=str(ROOT / "configs/deerflow_search_r1_only.yaml"))
+    config.experiment = "BENCHMARK"
+    with pytest.raises(ValueError, match="file"):
+        cli._retrieval_identity(config)
+
+
 def test_ephemeral_adapter_port_is_valid_for_parallel_workers() -> None:
     check = _port_check("adapter port", "127.0.0.1", 0)
     assert check.ok
@@ -70,7 +113,7 @@ def test_training_search_config_accepts_a_portable_search_r1_endpoint():
     identity = _search_r1_identity(config)
     assert raw["deer_flow_config_path"] == "configs/deerflow_search_r1_only.yaml"
     assert identity["provider"] == (
-        "deerflow.community.search_r1.tools:web_search_tool"
+        "dcc_harness.search_r1:web_search_tool"
     )
     assert identity["endpoint"] == "http://127.0.0.1:8000"
     assert identity["index_sha256"] is None
@@ -136,7 +179,7 @@ def test_open_ended_data_window_is_supported() -> None:
 
 
 def test_policy_roles_are_discovered_from_runtime_registry() -> None:
-    roles = _discover_policy_roles(ROOT / "StackPlanner2.0")
+    roles = _discover_policy_roles(ROOT / "StackPlanner2-DCCv2")
     assert {
         "researcher",
         "coder",
@@ -442,3 +485,17 @@ def test_successful_process_without_update_evidence_is_rejected(
     )
     assert summary["completion_verified"] is False
     assert "completion_audit_error" in summary
+
+
+@pytest.mark.parametrize("arguments,expected", [
+    ([], False), (["--frozen-use-eval-sampling"], True),
+    (["--no-frozen-use-eval-sampling"], False),
+])
+def test_frozen_specialist_sampling_cli_is_independent_of_actor(arguments, expected):
+    config, _, _ = resolve_config([
+        "--config", str(ROOT / "configs/clause_central.yaml"),
+        "--temperature", "0.7", *arguments,
+    ])
+    assert config.frozen_use_eval_sampling is expected
+    assert config.temperature == 0.7
+    assert config.eval_temperature == 0.0

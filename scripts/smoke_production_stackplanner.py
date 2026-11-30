@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-HARNESS_SOURCE = str(ROOT / "StackPlanner2.0/backend/packages/harness")
+NATIVE_ROOT = ROOT / "StackPlanner2-DCCv2"
+HARNESS_SOURCE = str(NATIVE_ROOT / "backend/packages/harness")
+sys.path.insert(0, str(NATIVE_ROOT))
 sys.path.insert(0, HARNESS_SOURCE)
 
 from deerflow.config.app_config import AppConfig  # noqa: E402

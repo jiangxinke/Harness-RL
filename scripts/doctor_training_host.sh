@@ -52,7 +52,7 @@ else
 fi
 
 if command -v docker >/dev/null; then
-  warn "Docker is available; the validated A100 path still uses make setup unless an image digest is deliberately selected"
+  warn "Docker is available; the validated GPU path still uses make setup unless an image digest is deliberately selected"
 else
   pass "Docker absent; conda/micromamba path selected"
 fi

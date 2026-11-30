@@ -7,7 +7,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 for source in (
     ROOT / "slime",
-    ROOT / "StackPlanner2.0/backend/packages/harness",
+    ROOT / "StackPlanner2-DCCv2",
+    ROOT / "StackPlanner2-DCCv2/backend/packages/harness",
 ):
     value = str(source)
     if value not in sys.path:

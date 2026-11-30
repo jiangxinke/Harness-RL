@@ -21,7 +21,7 @@ tool_groups:
 tools:
   - name: web_search
     group: web
-    use: deerflow.community.search_r1.tools:web_search_tool
+    use: dcc_harness.search_r1:web_search_tool
     base_url: http://127.0.0.1:8000
     max_results: 5
     timeout: 30

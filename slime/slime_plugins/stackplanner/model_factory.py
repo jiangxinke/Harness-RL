@@ -95,6 +95,7 @@ def make_openai_model_builder(
     default_headers: Mapping[str, str] | None = None,
     model_kwargs: Mapping[str, Any] | None = None,
     recover_qwen_tool_calls: bool = False,
+    syntax_grammar_backend: str | None = None,
     trace_decisions: bool = False,
     context_window: int | None = None,
 ) -> ModelBuilder:
@@ -108,10 +109,16 @@ def make_openai_model_builder(
     adapter's native OpenAI contract. Importing LangChain stays lazy so
     contract-only tooling can import the plugin without StackPlanner's
     optional runtime dependencies installed.
+
+    ``syntax_grammar_backend="sglang"`` declares a supported frozen provider
+    capability. It does not enable decoding constraints: native CLAUSE scope,
+    the separate opt-in flag and final request/source guards still apply.
     """
 
     if api_key is not None and api_key_env is not None:
         raise ValueError("provide api_key or api_key_env, not both")
+    if syntax_grammar_backend not in {None, "sglang"}:
+        raise ValueError("syntax_grammar_backend must be None or sglang")
 
     def build(
         *,
@@ -141,6 +148,8 @@ def make_openai_model_builder(
         # metadata and actor routes always replace it with their auditable sid.
         resolved_key = resolved_key or "EMPTY"
         kwargs = dict(model_kwargs or {})
+        if recover_qwen_tool_calls:
+            kwargs["syntax_grammar_backend"] = syntax_grammar_backend
         # LangChain caches its default async httpx client by endpoint/timeout.
         # Central and delegated models intentionally execute on different
         # event loops during StackPlanner training, so that process-global

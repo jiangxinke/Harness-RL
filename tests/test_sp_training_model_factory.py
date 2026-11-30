@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
-
 from slime_plugins.stackplanner.config import TrainingConfig, TrainingMode
 from slime_plugins.stackplanner.model_factory import (
     EpisodeModelFactory,
@@ -104,6 +103,26 @@ def test_unused_openai_builder_allows_missing_frozen_endpoint():
     builder = make_openai_model_builder(base_url="", model="unused-frozen")
 
     assert callable(builder)
+
+
+def test_syntax_backend_is_explicit_and_never_sent_as_a_provider_parameter():
+    builder = make_openai_model_builder(
+        base_url="http://fixture.invalid/v1",
+        recover_qwen_tool_calls=True,
+        syntax_grammar_backend="sglang",
+    )
+    model = builder(requested_model="Qwen3", session_id=None, role="reporter")
+    assert model.public_syntax_grammar_capability() == "sglang"
+    assert "syntax_grammar_backend" not in model._get_request_payload("hello")
+    ordinary = make_openai_model_builder(
+        base_url="http://fixture.invalid/v1", recover_qwen_tool_calls=True
+    )
+    assert (
+        ordinary(
+            requested_model="Qwen3", session_id=None, role="reporter"
+        ).public_syntax_grammar_capability()
+        is None
+    )
 
 
 def test_openai_builder_rejects_missing_endpoint_when_route_is_used():

@@ -126,14 +126,24 @@ def _policy_termination(state: Mapping[str, Any]) -> str | None:
     return None
 
 
+class EpisodeDeadlineExceeded(TimeoutError):
+    """The host's episode budget elapsed, rather than a provider RPC timing out."""
+
+
 def _exception_policy_termination(exc: BaseException) -> str | None:
     """Classify only known policy-control exceptions; unknowns stay infra."""
 
+    if isinstance(exc, EpisodeDeadlineExceeded):
+        return "episode_deadline_exhausted"
     class_names = {cls.__name__ for cls in type(exc).__mro__}
     if "GraphRecursionError" in class_names:
         return "graph_recursion_capped"
     if "ActionValidationError" in class_names:
         return "invalid_action"
+    if class_names & {"SPCentralInvalidToolCall", "SPCentralToolProtocolError"}:
+        return "invalid_tool_call"
+    if "SPCentralEmptyResponse" in class_names:
+        return "empty_model_response"
     return None
 
 
@@ -199,15 +209,32 @@ def _reward_result(
     return result
 
 
-def _model_kwargs(config: TrainingConfig, *, evaluation: bool = False) -> dict[str, Any]:
-    return {
-        "temperature": 0.0 if evaluation else config.temperature,
-        "top_p": 1.0 if evaluation else config.top_p,
+def evaluation_sampling_settings(config: TrainingConfig) -> dict[str, Any]:
+    """Share the actual evaluation sampler settings with inference manifests."""
+    return {"temperature": config.eval_temperature, "top_p": config.eval_top_p,
+            "top_k": config.eval_top_k, "min_p": config.eval_min_p, "seed": config.seed}
+
+
+def _model_kwargs(config: TrainingConfig, *, evaluation: bool = False, frozen: bool = False) -> dict[str, Any]:
+    thinking = config.enable_thinking
+    if frozen and config.frozen_enable_thinking is not None:
+        thinking = config.frozen_enable_thinking
+    kwargs = {
+        "temperature": config.temperature,
+        "top_p": config.top_p,
         "max_tokens": config.max_response_tokens,
         "timeout": float(config.episode_timeout_seconds),
         "max_retries": 0,
         "streaming": False,
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": thinking}},
     }
+    if evaluation or (frozen and config.frozen_use_eval_sampling):
+        sampling = evaluation_sampling_settings(config)
+        kwargs.update({key: sampling[key] for key in ("temperature", "top_p", "seed")})
+        kwargs["extra_body"].update({key: sampling[key] for key in ("top_k", "min_p") if sampling[key] is not None})
+    if frozen and config.frozen_repetition_penalty is not None:
+        kwargs["extra_body"]["repetition_penalty"] = config.frozen_repetition_penalty
+    return kwargs
 
 
 def _app_config(config: TrainingConfig):
@@ -243,7 +270,7 @@ async def _invoke_stackplanner(
     dcc: DCCEpisode | None,
     search_failures: list[dict[str, str]],
 ) -> Mapping[str, Any]:
-    from deerflow.community.search_r1.tools import SEARCH_R1_FAILURES
+    from dcc_harness.search_r1 import SEARCH_R1_FAILURES
     from deerflow.sp.runtime import make_sp_agent
     from langchain_core.messages import HumanMessage
 
@@ -251,7 +278,12 @@ async def _invoke_stackplanner(
     if dcc is not None:
         uploads = await asyncio.to_thread(dcc.stage_uploads, thread_id)
         trace_config = {"sp_training_trace_observer": dcc.observe}
-    context = {"episode_id": episode_id, "thread_id": thread_id, "run_id": _runtime_id("run", episode_id)}
+    context = {
+        "episode_id": episode_id,
+        "thread_id": thread_id,
+        "run_id": _runtime_id("run", episode_id),
+        "non_interactive": True,
+    }
     runtime_config = {
         "configurable": {
             **context,
@@ -267,14 +299,24 @@ async def _invoke_stackplanner(
     search_failure_token = SEARCH_R1_FAILURES.set(search_failures)
     try:
         graph = make_sp_agent(runtime_config, app_config=app_config)
-        state = await asyncio.wait_for(
+        invoke_task = asyncio.create_task(
             graph.ainvoke(
                 {"messages": [HumanMessage(content=prompt, id=f"user-{episode_id}", additional_kwargs=uploads)]},
                 config={"configurable": {"thread_id": thread_id}, "recursion_limit": max(100, config.max_iterations * 8)},
                 context=context,
-            ),
-            timeout=config.episode_timeout_seconds,
+            )
         )
+        try:
+            done, _ = await asyncio.wait({invoke_task}, timeout=config.episode_timeout_seconds)
+            if not done:
+                invoke_task.cancel()
+                await asyncio.gather(invoke_task, return_exceptions=True)
+                raise EpisodeDeadlineExceeded("StackPlanner episode budget exhausted")
+            state = invoke_task.result()
+        except asyncio.CancelledError:
+            invoke_task.cancel()
+            await asyncio.gather(invoke_task, return_exceptions=True)
+            raise
     finally:
         SEARCH_R1_FAILURES.reset(search_failure_token)
     if dcc is not None:
@@ -395,6 +437,7 @@ def _adapter_service(args: Any, config: TrainingConfig, policy=None) -> _WorkerA
             tool_parser=getattr(args, "sglang_tool_call_parser", None) or None,
             reasoning_parser=getattr(args, "sglang_reasoning_parser", None) or None,
             turn_annotator=turn_annotator,
+            generation_kwargs=getattr(args, "generation_kwargs", None),
         )
         handle = run_app_in_thread(
             adapter.app,
@@ -462,15 +505,6 @@ async def generate(
 ) -> list[Any]:
     """Run one token-correct production StackPlanner episode for slime."""
 
-    # Slime's final CLI arguments and per-sample sampling can override config.
-    # Check both before building an adapter or requesting any generated tokens.
-    if not evaluation and (getattr(args, "rollout_top_p", 1.0) != 1.0
-                           or sampling_params.get("top_p", 1.0) != 1.0):
-        raise ValueError(
-            "The built-in StackPlanner rollout currently requires top_p=1.0; "
-            "it does not preserve the exact nucleus token metadata needed for training. "
-            "A custom_generate_function may implement its own top-p replay support."
-        )
     del sampling_params
     config = _load_training_config()
     prompt_text = _prompt_text(
@@ -486,6 +520,7 @@ async def generate(
     dcc: DCCEpisode | None = None
     search_failures: list[dict[str, str]] = []
     try:
+        from dcc_harness.search_r1 import SEARCH_R1_FAILURES
         from deerflow.sp.runtime import SP_SUBAGENT_REGISTRY_NAMES
 
         service = _adapter_service(args, config)
@@ -508,11 +543,12 @@ async def generate(
             context_window=config.max_context_tokens if dcc is not None else None,
         )
         frozen_builder = make_openai_model_builder(
-            base_url=config.frozen_base_url,
+            base_url=getattr(args, "stackplanner_frozen_base_url", None) or config.frozen_base_url,
             model=config.frozen_model,
             api_key_env=config.frozen_api_key_env or None,
-            model_kwargs=_model_kwargs(config, evaluation=evaluation),
+            model_kwargs=_model_kwargs(config, evaluation=evaluation, frozen=True),
             recover_qwen_tool_calls=True,
+            syntax_grammar_backend=config.frozen_syntax_grammar_backend,
             context_window=config.max_context_tokens if dcc is not None else None,
         )
         actor_routes = {}
@@ -520,7 +556,10 @@ async def generate(
             routed = _adapter_service(args, config, policy)
             builder = make_openai_model_builder(
                 base_url=f"http://{config.adapter_host}:{routed.app_handle.port}/v1", model=policy["id"],
-                model_kwargs={**actor_kwargs, "custom_get_token_ids": routed.adapter.tokenizer.encode},
+                model_kwargs={
+                    **actor_kwargs,
+                    "custom_get_token_ids": lambda text, tok=routed.adapter.tokenizer: tok.encode(text, add_special_tokens=False),
+                },
                 trace_decisions=True, context_window=config.max_context_tokens,
             )
             actor_routes[role] = routed.adapter, builder, policy["id"]

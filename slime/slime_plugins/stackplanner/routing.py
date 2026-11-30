@@ -93,7 +93,7 @@ def training_routes(config: TrainingConfig, policy_roles: Iterable[str], dataset
     overrides = {}
     for role in ("central", *roles):
         trainable = _normalize_role(role) in enabled
-        overrides[role] = {"backend": "actor" if trainable or not config.frozen_base_url else "frozen", "trainable": trainable}
+        overrides[role] = {"backend": "actor" if trainable or config.rollout_only or not config.frozen_base_url else "frozen", "trainable": trainable}
     for role, settings in config.role_overrides.items():
         overrides.setdefault(role, {}).update(settings)
     return RoleRouter(config.mode, roles, overrides)

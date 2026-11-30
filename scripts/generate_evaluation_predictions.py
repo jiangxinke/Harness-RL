@@ -470,6 +470,11 @@ async def _predict(row: Mapping[str, Any], settings: RunSettings) -> str:
 
 
 async def _run(args: argparse.Namespace) -> int:
+    raise RuntimeError(
+        "This legacy evaluation entry point requires the retired SP model-factory hook; "
+        "use StackPlanner2-DCCv2/scripts/infer_sp_benchmarks.py and evaluate_sp_benchmarks.py instead"
+    )
+
     manifest_path = args.manifest.resolve()
     training_config_path = args.training_config.resolve()
     inference_config_path = args.deer_flow_config.resolve()

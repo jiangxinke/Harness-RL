@@ -1,0 +1,46 @@
+{
+  "training_overrides": {
+    "mode": "central-only",
+    "algorithm": "grpo",
+    "train_steps": 6,
+    "learning_rate": 5e-7,
+    "kl_coefficient": 0.0,
+    "rollout_batch_size": 8,
+    "samples_per_prompt": 8,
+    "max_context_tokens": 73728,
+    "max_response_tokens": 16384,
+    "fully_async": true,
+    "enable_thinking": true,
+    "frozen_enable_thinking": true,
+    "frozen_use_eval_sampling": true,
+    "frozen_repetition_penalty": 1.05,
+    "eval_temperature": 0.2,
+    "eval_top_p": 0.95,
+    "eval_top_k": 20,
+    "eval_min_p": 0.0,
+    "rollout_quality_limits": {
+      "minimum_completion_rate": 0.95,
+      "maximum_empty_prediction_rate": 0.0,
+      "minimum_active_question_group_rate": 0.5
+    }
+  },
+  "native_environment": {
+    "SP_CLAUSE_QUOTE_REVIEW": "1",
+    "SP_CLAUSE_SEMANTIC_REVIEW": "1",
+    "SP_CLAUSE_SYNTAX_GRAMMAR": "1",
+    "SP_CLAUSE_CAPPED_REPETITION_FEEDBACK": "1",
+    "SP_CLAUSE_SOURCE_READY_NO_REREAD": "0",
+    "SP_CLAUSE_COMPACT_REPORTER": "0"
+  },
+  "runtime": {
+    "calibration_workers": 8,
+    "rollout_workers": 16,
+    "lora_rank": 16,
+    "lora_alpha": 32,
+    "candidate_updates": [1, 2, 4, 6],
+    "validation_questions": 21,
+    "test_questions": 21,
+    "calibration_questions": 8,
+    "calibration_trajectories_per_question": 8
+  }
+}

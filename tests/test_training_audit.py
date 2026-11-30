@@ -71,3 +71,53 @@ def test_audit_rejects_checkpoint_that_lags_metrics(tmp_path: Path) -> None:
 
     with pytest.raises(AuditError, match="tracked checkpoint directory is missing"):
         audit_run(run)
+
+
+def _weights_run(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from slime.backends.megatron_utils import hf_checkpoint_saver as saver
+
+    run = _make_run(tmp_path)
+    (run / "resolved_config.yaml").write_text(json.dumps({"train_steps": 3, "checkpoint_save_mode": "weights_only"}))
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "config.json").write_text('{}')
+    (origin / "tokenizer.json").write_text('{}')
+    writer = saver._SafetensorShardWriter(origin, enabled=True)
+    writer.write([("model.weight", torch.ones(2, 2))], shard_idx=0)
+    writer.finalize()
+
+    def export(args, path, model):
+        saver._copy_hf_assets(args.hf_checkpoint, path)
+        writer = saver._SafetensorShardWriter(path, enabled=True)
+        writer.write([("model.weight", torch.ones(2, 2))], shard_idx=0)
+        writer.finalize()
+
+    monkeypatch.setattr(saver, "save_hf_model_to_path", export)
+    saver.save_latest_hf_model(SimpleNamespace(save=str(run / "checkpoints"), hf_checkpoint=str(origin)), None, iteration=2)
+    return run
+
+
+def test_weights_audit_checks_hf_step_without_requiring_optimizer(tmp_path, monkeypatch):
+    run = _weights_run(tmp_path, monkeypatch)
+    # A corrupt legacy optimizer file must not be consulted in weights-only mode.
+    (run / "checkpoints/iter_0000002/common.pt").write_bytes(b"not a checkpoint")
+    result = audit_run(run)
+    assert result["completion_verified"]
+    assert result["checkpoint"]["mode"] == "weights_only"
+    assert result["checkpoint"]["iteration"] == 2
+    assert result["checkpoint"]["resumable"] is False
+
+
+def test_weights_audit_rejects_truncated_shard_and_wrong_step(tmp_path, monkeypatch):
+    run = _weights_run(tmp_path, monkeypatch)
+    p = run / "metrics/metrics.jsonl"
+    data = p.read_text().replace('"train/step": 2', '"train/step": 3')
+    p.write_text(data)
+    with pytest.raises(AuditError, match="latest successful"):
+        audit_run(run)
+    p.write_text(data.replace('"train/step": 3', '"train/step": 2'))
+    shard = next((run / "checkpoints/hf_step_2").glob('*.safetensors'))
+    shard.write_bytes(shard.read_bytes()[:-1])
+    with pytest.raises(AuditError, match="HF checkpoint"):
+        audit_run(run)

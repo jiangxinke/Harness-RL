@@ -17,3 +17,9 @@ __pycache__/
 /wandb/
 *.log
 *.pid
+
+# Local project guides.
+/myself/
+
+
+# Independent native SP checkout, managed by its own Git repository.

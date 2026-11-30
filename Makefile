@@ -6,7 +6,9 @@ SP_SOURCE_ROOT ?= $(PROJECT_CACHE)/sources
 SP_BUILD_CACHE ?= $(PROJECT_CACHE)/build
 SP_BUILD_LOG ?= $(SP_BUILD_CACHE)/setup.log
 SP_SEARCH_R1_ROOT ?= $(PROJECT_CACHE)/search-r1
-CONFIG ?= configs/experiment_a_central.yaml
+SP_NATIVE_ROOT ?= $(abspath StackPlanner2-DCCv2)
+export SP_NATIVE_ROOT
+CONFIG ?= configs/clause_central.yaml
 PYTHON ?= python3
 
 .PHONY: help doctor setup resume verify status test lint prepare-data prepare-eval \
@@ -23,7 +25,7 @@ help:
 	@echo "  make prepare-eval      Build the evaluation manifest"
 	@echo "  make search-setup      Create the Search-R1 environment"
 	@echo "  make search-start      Start the Search-R1 retriever"
-	@echo "  make configure-runtime Write StackPlanner2.0/config.yaml"
+	@echo "  make configure-runtime Write external DCCv2 config.yaml"
 	@echo "  make frozen-start      Start the frozen specialist endpoint"
 	@echo "  make ray-start         Start a single-node Ray runtime"
 	@echo "  make preflight         Print and validate CONFIG"
@@ -33,7 +35,7 @@ help:
 
 lock-training-runtime:
 	@uv pip compile \
-	  StackPlanner2.0/backend/packages/harness/pyproject.toml \
+	  "$(SP_NATIVE_ROOT)/backend/packages/harness/pyproject.toml" \
 	  requirements/training-runtime.in \
 	  --constraints requirements/training-runtime-constraints.txt \
 	  --python-version 3.12 \
