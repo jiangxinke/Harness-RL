@@ -406,10 +406,11 @@ def _episode(job):
     started = time.monotonic()
     samples = asyncio.run(generate(args, base, {}))
     cfg = _load_training_config()
+    mode_obj = getattr(cfg, "mode", "central-only")
     cfg_dict = {
-        "mode": cfg.mode.value,
-        "train_roles": cfg.train_roles,
-        "dcc_train_roles": cfg.dcc_train_roles,
+        "mode": getattr(mode_obj, "value", mode_obj),
+        "train_roles": getattr(cfg, "train_roles", None),
+        "dcc_train_roles": getattr(cfg, "dcc_train_roles", None),
     }
     reward_value = validate_episode_samples(
         samples, cfg_dict, adapter_name=adapter_name, model=model
@@ -1188,7 +1189,11 @@ def main():
                     payload[0] = batch["segments"]
                     payload[1] = {key: batch.get(key) for key in ("batch_step", "policy_name", "policy_version")}
                 except Exception as exc:  # noqa: BLE001 -- broadcast failure before all ranks unwind.
-                    payload[0] = {"error": type(exc).__name__}
+                    import traceback
+
+                    traceback.print_exc()
+                    print(json.dumps({"phase": "rollout_collection_error", "error": f"{type(exc).__name__}: {str(exc)[:1000]}"}), flush=True)
+                    payload[0] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
             dist.broadcast_object_list(payload, src=0, group=control_group)
             if isinstance(payload[0], dict) and "error" in payload[0]:
                 raise RuntimeError("rollout collection failed: " + payload[0]["error"])
