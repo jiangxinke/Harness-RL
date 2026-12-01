@@ -18,46 +18,81 @@ PPO_SUM_FIELDS = (
 ) + tuple(f"histogram_{index}" for index in range(len(LOGRATIO_EDGES) + 1))
 
 
-def ppo_diagnostic_sums(log_ratio, ratio, advantage, denominator, clip_epsilon):
+def ppo_diagnostic_sums(log_ratio, ratio, advantage, denominator, clip_epsilon, *, token_weight=None):
     """Return a fixed vector for SUM reduction, using the actual loss ratio.
 
-    ``denominator`` is the complete episode's masked token count, even when
-    this invocation contains only one segment or one 256-token loss chunk.
-    Zero/tiny advantages use the trainer's scheduling threshold and contribute
-    no diagnostic mass; this also excludes its duplicate FSDP padding passes.
+    ``advantage`` may be a scalar float (episode-uniform GRPO) or a 1-D tensor
+    aligned with ``log_ratio`` (per-decision / per-token credit assignment).
+    ``denominator`` is the complete episode's masked token count (or role-weighted
+    effective denominator when ``token_weight`` is omitted). When ``token_weight``
+    is supplied, objective mass uses ``token_weight`` per active token instead of
+    ``1.0 / denominator``.
+    Zero/tiny advantages (``abs(adv) <= 1e-8``) contribute no diagnostic mass;
+    this also excludes duplicate FSDP padding passes.
     """
     if not math.isfinite(clip_epsilon) or not 0 < clip_epsilon < 1:
         raise ValueError("clip_epsilon must be finite and in (0, 1)")
-    if not math.isfinite(advantage):
-        raise ValueError("advantage must be finite")
     if log_ratio.ndim != 1 or ratio.shape != log_ratio.shape:
         raise ValueError("expected equally shaped one-dimensional token ratios")
-    if abs(advantage) <= 1e-8:
-        return log_ratio.new_zeros(len(PPO_SUM_FIELDS), dtype=torch.float64)
-    if not math.isfinite(denominator) or denominator <= 0:
-        raise ValueError("complete episode token denominator must be positive")
+
     values, actual_ratio = log_ratio.detach(), ratio.detach()
-    finite = torch.isfinite(values) & torch.isfinite(actual_ratio)
+    if isinstance(advantage, torch.Tensor):
+        adv_tensor = advantage.detach().to(device=values.device, dtype=torch.float64)
+        if adv_tensor.ndim == 0:
+            adv_val = float(adv_tensor.item())
+            if not math.isfinite(adv_val):
+                raise ValueError("advantage must be finite")
+            if abs(adv_val) <= 1e-8:
+                return log_ratio.new_zeros(len(PPO_SUM_FIELDS), dtype=torch.float64)
+            adv_tensor = torch.full_like(values, adv_val, dtype=torch.float64)
+        elif adv_tensor.shape != values.shape:
+            raise ValueError("per-token advantage shape must match log_ratio")
+        else:
+            if not bool(torch.isfinite(adv_tensor).all()):
+                raise ValueError("advantage must be finite")
+            if not bool((adv_tensor.abs() > 1e-8).any()):
+                return log_ratio.new_zeros(len(PPO_SUM_FIELDS), dtype=torch.float64)
+    else:
+        if not math.isfinite(advantage):
+            raise ValueError("advantage must be finite")
+        if abs(advantage) <= 1e-8:
+            return log_ratio.new_zeros(len(PPO_SUM_FIELDS), dtype=torch.float64)
+        adv_tensor = torch.full_like(values, float(advantage), dtype=torch.float64)
+
+    if token_weight is None:
+        if not math.isfinite(denominator) or denominator <= 0:
+            raise ValueError("complete episode token denominator must be positive")
+        weight_per_token = 1.0 / float(denominator)
+    else:
+        if not math.isfinite(token_weight) or token_weight <= 0:
+            raise ValueError("token_weight must be positive and finite")
+        weight_per_token = float(token_weight)
+
+    active = adv_tensor.abs() > 1e-8
+    finite = active & torch.isfinite(values) & torch.isfinite(actual_ratio)
+    nonfinite = (active & ~(torch.isfinite(values) & torch.isfinite(actual_ratio))).sum(dtype=torch.float64)
     count = finite.sum(dtype=torch.float64)
+    pos_mask = finite & (adv_tensor > 0)
+    neg_mask = finite & (adv_tensor < 0)
     lower = (finite & (actual_ratio < 1 - clip_epsilon)).sum(dtype=torch.float64)
     upper = (finite & (actual_ratio > 1 + clip_epsilon)).sum(dtype=torch.float64)
     zero = count.new_zeros(())
-    clipped_positive = upper if advantage > 0 else zero
-    clipped_negative = lower if advantage < 0 else zero
+    clipped_positive = (pos_mask & (actual_ratio > 1 + clip_epsilon)).sum(dtype=torch.float64)
+    clipped_negative = (neg_mask & (actual_ratio < 1 - clip_epsilon)).sum(dtype=torch.float64)
     # Half-open bins: [-inf, edge0), [edge0, edge1), ..., [edgeN, inf].
     edges = values.new_tensor(LOGRATIO_EDGES)
     cumulative = (finite[:, None] & (values[:, None] < edges)).sum(0, dtype=torch.float64)
     histogram = torch.diff(torch.cat((zero[None], cumulative, count[None])))
     sums = torch.stack((
         count,
-        count if advantage > 0 else zero,
-        count if advantage < 0 else zero,
+        pos_mask.sum(dtype=torch.float64),
+        neg_mask.sum(dtype=torch.float64),
         lower, upper, clipped_positive, clipped_negative,
         (finite & (values < -20)).sum(dtype=torch.float64),
         (finite & (values > 20)).sum(dtype=torch.float64),
-        (~finite).sum(dtype=torch.float64),
-        (clipped_positive + clipped_negative) / denominator,
-        count / denominator,
+        nonfinite,
+        (clipped_positive + clipped_negative) * weight_per_token,
+        count * weight_per_token,
     ))
     return torch.cat((sums, histogram))
 

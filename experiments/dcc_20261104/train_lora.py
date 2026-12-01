@@ -87,6 +87,201 @@ def group_advantages(rewards):
     return result
 
 
+def _normalize_role_name(role):
+    return str(role or "central").strip().lower().replace("_", "-")
+
+
+def allowed_train_roles(cfg):
+    """Return allowed trainable role names, or None for all policy roles."""
+    explicit = cfg.get("train_roles")
+    if explicit is None:
+        explicit = cfg.get("dcc_train_roles")
+    if explicit is not None:
+        return {_normalize_role_name(role) for role in explicit}
+    if cfg.get("mode") == "shared-all-agents":
+        return None
+    return {"central"}
+
+
+def validate_episode_samples(samples, cfg, *, adapter_name, model):
+    """Validate actor samples from one episode (Central-only or multi-role)."""
+    if not samples or any(sample.remove_sample for sample in samples):
+        reasons = [sample.metadata.get("infrastructure_failure") for sample in samples]
+        raise RuntimeError(f"rollout infrastructure failure: {reasons}")
+    rewards = {float(sample.reward) for sample in samples}
+    if len(rewards) != 1:
+        raise ValueError("segments of one episode have different rewards")
+    allowed = allowed_train_roles(cfg)
+    for sample in samples:
+        role = _normalize_role_name((sample.metadata or {}).get("role"))
+        if role == "summarizer":
+            raise ValueError("auxiliary summarizer role must never produce trainable output")
+        if allowed is not None and role not in allowed:
+            if allowed == {"central"}:
+                raise ValueError("Central-only run received another role's trainable output")
+            raise ValueError(f"unexpected trainable role {role!r}; allowed={sorted(allowed)}")
+        if not any(sample.loss_mask or []):
+            raise ValueError("episode contains no trainable actor tokens")
+        # Record the actual rollout publication, rather than the tokenizer's
+        # base-model directory, without adding host metadata to model messages.
+        sample.metadata["model_version"] = adapter_name or model
+    return rewards.pop()
+
+
+def compute_episode_role_weights(samples, *, role_loss_balance="flat", central_loss_weight=0.5):
+    """Return per-role per-token normalization weights summing to 1.0 over an episode.
+
+    In ``flat`` mode every trainable token receives ``1 / total_episode_tokens``.
+    In ``episode-balanced`` mode Central receives ``central_loss_weight`` (default 0.5)
+    when subagent roles also have trainable tokens, and active subagent roles split
+    ``1 - central_loss_weight`` equally. When an episode only contains Central tokens,
+    both modes yield the exact same weight ``1 / central_tokens``.
+    """
+    role_tokens = {}
+    for sample in samples:
+        role = _normalize_role_name((sample.get("metadata") or {}).get("role"))
+        count = int(sum(int(bool(m)) for m in (sample.get("loss_mask") or ())))
+        if count > 0:
+            role_tokens[role] = role_tokens.get(role, 0) + count
+    total_tokens = sum(role_tokens.values())
+    if total_tokens <= 0:
+        raise ValueError("episode contains no trainable actor tokens")
+    if role_loss_balance == "flat":
+        weight = 1.0 / float(total_tokens)
+        return {role: weight for role in role_tokens}
+    if role_loss_balance != "episode-balanced":
+        raise ValueError(f"unsupported role_loss_balance: {role_loss_balance!r}")
+
+    central_roles = [r for r in role_tokens if r in {"central", "central-agent"}]
+    subagent_roles = [r for r in role_tokens if r not in {"central", "central-agent"}]
+    weights = {}
+    if central_roles and subagent_roles:
+        c_total = sum(role_tokens[r] for r in central_roles)
+        for r in central_roles:
+            weights[r] = float(central_loss_weight) / float(c_total)
+        per_sub = (1.0 - float(central_loss_weight)) / float(len(subagent_roles))
+        for r in subagent_roles:
+            weights[r] = per_sub / float(role_tokens[r])
+    elif central_roles:
+        c_total = sum(role_tokens[r] for r in central_roles)
+        for r in central_roles:
+            weights[r] = 1.0 / float(c_total)
+    else:
+        per_sub = 1.0 / float(len(subagent_roles))
+        for r in subagent_roles:
+            weights[r] = per_sub / float(role_tokens[r])
+    return weights
+
+
+def compute_sample_token_advantages(sample, episode_advantage, decision_advantages=None):
+    """Resolve scalar or per-masked-token advantages for one sample dict.
+
+    Returns a plain float whenever all active masked tokens share one advantage
+    value (preserving bit-for-bit scalar GRPO parity), or a list[float] matching
+    the count of active masked tokens when decision-level advantages differ.
+    """
+    mask = sample.get("loss_mask") or ()
+    train_meta = sample.get("train_metadata") or {}
+    meta = sample.get("metadata") or {}
+    episode_id = meta.get("episode_id")
+
+    dcc_adv = train_meta.get("dcc_advantage")
+    if isinstance(dcc_adv, list) and len(dcc_adv) == len(mask):
+        masked_values = [float(a) for m, a in zip(mask, dcc_adv, strict=True) if m]
+    elif decision_advantages and isinstance(train_meta.get("decision_id"), list) and len(train_meta["decision_id"]) == len(mask):
+        decisions = train_meta["decision_id"]
+        masked_values = []
+        for m, decision_id in zip(mask, decisions, strict=True):
+            if not m:
+                continue
+            val = None
+            if episode_id is not None and (episode_id, decision_id) in decision_advantages:
+                val = decision_advantages[(episode_id, decision_id)]
+            elif decision_id in decision_advantages:
+                val = decision_advantages[decision_id]
+            masked_values.append(float(episode_advantage if val is None else val))
+    else:
+        return float(episode_advantage)
+
+    if not masked_values:
+        return float(episode_advantage)
+    first = masked_values[0]
+    if all(abs(v - first) <= 1e-12 for v in masked_values):
+        return float(first)
+    return masked_values
+
+
+def _segment_has_nonzero_advantage(advantage):
+    if isinstance(advantage, (list, tuple)):
+        return any(abs(float(v)) > 1e-8 for v in advantage)
+    return abs(float(advantage)) > 1e-8
+
+
+def build_episode_segments(
+    episodes,
+    advantages,
+    *,
+    role_loss_balance="flat",
+    central_loss_weight=0.5,
+    decision_advantages=None,
+):
+    """Build (sample, advantage_or_token_advantages, effective_denominator) tuples and role metrics."""
+    segments = []
+    role_stats = {}
+    for value, ep_adv in zip(episodes, advantages, strict=True):
+        samples = value["samples"]
+        role_weights = compute_episode_role_weights(
+            samples,
+            role_loss_balance=role_loss_balance,
+            central_loss_weight=central_loss_weight,
+        )
+        for sample in samples:
+            role = _normalize_role_name((sample.get("metadata") or {}).get("role"))
+            masked_tokens = int(sum(int(bool(m)) for m in (sample.get("loss_mask") or ())))
+            if masked_tokens <= 0:
+                continue
+            effective_denominator = 1.0 / role_weights[role]
+            seg_adv = compute_sample_token_advantages(sample, ep_adv, decision_advantages=decision_advantages)
+            segments.append((sample, seg_adv, effective_denominator))
+            entry = role_stats.setdefault(role, {"segments": 0, "tokens": 0, "active_segments": 0, "adv_sum": 0.0})
+            entry["segments"] += 1
+            entry["tokens"] += masked_tokens
+            if _segment_has_nonzero_advantage(seg_adv):
+                entry["active_segments"] += 1
+            mean_adv = (
+                sum(seg_adv) / len(seg_adv) if isinstance(seg_adv, list) and seg_adv else float(seg_adv)
+            )
+            entry["adv_sum"] += mean_adv * masked_tokens
+
+    role_summary = {
+        role: {
+            "segments": info["segments"],
+            "active_segments": info["active_segments"],
+            "tokens": info["tokens"],
+            "mean_advantage": (info["adv_sum"] / info["tokens"]) if info["tokens"] else 0.0,
+        }
+        for role, info in sorted(role_stats.items())
+    }
+    return segments, role_summary
+
+
+def compute_chunk_ppo_loss(logits, labels, old, advantage, *, temperature, clip_epsilon):
+    """Compute per-token PPO-clip surrogate loss supporting scalar or per-token advantages."""
+    import torch
+
+    logp = (
+        (logits.float() / temperature)
+        .log_softmax(-1)
+        .gather(-1, labels[:, None])
+        .squeeze(-1)
+    )
+    log_ratio = logp - old
+    ratio = log_ratio.clamp(-20, 20).exp()
+    clipped = ratio.clamp(1.0 - clip_epsilon, 1.0 + clip_epsilon)
+    value = -torch.minimum(ratio * advantage, clipped * advantage)
+    return value, logp, log_ratio, ratio
+
+
 def validate_resume_protocol(config, recovery):
     for key, default in (("question_sampling", "random"), ("advantage_protocol", "scalar-zscore-v1")):
         if config.get(key, default) != recovery.get(key, default):
@@ -210,24 +405,17 @@ def _episode(job):
     )
     started = time.monotonic()
     samples = asyncio.run(generate(args, base, {}))
-    if not samples or any(sample.remove_sample for sample in samples):
-        reasons = [sample.metadata.get("infrastructure_failure") for sample in samples]
-        raise RuntimeError(f"rollout infrastructure failure: {reasons}")
-    rewards = {float(sample.reward) for sample in samples}
-    if len(rewards) != 1:
-        raise ValueError("segments of one episode have different rewards")
-    for sample in samples:
-        if sample.metadata.get("role") != "central":
-            raise ValueError(
-                "Central-only run received another role's trainable output"
-            )
-        if not any(sample.loss_mask or []):
-            raise ValueError("episode contains no trainable actor tokens")
-        # Record the actual rollout publication, rather than the tokenizer's
-        # base-model directory, without adding host metadata to model messages.
-        sample.metadata["model_version"] = adapter_name or model
+    cfg = _load_training_config()
+    cfg_dict = {
+        "mode": cfg.mode.value,
+        "train_roles": cfg.train_roles,
+        "dcc_train_roles": cfg.dcc_train_roles,
+    }
+    reward_value = validate_episode_samples(
+        samples, cfg_dict, adapter_name=adapter_name, model=model
+    )
     return {
-        "reward": rewards.pop(),
+        "reward": reward_value,
         "samples": [sample.to_dict() for sample in samples],
         "index": index,
         "step": step,
@@ -570,23 +758,28 @@ def main():
         old = torch.tensor(
             sample["rollout_log_probs"], device=device, dtype=torch.float32
         )[mask]
+        if isinstance(advantage, (list, tuple)):
+            adv_per_token = torch.tensor(advantage, device=device, dtype=torch.float32)
+            if adv_per_token.shape != labels.shape:
+                raise ValueError("per-token advantage length must match masked response tokens")
+        else:
+            adv_per_token = None
         # Select generated positions before the vocabulary projection. Avoid
         # allocating [72K, 152K] logits for the input or frozen/tool tokens.
         output = wrapped(input_ids=ids, logits_to_keep=positions, use_cache=False)
         from torch.utils.checkpoint import checkpoint
 
-        def chunk_loss(logits, labels, old, chunk_offset):
+        def chunk_loss(logits, labels, old, chunk_adv, chunk_offset):
             # SGLang returns probabilities after temperature scaling by default.
-            logp = (
-                (logits.float() / cfg["temperature"])
-                .log_softmax(-1)
-                .gather(-1, labels[:, None])
-                .squeeze(-1)
-            )
-            log_ratio = logp - old
-            ratio = log_ratio.clamp(-20, 20).exp()
             epsilon = cfg.get("clip_epsilon", 0.2)
-            value = -torch.minimum(ratio * advantage, ratio.clamp(1 - epsilon, 1 + epsilon) * advantage)
+            value, logp, log_ratio, ratio = compute_chunk_ppo_loss(
+                logits,
+                labels,
+                old,
+                chunk_adv,
+                temperature=cfg["temperature"],
+                clip_epsilon=epsilon,
+            )
             kl = old_to_new_kl(log_ratio)
             difference = (logp.detach() - old).abs()
             if bool((difference > 4).any()):
@@ -604,17 +797,19 @@ def main():
                 )
                 with (args.local_root / f"{cfg['run_id']}-logprob-outliers-rank{rank}.jsonl").open("a") as handle:
                     handle.write(json.dumps(record) + "\n")
-            diagnostics = ppo_diagnostic_sums(log_ratio, ratio, advantage, denominator, epsilon)
+            diagnostics = ppo_diagnostic_sums(log_ratio, ratio, chunk_adv, denominator, epsilon)
             return value.sum(), kl.detach().sum(), (logp.detach() - old).abs().sum(), diagnostics
 
         losses, kls, differences, diagnostics = [], [], [], []
         logits = output.logits[0]
         for offset in range(0, len(labels), 256):
+            chunk_adv = adv_per_token[offset : offset + 256] if adv_per_token is not None else float(advantage)
             loss, kl, difference, diagnostic = checkpoint(
                 chunk_loss,
                 logits[offset : offset + 256],
                 labels[offset : offset + 256],
                 old[offset : offset + 256],
+                chunk_adv,
                 offset,
                 use_reentrant=False,
             )
@@ -825,18 +1020,19 @@ def main():
                 advantages, advantage_components = classification_advantages(episodes)
             else:
                 advantages = group_advantages([x["reward"] for x in episodes])
-            segments = []
-            for value, advantage in zip(episodes, advantages, strict=True):
-                denominator = sum(sum(s["loss_mask"]) for s in value["samples"])
-                for sample in value["samples"]:
-                    segments.append((sample, advantage, denominator))
+            segments, role_metrics = build_episode_segments(
+                episodes,
+                advantages,
+                role_loss_balance=cfg.get("role_loss_balance", "flat"),
+                central_loss_weight=cfg.get("central_loss_weight", 0.5),
+            )
             all_segment_count = len(segments)
             max_sequence_tokens = max(
                 len(item[0]["tokens"]) for item in segments
             )
-            # Zero-advantage episodes contribute identically zero to GRPO.
+            # Zero-advantage segments contribute identically zero to PPO/GRPO.
             # Keep every rollout, but avoid full model passes for them.
-            active_segments = [item for item in segments if abs(item[1]) > 1e-8]
+            active_segments = [item for item in segments if _segment_has_nonzero_advantage(item[1])]
             # All ranks enter the frozen-weight FSDP collectives in
             # lockstep. Put similar lengths in each group of ranks
             # so short sequences do not wait for unrelated long
@@ -880,7 +1076,7 @@ def main():
                     "rollout_file": rollout_file, "datasets": dataset_metrics(episodes),
                 }))
                 raise RuntimeError("rollout quality gate: " + "; ".join(issues))
-            if not any(abs(value) > 1e-8 for value in advantages):
+            if not active_segments:
                 status_path.write_text(
                     json.dumps(
                         {
@@ -898,7 +1094,7 @@ def main():
                 continue
             return {
                 "episodes": episodes, "advantages": advantages, "segments": ordered_segments,
-                "advantage_components": advantage_components,
+                "advantage_components": advantage_components, "role_metrics": role_metrics,
                 "all_segment_count": all_segment_count, "max_sequence_tokens": max_sequence_tokens,
                 "scheduled_token_slots": scheduled_token_slots, "unscheduled_token_slots": unscheduled_token_slots,
                 "rewards": rewards, "rollout_seconds": rollout_seconds,
@@ -1105,6 +1301,9 @@ def main():
                     "peak_memory_gib": torch.cuda.max_memory_allocated() / 2**30,
                     "episodes": 64,
                     "central_segments": all_segment_count,
+                    "role_metrics": batch.get("role_metrics", {}),
+                    "role_loss_balance": cfg.get("role_loss_balance", "flat"),
+                    "credit_method": cfg.get("credit_method", "grpo"),
                     "optimized_segments": len(segments),
                     "max_sequence_tokens": max_sequence_tokens,
                 }

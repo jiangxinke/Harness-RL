@@ -153,6 +153,14 @@ class TrainingConfig:
     dcc_merge_model: str | None = None
     dcc_similarity_threshold: float = 0.85
     dcc_loss_token_budget: int | None = None
+    # Multi-role joint training & unified credit assignment controls.
+    # Defaults preserve exact Central-only GRPO behavior.
+    train_roles: list[str] | None = None
+    role_loss_balance: str = "flat"
+    central_loss_weight: float = 0.5
+    credit_method: str = "grpo"
+    credit_config: dict[str, Any] = dataclasses.field(default_factory=dict)
+    record_dcc_trace: bool = False
     infrastructure_failure_policy: str = "remove"
     role_overrides: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     input_key: str = "prompt"
@@ -251,6 +259,27 @@ class TrainingConfig:
             raise ValueError("dcc_merge must be off, exact, jaccard, embedding, or judge")
         if self.dcc_credit not in {"terminal", "local", "conserved"}:
             raise ValueError("dcc_credit must be terminal, local, or conserved")
+        if self.role_loss_balance not in {"flat", "episode-balanced"}:
+            raise ValueError("role_loss_balance must be flat or episode-balanced")
+        if (
+            isinstance(self.central_loss_weight, bool)
+            or not isinstance(self.central_loss_weight, (int, float))
+            or not math.isfinite(self.central_loss_weight)
+            or not 0.0 < self.central_loss_weight < 1.0
+        ):
+            raise ValueError("central_loss_weight must be a finite number in (0, 1)")
+        if self.credit_method not in {"grpo", "gigpo", "g2po", "graphpo", "potential_rl"}:
+            raise ValueError("credit_method must be one of grpo, gigpo, g2po, graphpo, potential_rl")
+        if not isinstance(self.credit_config, dict):
+            raise ValueError("credit_config must be a mapping")
+        if not isinstance(self.record_dcc_trace, bool):
+            raise ValueError("record_dcc_trace must be a boolean")
+        if self.train_roles is not None and (
+            not isinstance(self.train_roles, list)
+            or not self.train_roles
+            or any(not isinstance(role, str) or not role.strip() for role in self.train_roles)
+        ):
+            raise ValueError("train_roles must be a non-empty list of role names when provided")
         if not isinstance(self.dcc_strong_traces, list) or any(
             not isinstance(path, str) or not path.strip() for path in self.dcc_strong_traces
         ):

@@ -23,6 +23,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import PrivateAttr
 
+from .dcc_episode import DCCEpisode
 from .generate import (
     EpisodeDeadlineExceeded,
     _abort_factory,
@@ -366,13 +367,43 @@ async def _generate_episode(args, base_sample, evaluation):
         plugin = training_plugin(task)
         app = configure_dataset_app(app, plugin)
         service = _adapter_service(args, config)
+        capture_trace = bool(
+            config.record_dcc_trace
+            or config.credit_method != "grpo"
+            or config.dcc_credit != "terminal"
+            or config.dcc_merge != "off"
+        )
+        dcc_episode = None
+        if capture_trace:
+            prepared_prompt = plugin.prepare_task(task.public_input())
+            dcc_episode = DCCEpisode(
+                config,
+                base_sample,
+                prompt=prepared_prompt,
+                episode_id=episode_id,
+                require_shared_context=False,
+            )
+        task_dataset = str(
+            ((base_sample.metadata or {}).get("benchmark_task") or {})
+            .get("metadata", {})
+            .get("dcc", {})
+            .get("dataset", "")
+        )
         factory = EpisodeModelFactory(
             config=config,
             episode_id=episode_id,
             policy_roles=set(SP_SUBAGENT_REGISTRY_NAMES),
             adapter=service.adapter,
             model_version=str(args.hf_checkpoint),
-            actor_model_builder=make_openai_model_builder(base_url=f"http://{config.adapter_host}:{service.app_handle.port}/v1", model=config.actor_model_name, model_kwargs=_model_kwargs(config, evaluation=evaluation)),
+            dataset=task_dataset,
+            trace_observer=dcc_episode.observe if dcc_episode is not None else None,
+            actor_model_builder=make_openai_model_builder(
+                base_url=f"http://{config.adapter_host}:{service.app_handle.port}/v1",
+                model=config.actor_model_name,
+                model_kwargs=_model_kwargs(config, evaluation=evaluation),
+                trace_decisions=dcc_episode is not None,
+                context_window=config.max_context_tokens if dcc_episode is not None else None,
+            ),
             frozen_model_builder=make_openai_model_builder(
                 base_url=getattr(args, "stackplanner_frozen_base_url", None) or config.frozen_base_url,
                 model=config.frozen_model,
@@ -380,6 +411,8 @@ async def _generate_episode(args, base_sample, evaluation):
                 model_kwargs=_model_kwargs(config, evaluation=evaluation, frozen=True),
                 recover_qwen_tool_calls=True,
                 syntax_grammar_backend=config.frozen_syntax_grammar_backend,
+                trace_decisions=dcc_episode is not None,
+                context_window=config.max_context_tokens if dcc_episode is not None else None,
             ),
         )
         # Auxiliary calls must remain frozen even with role overrides.
@@ -398,7 +431,17 @@ async def _generate_episode(args, base_sample, evaluation):
                     from .prompt_guidance import attach_public_guidance
 
                     inputs = attach_public_guidance(inputs, config.training_prompt_prefix)
-                runtime = {"configurable": {**context, "model_name": app.models[0].name, "max_concurrent_subagents": config.max_parallel_delegates, **native_execution_budgets(config)}, "context": context}
+                trace_cfg = {"sp_training_trace_observer": dcc_episode.observe} if dcc_episode is not None else {}
+                runtime = {
+                    "configurable": {
+                        **context,
+                        "model_name": app.models[0].name,
+                        "max_concurrent_subagents": config.max_parallel_delegates,
+                        **native_execution_budgets(config),
+                        **trace_cfg,
+                    },
+                    "context": context,
+                }
                 graph = make_sp_agent(runtime, app_config=app)
                 state = {}
                 from .quote_diagnostics import native_quote_event, quote_review_counts
@@ -452,6 +495,16 @@ async def _generate_episode(args, base_sample, evaluation):
         samples = await factory.finish(base_sample=base_sample, rollout_id=_rollout_id(base_sample, episode_id), group_index=getattr(base_sample, "group_index", None), reward=reward.value, reward_components=reward.components, wait_timeout=30)
         if not samples:
             raise RuntimeError("native benchmark produced no actor trajectory")
+        if dcc_episode is not None:
+            delivery_path = str(artifact.get("virtual_path")) if isinstance(artifact, dict) and artifact.get("virtual_path") else None
+            dcc_episode.attach(
+                samples,
+                policy=str(args.hf_checkpoint),
+                reward=reward.value,
+                delivery=delivery,
+                delivery_path=delivery_path,
+                termination=status,
+            )
         return samples
     except asyncio.CancelledError:
         await _abort_factory(factory, episode_id=episode_id)

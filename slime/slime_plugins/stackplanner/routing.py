@@ -76,10 +76,26 @@ class RoleRouter:
 
 def training_routes(config: TrainingConfig, policy_roles: Iterable[str], dataset: str = "") -> RoleRouter:
     if config.dcc_merge == "off":
-        return RoleRouter(config.mode, policy_roles, config.role_overrides)
+        if config.train_roles is None:
+            return RoleRouter(config.mode, policy_roles, config.role_overrides)
+        roles = tuple(policy_roles)
+        enabled = {_normalize_role(role) for role in config.train_roles}
+        unknown = enabled - {"central", *map(_normalize_role, roles)}
+        if unknown:
+            raise ValueError(f"Unknown training roles: {sorted(unknown)}")
+        overrides = {}
+        for role in ("central", *roles):
+            trainable = _normalize_role(role) in enabled
+            overrides[role] = {
+                "backend": "actor" if trainable or config.mode is TrainingMode.SHARED_ALL_AGENTS else "frozen",
+                "trainable": trainable,
+            }
+        for role, settings in config.role_overrides.items():
+            overrides.setdefault(role, {}).update(settings)
+        return RoleRouter(config.mode, roles, overrides)
 
     roles = tuple(policy_roles)
-    selected = config.dcc_train_roles
+    selected = config.dcc_train_roles if config.dcc_train_roles is not None else config.train_roles
     if selected is None:
         selected = ["central"]
         if dataset.startswith("finauditing"):
