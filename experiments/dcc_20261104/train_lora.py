@@ -1014,7 +1014,17 @@ def main():
 
             collect_episode_jobs(pool, jobs, record_result, record_error)
             advantage_components = {}
-            if cfg.get("advantage_protocol") == "classification-components-v1":
+            decision_advantages = None
+            credit_method = cfg.get("credit_method", "grpo")
+            if credit_method != "grpo":
+                from slime_plugins.stackplanner.credit_assignment import compute_batch_advantages
+
+                advantages = group_advantages([x["reward"] for x in episodes])
+                decision_advantages, credit_diag = compute_batch_advantages(
+                    episodes, cfg, return_diagnostics=True
+                )
+                advantage_components["credit_diagnostics"] = credit_diag
+            elif cfg.get("advantage_protocol") == "classification-components-v1":
                 from advantages import classification_advantages
 
                 advantages, advantage_components = classification_advantages(episodes)
@@ -1025,6 +1035,7 @@ def main():
                 advantages,
                 role_loss_balance=cfg.get("role_loss_balance", "flat"),
                 central_loss_weight=cfg.get("central_loss_weight", 0.5),
+                decision_advantages=decision_advantages,
             )
             all_segment_count = len(segments)
             max_sequence_tokens = max(
