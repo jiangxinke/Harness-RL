@@ -265,9 +265,12 @@ def _extract_steps_from_episode(ep: Mapping[str, Any], index: int, group_size: i
             s_text = str(sanitize_ephemeral_ids(prompt_text[-512:] if prompt_text else f"{lane}:step{len(lane_items[lane])}"))
             ns_text = str(sanitize_ephemeral_ids((prompt_text[-256:] + "\n" + resp_text[:256]).strip() or f"{lane}:after{len(lane_items[lane])}"))
             lane_items[lane].append((dec_id, s_text, ns_text))
+    has_central = "central" in lane_items
+    primary_lane = "central" if has_central else (next(iter(lane_items)) if lane_items else None)
     for lane, entries in lane_items.items():
         total_i = max(1, len(entries))
         for idx, (dec_id, s_text, ns_text) in enumerate(entries):
+            is_terminal = lane == primary_lane and idx == total_i - 1
             steps.append(
                 DecisionStep(
                     episode_id=ep_id,
@@ -281,8 +284,8 @@ def _extract_steps_from_episode(ep: Mapping[str, Any], index: int, group_size: i
                     state_summary=s_text,
                     next_state_key=hashlib.sha256(ns_text.encode("utf-8")).hexdigest()[:16],
                     next_state_summary=ns_text,
-                    action_phase="terminal" if idx == total_i - 1 else "active",
-                    terminal_delivery=(idx == total_i - 1),
+                    action_phase="terminal" if is_terminal else ("final" if idx == total_i - 1 else "active"),
+                    terminal_delivery=is_terminal,
                 )
             )
     return steps
@@ -769,14 +772,27 @@ def _compute_potential_rl(
         # Propagate episode terminal advantage across all lanes of the same episode.
         ep_term = _episode_terminal_advantages({q_id: q_steps})
         if credit_mode == "conserved":
-            # Group-normalize conserved returns per episode/lane.
+            # Group-normalize conserved returns (or step rewards on zero-terminal cohorts with explicit
+            # process rewards) per lane; fall back to episode terminal advantage when unavailable.
             conserved_by_lane: dict[str, list[tuple[dict[str, Any], float]]] = defaultdict(list)
-            for edge in graph.get("edges", ()):
-                val = edge.get("conserved_reward")
-                if val is None:
-                    val = edge.get("reward", 0.0) or 0.0
-                conserved_by_lane[str(edge.get("actor_lane", "central"))].append((edge, float(val)))
             zero_term = all(abs(v) <= 1e-12 for v in ep_term.values())
+            has_process = any(abs(float(e.get("reward") or 0.0)) > 0.0 for e in graph.get("edges", ()))
+            for edge in graph.get("edges", ()):
+                ep_id = str(edge["episode_id"])
+                creward = edge.get("conserved_reward")
+                creturn = edge.get("conserved_return")
+                if creward is None:
+                    if zero_term and has_process:
+                        conserved_by_lane[str(edge.get("actor_lane", "central"))].append(
+                            (edge, float(edge.get("reward") or 0.0))
+                        )
+                    else:
+                        result[(ep_id, str(edge["decision_id"]))] = ep_term.get(
+                            ep_id, float(edge.get("trajectory_advantage", 0.0))
+                        )
+                    continue
+                val = float(creward if zero_term else (creturn if creturn is not None else creward))
+                conserved_by_lane[str(edge.get("actor_lane", "central"))].append((edge, val))
             for lane_edges in conserved_by_lane.values():
                 vals = [v for _, v in lane_edges]
                 advs = _guarded_zscores(vals, zero_terminal=zero_term, tau_min=tau_min)

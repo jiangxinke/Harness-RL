@@ -463,3 +463,42 @@ def test_credit_assignment_integrates_with_train_lora_segments():
     assert role_summary["researcher"]["tokens"] == 2
 
 
+def test_potential_rl_conserved_on_plain_rollout_batches():
+    # Plain rollout samples (no explicit process_reward) must preserve non-zero conserved advantages.
+    plain_episodes = [
+        {
+            "episode_id": "p-win",
+            "question_id": "q-plain",
+            "reward": 1.0,
+            "samples": [
+                {
+                    "prompt": "NBA trade question",
+                    "response": "Checked cap and delivered Answer: True.",
+                    "loss_mask": [0, 1, 1],
+                    "metadata": {"role": "central"},
+                }
+            ],
+        },
+        {
+            "episode_id": "p-loss",
+            "question_id": "q-plain",
+            "reward": 0.0,
+            "samples": [
+                {
+                    "prompt": "NBA trade question",
+                    "response": "Delivered Answer: False.",
+                    "loss_mask": [0, 1, 1],
+                    "metadata": {"role": "central"},
+                }
+            ],
+        },
+    ]
+    advs = compute_batch_advantages(
+        plain_episodes,
+        {"credit_method": "potential_rl", "credit_config": {"merge": "exact", "credit": "conserved"}},
+    )
+    assert advs[("p-win", "p-win:central:seg0")] > 0.5
+    assert advs[("p-loss", "p-loss:central:seg0")] < -0.5
+
+
+
