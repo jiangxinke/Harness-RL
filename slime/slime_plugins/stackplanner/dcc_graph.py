@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import re
 from collections import defaultdict
 from collections.abc import Hashable, Mapping
 from dataclasses import asdict, dataclass
@@ -12,6 +13,31 @@ from typing import Any
 
 
 FOREST_SCHEMA = 14
+ZERO_TERMINAL_TAU_MIN = 0.02
+
+_EPHEMERAL_ID_RE = re.compile(
+    r"\b(?:run|thread|user)-[0-9a-f]{8,64}\b"
+    r"|\bspact_[A-Za-z0-9_-]{6,}\b"
+    r"|\bchatcmpl-tool-[A-Za-z0-9_-]{6,}\b"
+    r"|\bcall_[A-Za-z0-9_-]{8,}\b"
+    r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.I,
+)
+
+
+def sanitize_ephemeral_ids(value: Any) -> Any:
+    """Strip per-episode random runtime/memory IDs without altering logical content."""
+    if isinstance(value, str):
+        return _EPHEMERAL_ID_RE.sub("<id>", value)
+    if isinstance(value, Mapping):
+        dropped = {"id", "tool_call_id", "entry_id", "action_id", "task_id", "run_id", "thread_id", "user_id",
+                   "timestamp", "created_at", "updated_at"}
+        return {k: sanitize_ephemeral_ids(v) for k, v in value.items() if k not in dropped}
+    if isinstance(value, list):
+        return [sanitize_ephemeral_ids(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(sanitize_ephemeral_ids(v) for v in value)
+    return value
 
 
 def _canonical(value: Any) -> str:
@@ -235,7 +261,45 @@ def terminal_advantages(trajectories):
             for row in trajectories if not row["posterior_reference"]}
 
 
-def _score_decisions(edges, trajectories, *, group_offset=0):
+def _action_phase(row, conditions):
+    """Bucket step budget into coarse action phases rather than exact remaining steps."""
+    if row.get("terminal_delivery"):
+        return "terminal"
+    remaining = conditions.get("remaining_graph_steps")
+    if isinstance(remaining, (int, float)) and not isinstance(remaining, bool):
+        if remaining <= 0:
+            return "exhausted"
+        if remaining <= 1:
+            return "final"
+        return "active"
+    return "active"
+
+
+def _comparison_conditions(row, conditions):
+    """Normalize local comparison conditions by removing random IDs and exact remaining steps."""
+    normalized = {
+        k: sanitize_ephemeral_ids(v)
+        for k, v in conditions.items()
+        if k != "remaining_graph_steps"
+    }
+    normalized["action_phase"] = _action_phase(row, conditions)
+    return normalized
+
+
+def _guarded_zscores(values, *, zero_terminal_group: bool, tau_min: float = ZERO_TERMINAL_TAU_MIN):
+    if not values or min(values) == max(values):
+        return [0.0] * len(values)
+    spread = max(values) - min(values)
+    mean = fsum(values) / len(values)
+    std = sqrt(fsum((value - mean) ** 2 for value in values) / len(values))
+    if zero_terminal_group and tau_min > 0 and spread < tau_min:
+        # Prevent tiny process-reward noise in 0/8 or 8/8 cohorts from exploding to ±1.0.
+        scale = max(std, tau_min)
+        return [(value - mean) / scale for value in values]
+    return [(value - mean) / (std + 1e-4) for value in values]
+
+
+def _score_decisions(edges, trajectories, *, group_offset=0, tau_min=ZERO_TERMINAL_TAU_MIN):
     terminals = terminal_advantages(trajectories)
     action_groups = defaultdict(dict)
     for row in edges:
@@ -252,24 +316,32 @@ def _score_decisions(edges, trajectories, *, group_offset=0):
             and {"materials", "tool_permissions", "tool_choice", "remaining_graph_steps"} <= conditions.keys()
             and _known_conditions(conditions)
         ):
-            group = (row["source"], row["policy"], _canonical(row["actor_lane"]), _canonical((row["goal"], conditions)))
+            normalized = _comparison_conditions(row, conditions)
+            group = (row["source"], row["policy"], _canonical(row["actor_lane"]),
+                     _canonical((row["goal"], normalized)))
             first = action_groups[group].get(episode)
             if first is None or (row.get("branch_order", 0), step) < (first.get("branch_order", 0), first["step"]):
                 action_groups[group][episode] = row
 
     comparison_groups = []
-    for (source, policy, _, _), selected in action_groups.items():
+    for (source, policy, lane_key, _), selected in action_groups.items():
         if len(selected) < 2:
             continue
+        rows = list(selected.values())
         group_id = group_offset + len(comparison_groups)
+        zero_terminal_group = all(abs(terminals.get(row["rollout"], 0.0)) <= 1e-12 for row in rows)
+        rewards = [row["reward"] for row in rows]
+        advantages = _guarded_zscores(rewards, zero_terminal_group=zero_terminal_group, tau_min=tau_min)
         comparison_groups.append({
             "id": group_id,
             "source": source,
             "policy": policy,
-            "decisions": [(row["episode_id"], row["decision_id"]) for row in selected.values()],
+            "actor_lane": rows[0].get("actor_lane"),
+            "action_phase": _action_phase(rows[0], rows[0].get("conditions") or {}),
+            "zero_terminal_guarded": bool(zero_terminal_group and tau_min > 0 and (max(rewards) - min(rewards)) < tau_min),
+            "decisions": [(row["episode_id"], row["decision_id"]) for row in rows],
         })
-        advantages = _zscores([row["reward"] for row in selected.values()])
-        for row, advantage in zip(selected.values(), advantages, strict=True):
+        for row, advantage in zip(rows, advantages, strict=True):
             row.update(action_advantage=advantage, comparison_group=group_id)
 
     for row in edges:

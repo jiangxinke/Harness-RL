@@ -282,6 +282,203 @@ def _nba_checks(body, parts, aliases):
                 yield ProcessFact("contract salary calculation", (player, "year 2"), fields,
                                   frozenset({part.anchor(*contract.span())}), line.strip(), checked=True)
 
+    # Verify team salary vs observed cap/apron/luxury-tax thresholds when both are grounded.
+    team_salaries = {}
+    cap_bounds = {}
+    for part in parts:
+        for match in re.finditer(r"(?im)^\s*(Team [\w -]+?) has a team salary of \$([\d,]+(?:\.\d+)?)", part.text):
+            team_salaries[match[1].strip().casefold()] = (match[1].strip(), _amount(match[2]), part.anchor(*match.span()))
+        for match in _CAP_AMOUNT.finditer(part.text):
+            kind = match["kind"].lower()
+            cap_bounds.setdefault(kind, []).append((_amount(match["amount"]), part.anchor(*match.span())))
+
+    if team_salaries and cap_bounds:
+        for line in body.splitlines():
+            clean = line.replace("**", "")
+            if re.search(r"\b(?:not|never|wrong|incorrect)\b|\?", clean, re.I):
+                continue
+            for team_key, (team_name, salary_val, salary_ref) in team_salaries.items():
+                if team_key not in clean.casefold():
+                    continue
+                for kind, entries in cap_bounds.items():
+                    if kind not in clean.casefold() or len(entries) != 1:
+                        continue
+                    bound_val, bound_ref = entries[0]
+                    rel_match = re.search(
+                        re.escape(team_name)
+                        + r"[^.;,]*?\b(above|over|exceeds?|below|under)\s+(?:the\s+)?"
+                        + re.escape(kind),
+                        clean,
+                        re.I,
+                    )
+                    if not rel_match:
+                        continue
+                    is_above_claim = rel_match[1].lower() in {"above", "over", "exceed", "exceeds"}
+                    actual_above = salary_val > bound_val
+                    if is_above_claim != actual_above:
+                        continue
+                    relation = "above" if actual_above else "below_or_equal"
+                    fields = (
+                        ("fact:team salary", str(salary_val)),
+                        ("fact:threshold", str(bound_val)),
+                        ("fact:relation", relation),
+                    )
+                    yield ProcessFact(
+                        "team salary threshold check",
+                        (team_name, kind),
+                        fields,
+                        frozenset({salary_ref, bound_ref}),
+                        line.strip(),
+                        checked=True,
+                    )
+
+
+_FINRE_ERROR_CLASS = re.compile(r"\b(Reversal|Inappropriateness|CombinationErr)\b")
+_FINRE_CALC_WEIGHT = re.compile(
+    r"(?:^|\b)(?:weight\s*=\s*([+-]?\d+(?:\.\d+)?)|sign\s*(?:is|=)\s*([+-]1))\b", re.I
+)
+_FINRE_EXPLICIT_MEMBER = re.compile(
+    r"<(?:[\w.-]+:)?explicitMember\b([^<>]*)>\s*([\w:.-]+)\s*</(?:[\w.-]+:)?explicitMember\s*>"
+)
+_FINRE_CONCEPT_NAME = re.compile(r"\b([A-Za-z][A-Za-z0-9_-]*:[A-Za-z][A-Za-z0-9_-]*)\b")
+
+
+def _finre_xml_checks(body, parts, aliases):
+    """Three-stage FinRE XML/XSD/Linkbase grounded extraction:
+    Stage 1: Locator grounding (xlink:label -> xlink:href#concept)
+    Stage 2: Calculation weight / explicitMember grounding inside complete links
+    Stage 3: Error classification (Reversal/Inappropriateness/CombinationErr) ONLY when
+             grounded to >=2 observed concepts or a verified linkbase arc in `parts`.
+    """
+    observed_concepts = {}
+    observed_explicit_members = {}
+    observed_calc_weights = defaultdict(set)
+
+    for part in parts:
+        xml = _XML_IGNORED.sub(lambda m: " " * len(m[0]), part.text)
+        # Complete extended links only (matching _relationships invariants).
+        for link in _LINK.finditer(xml):
+            end = _LINK_END.search(xml, link.end())
+            if not end or end[1] != link["kind"] or _LINK.search(xml, link.end(), end.start()):
+                continue
+            link_attrs = _attrs(link["attrs"])
+            role_uri = link_attrs.get("xlink:role")
+            if not role_uri or link_attrs.get("xlink:type") != "extended":
+                continue
+            locators = defaultdict(list)
+            for loc in _LOC.finditer(xml, link.end(), end.start()):
+                attrs = _attrs(loc[1])
+                if attrs.get("xlink:type") == "locator" and "xlink:label" in attrs and "xlink:href" in attrs:
+                    concept = _concept(attrs["xlink:href"])
+                    locators[attrs["xlink:label"]].append((attrs["xlink:href"], concept, loc))
+                    if concept:
+                        observed_concepts.setdefault(concept, set()).add(part.anchor(*loc.span()))
+            for arc in _ARC.finditer(xml, link.end(), end.start()):
+                attrs = _attrs(arc[2])
+                left, right = attrs.get("xlink:from"), attrs.get("xlink:to")
+                kind = arc[1]
+                if (
+                    kind != link["kind"]
+                    or attrs.get("xlink:type") != "arc"
+                    or attrs.get("use") == "prohibited"
+                    or len(locators[left]) != 1
+                    or len(locators[right]) != 1
+                ):
+                    continue
+                _, p_concept, a = locators[left][0]
+                _, c_concept, b = locators[right][0]
+                if kind == "calculation" and attrs.get("weight") and p_concept and c_concept:
+                    refs = frozenset(part.anchor(*m.span()) for m in (link, a, b, arc))
+                    observed_calc_weights[(p_concept, c_concept)].add((role_uri, attrs["weight"], refs))
+
+        # Explicit dimensional members observed in instance/linkbase fragments.
+        for em in _FINRE_EXPLICIT_MEMBER.finditer(xml):
+            attrs = _attrs(em[1])
+            dim = attrs.get("dimension")
+            member = em[2].strip()
+            if dim and member:
+                ref = part.anchor(*em.span())
+                observed_explicit_members[(dim, member)] = ref
+                observed_concepts.setdefault(dim, set()).add(ref)
+                observed_concepts.setdefault(member, set()).add(ref)
+
+    if not observed_concepts:
+        return
+
+    emitted = set()
+    # Stage 1: explicit locator declarations matching observed locators.
+    for line in body.splitlines():
+        if header := _LOCATOR_HEADING.fullmatch(line):
+            label, href = header.groups()
+            concept = _concept(href)
+            if concept and concept in observed_concepts:
+                refs = frozenset(observed_concepts[concept])
+                key = ("finre locator", concept, label)
+                if key not in emitted:
+                    emitted.add(key)
+                    yield ProcessFact(
+                        "finre locator",
+                        (concept, label),
+                        (("fact:href", href),),
+                        refs,
+                        line.strip(),
+                    )
+        # Stage 2a: explicit calculation weight assertions matching observed calculationArc.
+        if weight_match := _FINRE_CALC_WEIGHT.search(line):
+            weight_val = weight_match[1] or weight_match[2]
+            concepts_in_line = _FINRE_CONCEPT_NAME.findall(line)
+            for i in range(len(concepts_in_line)):
+                for j in range(len(concepts_in_line)):
+                    if i == j:
+                        continue
+                    pair = (concepts_in_line[i], concepts_in_line[j])
+                    matches = [row for row in observed_calc_weights.get(pair, ()) if row[1] == weight_val]
+                    if len(matches) == 1:
+                        role_uri, _, refs = matches[0]
+                        key = ("finre calculation weight", role_uri, pair[0], pair[1], weight_val)
+                        if key not in emitted:
+                            emitted.add(key)
+                            yield ProcessFact(
+                                "finre calculation weight",
+                                (role_uri, pair[0], pair[1]),
+                                (("fact:weight", weight_val),),
+                                refs,
+                                line.strip(),
+                                checked=True,
+                            )
+        # Stage 2b: explicit dimensional member bindings mentioned in reasoning.
+        for (dim, member), ref in observed_explicit_members.items():
+            if dim in line and member in line:
+                key = ("finre explicit member", dim, member)
+                if key not in emitted:
+                    emitted.add(key)
+                    yield ProcessFact(
+                        "finre explicit member",
+                        (dim, member),
+                        (("fact:member", member),),
+                        frozenset({ref}),
+                        line.strip(),
+                        checked=True,
+                    )
+
+    # Stage 3: grounded relation-error classification (NEVER fires on bare labels!).
+    mentioned_observed = [c for c in dict.fromkeys(_FINRE_CONCEPT_NAME.findall(body)) if c in observed_concepts]
+    if len(mentioned_observed) >= 2:
+        err_matches = _FINRE_ERROR_CLASS.findall(body)
+        unique_errors = list(dict.fromkeys(err_matches))
+        if len(unique_errors) == 1:
+            error_label = unique_errors[0]
+            pair_concepts = tuple(sorted(mentioned_observed[:2]))
+            refs = frozenset().union(*(observed_concepts[c] for c in pair_concepts))
+            yield ProcessFact(
+                "finre relation error",
+                pair_concepts,
+                (("fact:error_class", error_label),),
+                refs,
+                f"{error_label} ({pair_concepts[0]}, {pair_concepts[1]})",
+                checked=True,
+            )
+
 
 _LINK = re.compile(r"<(?:[\w.-]+:)?(?P<kind>definition|calculation|presentation)Link\b(?P<attrs>[^<>]*)>")
 _LINK_END = re.compile(r"</(?:[\w.-]+:)?(definition|calculation|presentation)Link\s*>")
@@ -449,6 +646,7 @@ def process_facts(dataset, text, fragments, aliases):
             yield from _applications(body, fragments)
         elif dataset.startswith("finauditing"):
             yield from _relationships(body, fragments, aliases)
+            yield from _finre_xml_checks(body, fragments, aliases)
 
 
 # The taxonomy export repeats the concept identifier in each material block.

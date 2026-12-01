@@ -63,10 +63,23 @@ def public_result_bodies(text):
 
 def _nba(view):
     salaries, contracts, operations, articles = set(), set(), set(), set()
-    trade_terms = set()
+    trade_terms, cap_thresholds, tpe_amounts = set(), set(), set()
     for body in (view.task, *(part.text for part in view.fragments)):
         for match in re.finditer(r"(?im)^\s*(Team [\w -]+?) has a team salary of \$([\d,]+(?:\.\d+)?)", body):
             salaries.add((match[1].strip(), match[2].replace(",", "")))
+        for match in re.finditer(
+            r"(?i)\b(first apron level|second apron level|luxury tax(?: level)?|salary cap)"
+            r"(?: for the (?:prior|current) \(([\d-]+)\) (?:NBA )?Salary Cap Year)?"
+            r"\s+(?:is|of|=|:)\s*\$([\d,]+(?:\.\d+)?)",
+            body,
+        ):
+            cap_thresholds.add((match[1].lower(), match[2] or "", match[3].replace(",", "")))
+        for match in re.finditer(
+            r"(?i)\b(Team [\w -]+?)\s+(?:has|holds|creates?|receives?)\s+(?:a|an)?\s*"
+            r"(?:traded player exception|trade exception|TPE)\s+(?:of|worth|for)?\s*\$([\d,]+(?:\.\d+)?)",
+            body,
+        ):
+            tpe_amounts.add((match[1].strip(), match[2].replace(",", "")))
         contracts.update(line.strip() for line in body.splitlines()
                          if re.match(r"^Player\s+.+?\s+signed\s+", line, re.I))
         operations.update((label, statement.strip()) for label, statement in
@@ -84,14 +97,17 @@ def _nba(view):
                 body, re.I,
             ):
                 reported_provisions.add((article.upper(), section.lower()))
-        match = re.search(r"\bAnswer:\s*(True|False)\b", text.replace("**", ""), re.I)
+        clean_text = text.replace("**", "").replace("`", "")
+        match = re.search(r"\bAnswer:\s*(True|False)\b", clean_text, re.I)
         if match:
             verdict = match[1].lower() == "true"
-            op = re.search(r"Illegal Operation:\s*([^.;\n]+)", text, re.I)
-            who = re.search(r"Problematic Team:\s*([^.;\n]+)", text, re.I)
+            op = re.search(r"Illegal Operation:\s*([^.;\n]+)", clean_text, re.I)
+            who = re.search(r"Problematic Team:\s*([^.;\n]+)", clean_text, re.I)
             operation = op[1].strip() if verdict and op else None
             team = who[1].strip() if verdict and who else None
-    return dict(reported_provisions=tuple(sorted(reported_provisions)), trade_conditions=tuple(sorted(trade_terms)), team_salaries=tuple(sorted(salaries)), player_contracts=tuple(sorted(contracts)),
+    return dict(reported_provisions=tuple(sorted(reported_provisions)), trade_conditions=tuple(sorted(trade_terms)),
+                team_salaries=tuple(sorted(salaries)), salary_cap_thresholds=tuple(sorted(cap_thresholds)),
+                tpe_amounts=tuple(sorted(tpe_amounts)), player_contracts=tuple(sorted(contracts)),
                 scenario_operations=tuple(sorted(operations)), observed_articles=tuple(sorted(articles)),
                 claimed_violation=verdict, claimed_operation=operation, claimed_team=team)
 
@@ -99,6 +115,10 @@ def _nba(view):
 _ATTR = re.compile(r"""([\w:.-]+)\s*=\s*(["'])(.*?)\2""", re.S)
 _ARC = re.compile(r"<(?:[\w.-]+:)?(presentation|calculation|definition)Arc\b([^<>]*)/?>")
 _LOC = re.compile(r"<(?:[\w.-]+:)?loc\b([^<>]*)/?>")
+_EXPLICIT_MEMBER_TAG = re.compile(
+    r"<(?:[\w.-]+:)?explicitMember\b([^<>]*)>\s*([\w:.-]+)\s*</(?:[\w.-]+:)?explicitMember\s*>"
+)
+_ROLE_REF_TAG = re.compile(r"<(?:[\w.-]+:)?roleRef\b([^<>]*)/?>")
 
 
 def _attrs(body):
@@ -136,6 +156,31 @@ def _arcs(view, kinds):
     return tuple(sorted(rows))
 
 
+def _explicit_members(view):
+    rows = set()
+    for part in view.fragments:
+        for match in _EXPLICIT_MEMBER_TAG.finditer(part.text):
+            attrs = _attrs(match[1])
+            dimension = attrs.get("dimension")
+            member = match[2].strip()
+            if dimension and member:
+                index = bisect_right(part.line_starts, match.start()) - 1
+                column = match.start() - part.line_starts[index] + (part.column if index == 0 else 0)
+                rows.add((part.source, part.version, part.line + index, column, dimension, member))
+    return tuple(sorted(rows))
+
+
+def _role_refs(view):
+    rows = set()
+    for part in view.fragments:
+        for match in _ROLE_REF_TAG.finditer(part.text):
+            attrs = _attrs(match[1])
+            uri = attrs.get("roleURI")
+            if uri:
+                rows.add((part.source, part.version, uri))
+    return tuple(sorted(rows))
+
+
 def _finre(view):
     from .dcc_scoring import _finre_label
 
@@ -164,7 +209,29 @@ def _finre(view):
                 label = new
     return dict(target_elements=(pair.groups(),) if pair else (), element_locators=_locators(view),
                 observed_relationships=_arcs(view, {"presentation", "calculation", "definition"}),
+                explicit_members=_explicit_members(view), role_refs=_role_refs(view),
                 claimed_relation_error=label)
+
+
+def submitted_claim_signature(dataset: str, statements: tuple[str, ...]) -> tuple[str, Any] | None:
+    """Extract an explicit submitted answer claim separately from grounded facts."""
+    if not statements:
+        return None
+    extractor = environment_extractor(dataset)
+    if extractor is None:
+        return None
+    projected = extractor(Observation("", (), statements))
+    if dataset == "rulearena_nba":
+        verdict = projected.get("claimed_violation")
+        if verdict is None:
+            return None
+        return ("nba verdict", (verdict, projected.get("claimed_operation"), projected.get("claimed_team")))
+    if dataset == "finauditing_finre":
+        label = projected.get("claimed_relation_error")
+        if label is None:
+            return None
+        return ("finre verdict", label)
+    return None
 
 
 def _finsm(view):

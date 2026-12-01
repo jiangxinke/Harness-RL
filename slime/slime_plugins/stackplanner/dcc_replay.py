@@ -17,8 +17,14 @@ from typing import Any
 
 from .dcc_central_state import visible_observations
 from .dcc_delegate_evidence import delegated_evidence
-from .dcc_environment import Observation, environment_extractor, material_assertions, public_statement
-from .dcc_graph import FOREST_SCHEMA, State
+from .dcc_environment import (
+    Observation,
+    environment_extractor,
+    material_assertions,
+    public_statement,
+    submitted_claim_signature,
+)
+from .dcc_graph import FOREST_SCHEMA, State, sanitize_ephemeral_ids
 from .dcc_process_facts import comparison_reports, taxonomy_facts, dimension_bindings, directed_relations, located_trade_facts, process_facts
 from .routing import is_central_role
 
@@ -1498,6 +1504,20 @@ def _replay_scope(episode, scope, steps, checks=(), *, learn=None, induct=False)
                 if prior[:2] == fact[:2] and prior != fact:
                     del report_paths[prior]
             report_paths[fact].add(path)
+        claim_texts = tuple(t for t in (delivered, *(_texts(step))) if isinstance(t, str) and t.strip())
+        if claim_texts:
+            claim = submitted_claim_signature(context[0], claim_texts)
+            if claim is not None:
+                claim_subject, claim_value = claim
+                claim_fact = ("claim", claim_subject, claim_value)
+                anchor_part = task_fragment or (min(located, key=lambda p: (p.source, p.version, p.line, p.column))
+                                                if located else None)
+                if anchor_part is not None:
+                    anchor_path = (anchor_part.anchor(0, min(len(anchor_part.text), 64)),)
+                    for prior in list(report_paths):
+                        if prior[:2] == claim_fact[:2] and prior != claim_fact:
+                            del report_paths[prior]
+                    report_paths[claim_fact].add(anchor_path)
         record("response", decision, decision, final_text=delivered)
         if certificates and not induct:
             events[-1]["certificates"] = certificates
@@ -1527,7 +1547,7 @@ def _replay_scope(episode, scope, steps, checks=(), *, learn=None, induct=False)
             pending = request.get("pending_calls")
             if isinstance(conditions, Mapping) and isinstance(pending, (tuple, list)):
                 conditions = {**conditions, "pending": bool(pending), "materials": request_materials,
-                              "visible_input": _fingerprint(messages)}
+                              "visible_input": _fingerprint(sanitize_ephemeral_ids(messages))}
                 if "delegated_assignment" in conditions:
                     conditions["delegated_assignment"] = goal
                 budget = request.get("receipt_budget") or {}

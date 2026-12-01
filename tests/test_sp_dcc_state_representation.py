@@ -75,3 +75,25 @@ def test_previous_graph_and_history_schema_cannot_mix_representations():
         ReplayHistory.from_checkpoint(dict(state_schema=13,graph_scope='team'))
     with pytest.raises(ValueError,match='raw rollout'):
         build_graph([],(),previous=dict(schema=13,score=False))
+
+
+def test_nba_true_and_false_claims_do_not_collapse_in_exact_or_semantic_merge():
+    from slime_plugins.stackplanner.dcc_environment import submitted_claim_signature
+    from slime_plugins.stackplanner.dcc_semantic_equivalence import conflicts
+
+    claim_true = submitted_claim_signature(
+        "rulearena_nba",
+        ("Answer: True. Illegal Operation: B. Problematic Team: Team A.",),
+    )
+    claim_false = submitted_claim_signature(
+        "rulearena_nba",
+        ("Answer: False.",),
+    )
+    assert claim_true == ("nba verdict", (True, "B", "Team A"))
+    assert claim_false == ("nba verdict", (False, None, None))
+
+    s_true = State(("rulearena_nba", "task"), "delivered", (("claim", *claim_true),), (), False)
+    s_false = State(("rulearena_nba", "task"), "delivered", (("claim", *claim_false),), (), False)
+    assert s_true != s_false
+    assert "explicit_claim_conflict" in conflicts(s_true, s_false)
+

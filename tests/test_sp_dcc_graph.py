@@ -203,3 +203,76 @@ def test_judge_compares_both_directions_and_keeps_one_sided_progress(monkeypatch
     assert prompts[0]["A"] == prompts[1]["B"] and prompts[0]["B"] == prompts[1]["A"]
     assert all(set(prompt) == {"A", "B", "question"} for prompt in prompts)
     assert not next(iter(graph["comparisons"].values()))["accepted"]
+
+
+def test_comparison_group_normalizes_ephemeral_ids_and_remaining_steps():
+    states = (_state("scenario"), _state("scenario", phase="delivered"))
+    runs = []
+    for idx, (rem, run_id) in enumerate([(8, "run-12345678abcdef"), (5, "run-fedcba87654321")]):
+        run = _rollout(f"ep-{idx}", states, score=float(idx))
+        run["actions"][0].update(
+            goal="audit",
+            process_reward=float(idx),
+            decision_order=0,
+            conditions=dict(
+                visible_input=f"Check CBA rule with session {run_id} call_abcd12345678",
+                materials=("scenario",),
+                tool_permissions="read",
+                tool_choice="auto",
+                pending=False,
+                remaining_graph_steps=rem,
+            ),
+        )
+        runs.append(run)
+    graph = build_graph(runs, (SimpleNamespace(id="rule", scope="trade"),), score=True)
+    assert len(graph["comparison_groups"]) == 1
+    assert [e["action_advantage"] for e in graph["edges"]] == pytest.approx([-1.0, 1.0], abs=0.001)
+
+
+def test_zero_terminal_group_guards_tiny_process_reward_noise():
+    states = (_state("scenario"), _state("scenario", phase="delivered"))
+    # All trajectories fail (0/2 terminal spread == 0) with tiny 1e-4 process noise.
+    runs = []
+    for idx, reward in enumerate([0.0, 1e-4]):
+        run = _rollout(f"fail-{idx}", states, score=0.0)
+        run["actions"][0].update(
+            goal="audit",
+            process_reward=reward,
+            decision_order=0,
+            conditions=dict(
+                visible_input="same-prompt",
+                materials=("scenario",),
+                tool_permissions="read",
+                tool_choice="auto",
+                pending=False,
+                remaining_graph_steps=4,
+            ),
+        )
+        runs.append(run)
+    graph = build_graph(runs, (SimpleNamespace(id="rule", scope="trade"),), score=True)
+    assert len(graph["comparison_groups"]) == 1
+    assert graph["comparison_groups"][0]["zero_terminal_guarded"] is True
+    assert all(abs(e["action_advantage"]) < 0.01 for e in graph["edges"])
+
+    # Meaningful process progress (>= tau_min) in an all-fail group still differentiates.
+    runs_signal = []
+    for idx, reward in enumerate([0.0, 0.25]):
+        run = _rollout(f"sig-{idx}", states, score=0.0)
+        run["actions"][0].update(
+            goal="audit",
+            process_reward=reward,
+            decision_order=0,
+            conditions=dict(
+                visible_input="same-prompt",
+                materials=("scenario",),
+                tool_permissions="read",
+                tool_choice="auto",
+                pending=False,
+                remaining_graph_steps=4,
+            ),
+        )
+        runs_signal.append(run)
+    graph_sig = build_graph(runs_signal, (SimpleNamespace(id="rule", scope="trade"),), score=True)
+    assert graph_sig["comparison_groups"][0]["zero_terminal_guarded"] is False
+    assert [e["action_advantage"] for e in graph_sig["edges"]] == pytest.approx([-1.0, 1.0], abs=0.002)
+

@@ -95,11 +95,17 @@ def conflicts(left, right):
     def named_values(state):
         result=defaultdict(set)
         for kind,subject,value in state.facts:
-            if kind=='conclusion':
-                result[_canonical(subject)].add(_canonical(value))
+            if kind in ('conclusion','claim'):
+                result[(kind,_canonical(subject))].add(_canonical(value))
         return result
     lhs,rhs=named_values(left),named_values(right)
+    for key in lhs.keys()|rhs.keys():
+        if key[0]=='claim' and lhs.get(key)!=rhs.get(key):
+            reasons.append('explicit_claim_conflict')
+            continue
     for key in lhs.keys()&rhs.keys():
+        if key[0]=='claim':
+            continue
         if lhs[key]==rhs[key]:
             continue
         a,b=[{(tuple(_assertion_anchors(v)[0]),tuple(_assertion_anchors(v)[3])) for v in values}

@@ -229,3 +229,62 @@ def test_repeated_support_is_alternative_for_same_applied_rule():
     assert len({fact.evidence for fact in recovered}) == 2
     assert len({(fact.subject, fact.fields) for fact in recovered}) == 1
     assert all(fact.checked for fact in recovered)
+
+
+def test_nba_team_salary_threshold_verification():
+    scenario = Fragment(
+        "scenario.txt",
+        "v1",
+        1,
+        "The First Apron Level for the current (2024-25) NBA Salary Cap Year is $178,132,000.\n"
+        "Team A has a team salary of $185,000,000.\n"
+        "Team B has a team salary of $160,000,000.\n",
+    )
+    valid = list(
+        process_facts(
+            "rulearena_nba",
+            "Team A is above the First Apron Level, while Team B is below the First Apron Level.",
+            {scenario},
+            {},
+        )
+    )
+    subjects = {(f.scope, f.subject, dict(f.fields)["fact:relation"]) for f in valid}
+    assert ("team salary threshold check", ("Team A", "first apron level"), "above") in subjects
+    assert ("team salary threshold check", ("Team B", "first apron level"), "below_or_equal") in subjects
+
+    # Contradicted mathematical direction must not be emitted.
+    wrong = list(
+        process_facts(
+            "rulearena_nba",
+            "Team A is below the First Apron Level.",
+            {scenario},
+            {},
+        )
+    )
+    assert not any(f.scope == "team salary threshold check" for f in wrong)
+
+
+def test_finre_three_stage_xml_extraction_and_bare_label_rejection():
+    calc_xml = (
+        '<link:calculationLink xlink:type="extended" xlink:role="http://example.com/role/Income">'
+        '<link:loc xlink:type="locator" xlink:href="us-gaap.xsd#us-gaap_Revenues" xlink:label="loc_Rev"/>'
+        '<link:loc xlink:type="locator" xlink:href="us-gaap.xsd#us-gaap_CostOfRevenue" xlink:label="loc_Cost"/>'
+        '<link:calculationArc xlink:type="arc" xlink:arcrole="http://www.xbrl.org/2003/arcrole/summation-item" '
+        'xlink:from="loc_Rev" xlink:to="loc_Cost" order="1.0" weight="-1.0"/>'
+        "</link:calculationLink>\n"
+        '<xbrldi:explicitMember dimension="us-gaap:StatementBusinessSegmentsAxis">acme:CloudMember</xbrldi:explicitMember>'
+    )
+    part = Fragment("calc.txt", "v1", 1, calc_xml)
+    # Bare error label without grounded concepts must remain rejected.
+    assert list(process_facts("finauditing_finre", "Reversal", {part}, {})) == []
+
+    report = (
+        "loc_Rev -> href us-gaap.xsd#us-gaap_Revenues\n"
+        "In calculationLink, us-gaap:Revenues to us-gaap:CostOfRevenue has weight=-1.0.\n"
+        "The explicit member us-gaap:StatementBusinessSegmentsAxis uses acme:CloudMember.\n"
+        "Therefore, between us-gaap:Revenues and us-gaap:CostOfRevenue this is a Reversal error."
+    )
+    facts = list(process_facts("finauditing_finre", report, {part}, {}))
+    scopes = {f.scope for f in facts}
+    assert {"finre locator", "finre calculation weight", "finre explicit member", "finre relation error"} <= scopes
+
