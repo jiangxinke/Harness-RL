@@ -96,27 +96,29 @@ def render(graph, title):
     tag(svg, "title", title)
     tag(svg, "rect", width="100%", height="100%", fill="white")
     tag(svg, "text", title, x=30, y=35, font_size=21, font_weight=700)
-    tag(svg, "text", f"{graph['merge'].capitalize()} · {len(nodes)} team nodes · {len(edges)} decisions",
+    merge_labels = {"exact": "Merge identical states", "jaccard": "Merge by word overlap",
+                    "embedding": "Merge by meaning", "embedding_v2": "Merge by meaning (v2)"}
+    tag(svg, "text", f"{len(nodes)} states · {len(edges)} decisions · "
+        f"{merge_labels.get(graph['merge'], graph['merge'])}",
         x=30, y=59, font_size=13)
-    colors = dict(reference="#64748b", rollout="#2366ad", delegate="#7945aa", receipt="#148478")
+    colors = dict(reference="#c2410c", rollout="#2366ad", delegate="#7945aa", receipt="#148478")
+    reference_models = {Path(t.get("model") or "").name.lower()
+                        for t in trajectories.values() if t["posterior_reference"]}
+    reference_name = ("DeepSeek" if reference_models and all(m.startswith("deepseek") for m in reference_models)
+                      else "Reference model")
     tag(svg, "style", ".count {font:600 11px system-ui; text-anchor:middle; paint-order:stroke; "
         "stroke:white; stroke-width:4px; stroke-linejoin:round} .edge-group:hover path {stroke-width:3}")
     defs = tag(svg, "defs")
-    for i, (kind, label) in enumerate(zip(colors, ("Reference", "Rollout", "Delegation", "First receipt"))):
+    edge_labels = (reference_name, "Other models", "Task handed off", "First reply seen")
+    for i, (kind, label) in enumerate(zip(colors, edge_labels)):
         color = colors[kind]
         arrow = tag(defs, "marker", id=kind, viewBox="0 0 8 8", refX=8, refY=4,
                     markerWidth=7, markerHeight=7, orient="auto")
         tag(arrow, "path", d="M0 0 L8 4 L0 8 Z", fill=color)
         tag(svg, "path", d=f"M {30+i*130} 84 h25", stroke=color, stroke_dasharray={"delegate":"5 4","receipt":"2 4"}.get(kind,"none"))
         tag(svg, "text", label, x=62+i*130, y=88, font_size=12)
-    tag(svg, "circle", cx=563, cy=83, r=6, fill="#d7f5e8", stroke="#538773")
-    tag(svg, "text", "Terminal delivery", x=575, y=87, font_size=12)
-    tag(svg, "circle", cx=710, cy=83, r=6, fill="white", stroke="#55348c", stroke_width=2.4)
-    tag(svg, "text", "Reference/rollout shared state", x=722, y=87, font_size=12)
-    stats = graph["statistics"]
-    tag(svg, "text", f"Shared intermediate nodes: {stats['intermediate_shared_nodes']}/{stats['intermediate_nodes']}"
-        f" · {stats['observations']} observations · compression within/across episodes: "
-        f"{stats['within_episode_compression']}/{stats['cross_episode_compression']}", x=30, y=109, font_size=11)
+    tag(svg, "text", "Numbers on arrows show how often they occurred", x=30, y=109, font_size=11)
+
     bundles = defaultdict(list)
     for edge_index, edge in enumerate(edges):
         kind = "reference" if edge["posterior_reference"] else "rollout"
@@ -124,7 +126,6 @@ def render(graph, title):
     counts = Counter((a, b) for a, b, kind in bundles)
     seen = Counter()
     anchors = {}
-    terminal = {e["target"] for e in edges if e.get("terminal_delivery")}
     def draw(group, kind, shape):
         tag(group, "path", d=shape, fill="none", stroke=colors[kind], stroke_width=1.5,
             stroke_dasharray={"delegate":"5 4","receipt":"2 4"}.get(kind,"none"), marker_end=f"url(#{kind})")
@@ -189,16 +190,9 @@ def render(graph, title):
         if len(branches_in_bundle) > 1:
             tag(group, "text", str(len(branches_in_bundle)), x=center[0]+7, y=center[1]-6, **{"class":"count"})
     for n, (x,y) in positions.items():
-        observations = members[n]
         group = tag(svg, "g", data_node=n,
-                    data_occurrences=json.dumps([o["occurrence"] for o in observations]))
-        sources = {trajectories[o["rollout"]]["posterior_reference"] for o in observations}
-        color = "#55348c" if len(sources)>1 else colors["reference" if True in sources else "rollout"]
-        tag(group, "title", json.dumps([dict(episode=o["episode_id"], step=o["step"], state={
-            field:o["state"][field] for field in ("phase","facts","verification","unknown")})
-            for o in observations], ensure_ascii=False))
-        tag(group, "circle", cx=x, cy=y, r=13, fill="#d7f5e8" if n in terminal else "white",
-            stroke=color, stroke_width=2, stroke_dasharray="3 2" if any(o["state"]["unknown"] for o in observations) else "none")
+                    data_occurrences=json.dumps([o["occurrence"] for o in members[n]]))
+        tag(group, "circle", cx=x, cy=y, r=13, fill="white", stroke="#64748b", stroke_width=1.5)
         tag(group, "text", str(n), x=x, y=y+4, text_anchor="middle", font_size=11)
     ET.indent(svg)
     return ET.tostring(svg, encoding="unicode") + "\n"

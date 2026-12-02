@@ -194,7 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("reward", "--dcc-actor-policy", help="identity of this worker's training policy")
     add("reward", "--dcc-actor-version", help="accepted behavior version for policy replay")
     add("reward", "--dcc-train-roles", nargs="+", metavar="ROLE")
-    add("reward", "--dcc-merge", choices=["off", "exact", "jaccard", "embedding", "judge"])
+    add("reward", "--dcc-merge", choices=["off", "exact", "jaccard", "embedding", "judge", "jaccard-score", "cosine", "judge-direct"])
     add("reward", "--dcc-credit", choices=["terminal", "local", "conserved"],
         help="DCC token credit: terminal group advantage (default), terminal plus local advantage, "
              "or undiscounted return from conserved decision rewards on fully scored trajectories")

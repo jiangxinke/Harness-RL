@@ -353,7 +353,7 @@ def _score_decisions(edges, trajectories, *, group_offset=0, tau_min=ZERO_TERMIN
     return comparison_groups
 
 
-def build_graph(rollouts, checks, *, merge="exact", threshold=0.85, conclusion_weight=2.0, model=None, score=False, previous=None):
+def build_graph(rollouts, checks, *, merge="exact", threshold=0.85, conclusion_weight=2.0, model=None, score=False, previous=None, judge_fn=None):
     from .dcc_merge import partition
     scopes = checks_by_scope(checks)
 
@@ -435,7 +435,7 @@ def build_graph(rollouts, checks, *, merge="exact", threshold=0.85, conclusion_w
     semantic_metadata = {}
     clusters, comparisons = partition(len(exact_nodes), comparable, merge, threshold, conclusion_weight,
                                       model, previous.get("comparisons", {}), questions,
-                                      observations=semantic_observations, semantic_metadata=semantic_metadata)
+                                      observations=semantic_observations, semantic_metadata=semantic_metadata, judge_fn=judge_fn)
     merged_mapping = {exact: node for node, cluster in enumerate(clusters) for exact in cluster}
     positions = {
         (row["rollout"], row["step"]): dict(row, node=merged_mapping[row["exact_node"]])

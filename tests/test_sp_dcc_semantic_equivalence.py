@@ -154,3 +154,11 @@ def test_numeric_format_changes_are_not_new_evidence(same_vectors):
     g=build_graph([run('a',[a]),run('b',[b])],(),merge='embedding',model=MODEL,threshold=.92)
     assert len(g['nodes'])==1
     assert summarize(state([('conclusion','salary','1.79E+8')]))==summarize(state([('conclusion','salary','179000000')]))
+
+
+def test_cosine_only_merges_same_vector_across_phases(same_vectors):
+    a = state([('located', 'concept', 'common evidence')])
+    b = replace(a, phase='delivered')
+    graph = build_graph([run('one', [a, b])], (), merge='cosine', model=MODEL, threshold=.92)
+    assert len(graph['nodes']) == 1
+    assert len(same_vectors) == 2

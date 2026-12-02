@@ -193,11 +193,20 @@ def test_judge_compares_both_directions_and_keeps_one_sided_progress(monkeypatch
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=body))])
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda: client))
+    settings = {}
+
+    def openai_client(**kwargs):
+        settings.update(kwargs)
+        return client
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.delenv("DEEPSEEK_BASE_URL", raising=False)
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=openai_client))
     runs = [_rollout("a", [_state("term")], score=1), _rollout("b", [_state("word")], score=0)]
     for run in runs:
         run["question"] = "Locate the relevant concept."
-    graph = build_graph(runs, (), merge="judge", model="mock-revision")
+    graph = build_graph(runs, (), merge="judge", model="deepseek-test-revision")
+    assert settings == {"base_url": "https://api.deepseek.com", "api_key": "test-key"}
     assert len(graph["nodes"]) == 2
     assert len(prompts) == 2
     assert prompts[0]["A"] == prompts[1]["B"] and prompts[0]["B"] == prompts[1]["A"]
@@ -276,3 +285,55 @@ def test_zero_terminal_group_guards_tiny_process_reward_noise():
     assert graph_sig["comparison_groups"][0]["zero_terminal_guarded"] is False
     assert [e["action_advantage"] for e in graph_sig["edges"]] == pytest.approx([-1.0, 1.0], abs=0.002)
 
+
+
+def test_judge_filters_one_sided_gain_and_merges_equivalent_wording():
+    runs = [_rollout(str(i), [state], score=0) for i, state in enumerate(
+        [_state("term"), _state("word"), _state("term", "word")])]
+    for run in runs:
+        run["question"] = "Locate the concept."
+    calls = []
+
+    def judge(question, left, right):
+        calls.append((left, right))
+        return {"verdict": "equivalent", "facts": ["Both labels identify the same concept."]}
+
+    graph = build_graph(runs, (), merge="judge", model="test-v1", judge_fn=judge)
+    assert len(calls) == 2
+    assert len(graph["nodes"]) == 2
+    assert sum(row["accepted"] for row in graph["comparisons"].values()) == 1
+
+
+def test_direct_methods_reach_pairs_with_one_sided_progress():
+    states = [_state("term"), _state("term", "word")]
+    runs = [_rollout(str(i), [state], score=0) for i, state in enumerate(states)]
+    for run in runs:
+        run["question"] = "Locate the concept."
+    calls = []
+
+    def judge(question, left, right):
+        calls.append((left, right))
+        return {"verdict": "equivalent", "facts": ["word restates term"]}
+
+    judged = build_graph(runs, (), merge="judge-direct", model="test", judge_fn=judge)
+    scored = build_graph(runs, (), merge="jaccard-score", threshold=0.65)
+    assert len(calls) == 2
+    assert len(judged["nodes"]) == len(scored["nodes"]) == 1
+    assert next(iter(scored["comparisons"].values()))["similarity"] == pytest.approx(2/3)
+
+
+def test_batch_review_records_one_explicit_verdict_per_complete_pair():
+    states = [_state("one"), _state("two"), _state("one", "two")]
+    runs = [_rollout(str(i), [state], score=0) for i, state in enumerate(states)]
+    for run in runs:
+        run["question"] = "Locate both concepts."
+    calls = []
+
+    def judge(question, left, right):
+        calls.append((left, right))
+        return {"verdict": "different or conflicting", "facts": []}
+
+    graph = build_graph(runs, (), merge="judge-batch", model="test-review", judge_fn=judge)
+    assert len(calls) == len(graph["comparisons"]) == 3
+    assert all("batch_verdict" in r and "reverse" not in r for r in graph["comparisons"].values())
+    assert len(graph["nodes"]) == 3

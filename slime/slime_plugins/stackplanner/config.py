@@ -255,8 +255,8 @@ class TrainingConfig:
             incompatible = {"--release-train", "--use-critic", "--save", "--save-hf", "--no-save-optim"}
             if any(arg.split("=", 1)[0] in incompatible for arg in self.extra_slime_args):
                 raise ValueError("weights_only owns save paths and cannot use release-train, critic or optimizer-save overrides")
-        if self.dcc_merge not in {"off", "exact", "jaccard", "embedding", "judge"}:
-            raise ValueError("dcc_merge must be off, exact, jaccard, embedding, or judge")
+        if self.dcc_merge not in {"off", "exact", "jaccard", "embedding", "judge", "jaccard-score", "cosine", "judge-direct"}:
+            raise ValueError(f"Unknown DCC merge method: {self.dcc_merge!r}")
         if self.dcc_credit not in {"terminal", "local", "conserved"}:
             raise ValueError("dcc_credit must be terminal, local, or conserved")
         if self.role_loss_balance not in {"flat", "episode-balanced"}:
@@ -473,7 +473,7 @@ class TrainingConfig:
         temperature = self.dcc_strong_temperature
         if type(temperature) not in {float, int} or not math.isfinite(temperature) or temperature < 0:
             raise ValueError("dcc_strong_temperature must be finite and nonnegative")
-        if self.dcc_merge in {"judge", "embedding"} and not self.dcc_merge_model:
+        if self.dcc_merge in {"judge", "embedding", "cosine", "judge-direct"} and not self.dcc_merge_model:
             raise ValueError("Set dcc_merge_model to a versioned model identifier")
         if not 0 <= self.dcc_similarity_threshold <= 1 or not math.isfinite(self.dcc_conclusion_weight) or self.dcc_conclusion_weight <= 0:
             raise ValueError("Invalid team similarity threshold or conclusion weight")
