@@ -9,7 +9,7 @@ from pathlib import Path
 from dcc_harness.preprocessing.loaders import inside
 
 from . import Evaluator
-from .models import ModelCallError, model_for
+from .models import ModelCallError, ModelInfrastructureError, model_for
 
 OFFICIAL = Path(__file__).resolve().parents[1] / "dcc_official"
 
@@ -85,7 +85,12 @@ def _score(sample, label, text, options, context):
             audit["failures"].append({"attempt": attempt, "error_type": type(exc).__name__})
             if attempt == attempts:
                 audit["status"] = "failed"
-                raise ModelCallError(f"NBA rule extraction failed after {attempts} attempts; no rule metrics were produced") from None
+                if context.diagnostic_partial:
+                    return dict(result, rule_metrics_enabled=True, partial_score=True,
+                                extraction_status="failed", extraction_failures=list(audit["failures"]),
+                                infrastructure_failure=isinstance(exc, ModelInfrastructureError))
+                error = ModelInfrastructureError if isinstance(exc, ModelInfrastructureError) else ModelCallError
+                raise error(f"NBA rule extraction failed after {attempts} attempts; no rule metrics were produced") from None
         else:
             audit["status"] = "completed"
             break
@@ -141,9 +146,14 @@ def _one_group(metrics):
     )
 
     names = [field["name"] for field in extraction_contract()["fields"]]
-    pairs = [(row["applied_rules"], row["relevant_rules"]) for row in metrics]
+    pairs = [(row["applied_rules"], row["relevant_rules"]) for row in metrics if "applied_rules" in row]
+    if not pairs:
+        result["rule_metrics"] = {"status": "extraction_failed", "scored": 0, "planned": len(metrics)}
+        return result
     result["rule_metrics"] = {
-        "status": "computed",
+        "status": "computed" if len(pairs) == len(metrics) else "partial",
+        "scored": len(pairs),
+        "planned": len(metrics),
         **_numbers(official_metrics(pairs, names)),
         "metric_denominators": {
             "problem_wise_precision": sum(bool(pred) for pred, _gold in pairs),

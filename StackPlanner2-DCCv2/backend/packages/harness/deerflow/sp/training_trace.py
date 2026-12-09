@@ -7,6 +7,7 @@ import json
 import threading
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any
 
@@ -21,6 +22,8 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.read_before_write_middleware import READ_MARK_KEY
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.middlewares.web_search_budget_middleware import web_search_limits
+
+current_decision = ContextVar("sp_trace_decision", default=None)
 
 DECISION_HEADER = "X-StackPlanner-Decision-Id"
 TraceObserver = Callable[[dict[str, Any]], None]
@@ -182,7 +185,9 @@ class SPTrainingTraceScope:
         task_id: str | None = None,
         assignment: tuple[str, str] | None = None,
         max_parallel_delegates: int | None = None,
+        passive: bool = False,
     ) -> None:
+        self.passive = passive
         self.observer = observer
         self.scope = scope
         self.role = role
@@ -193,7 +198,7 @@ class SPTrainingTraceScope:
         self.assignment = _digest(tuple(" ".join(part.split()) for part in assignment)) if assignment is not None else None
         self.max_parallel_delegates = max_parallel_delegates
         self._lock = threading.Lock()
-        self._owners: dict[str, str] = {}
+        self._owners: dict[str, str | None] = {}
         self._pending: set[str] = set()
         self._undelivered: set[str] = set()
         self._visible: set[tuple] = set()
@@ -217,13 +222,15 @@ class SPTrainingTraceScope:
         decision_id = uuid.uuid4().hex
         model_metadata = request.model.metadata or {}
         actor = model_metadata.get("stackplanner_actor") is True
-        if actor:
+        if actor and not self.passive:
             settings = dict(request.model_settings)
             settings["extra_headers"] = {**(settings.get("extra_headers") or {}), DECISION_HEADER: decision_id}
             request = request.override(model_settings=settings)
 
         tools = [convert_to_openai_tool(tool) for tool in request.tools]
-        request, receipt_budget = _bounded_receipts(request, tools)
+        receipt_budget = {}
+        if not self.passive:
+            request, receipt_budget = _bounded_receipts(request, tools)
         names = [tool.get("function", {}).get("name") or tool.get("name") or tool.get("type") for tool in tools]
         state = request.state
         conditions = {
@@ -250,7 +257,7 @@ class SPTrainingTraceScope:
                     receipt = message.tool_call_id, _digest(message.content)
                     if receipt not in self._visible:
                         first_visible.append({"tool_call_id": message.tool_call_id, "content_digest": receipt[1],
-                                              "origin_decision_id": self._owners.get(message.tool_call_id)})
+                                              "origin_decision_id": self._owners.get(message.additional_kwargs.get("source_tool_call_id") or message.tool_call_id)})
                         self._visible.add(receipt)
                     self._undelivered.discard(message.tool_call_id)
                     self._undelivered.discard(message.additional_kwargs.get("source_tool_call_id"))
@@ -281,7 +288,8 @@ class SPTrainingTraceScope:
             for message in messages:
                 for call in message["tool_calls"]:
                     if call.get("id"):
-                        self._owners[call["id"]] = decision_id
+                        prior = self._owners.get(call["id"], decision_id)
+                        self._owners[call["id"]] = None if self.passive and prior != decision_id else decision_id
                         self._undelivered.add(call["id"])
         self.emit("model_response", decision_id=decision_id, messages=messages)
 
@@ -323,21 +331,27 @@ class SPTrainingModelTrace(AgentMiddleware):
 
     def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelResponse:
         decision_id, request = self.trace.begin_model(request)
+        token = current_decision.set(decision_id)
         try:
             response = handler(request)
         except Exception as exc:
             self.trace.model_error(decision_id, exc)
             raise
+        finally:
+            current_decision.reset(token)
         self.trace.record_model(decision_id, response)
         return response
 
     async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelResponse:
         decision_id, request = self.trace.begin_model(request)
+        token = current_decision.set(decision_id)
         try:
             response = await handler(request)
         except Exception as exc:
             self.trace.model_error(decision_id, exc)
             raise
+        finally:
+            current_decision.reset(token)
         self.trace.record_model(decision_id, response)
         return response
 

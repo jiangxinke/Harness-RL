@@ -362,6 +362,7 @@ class DR2SPExecutorProvider:
     training_model_factory: SPTrainingModelFactory | None = None
     episode_id: str | None = None
     training_trace_observer: TraceObserver | None = None
+    passive_trace: bool = False
     _tools: list[Any] | None = field(default=None, init=False, repr=False)
     _tools_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
@@ -449,7 +450,7 @@ class DR2SPExecutorProvider:
             # tool and never bypasses the role/disallowed-tool checks below.
             if task.allowed_tools:
                 task.metadata["tool_names"] = list(task.allowed_tools)
-            if self.training_trace_observer is not None and task.subagent_type == "researcher":
+            if self.training_trace_observer is not None and not self.passive_trace and task.subagent_type == "researcher":
                 requested = task.metadata.get("tool_names")
                 if isinstance(requested, list) and all(isinstance(item, str) for item in requested):
                     local = [name for tool in available_tools if (name := getattr(tool, "name", None)) in {"ls", "glob", "grep", "read_file"}]
@@ -544,6 +545,7 @@ class DR2SPExecutorProvider:
 
                 training_trace = SPTrainingTraceScope(
                     observer=self.training_trace_observer,
+                    passive=self.passive_trace,
                     scope=f"{stream_task_id}:{uuid.uuid4().hex}",
                     role=task.subagent_type,
                     parent_action_id=task.action_id,
@@ -830,6 +832,7 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
         training_model_factory=training_model_factory,
         episode_id=episode_id,
         training_trace_observer=training_trace_observer,
+        passive_trace=bool(runtime.get("sp_passive_trace")),
     )
     prompt_sections = [CENTRAL_AGENT_ACTION_PROMPT]
     if non_interactive:
@@ -899,6 +902,7 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
 
         trace = SPTrainingTraceScope(
             observer=training_trace_observer,
+            passive=executor_provider.passive_trace,
             scope="central",
             role="central",
             max_parallel_delegates=max_parallel_delegates,

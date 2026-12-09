@@ -1,3 +1,4 @@
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -85,3 +86,41 @@ def test_single_episode_export_is_a_raw_rollout(tmp_path):
     assert load_rollouts([path], {context: object()})[0]["id"] == "episode"
     from slime_plugins.stackplanner.dcc_archive import load_references
     assert load_references([path], {context: object()})[0]["posterior_reference"] is True
+
+
+def test_nba_archive_finds_native_wrapped_user_message(tmp_path, monkeypatch):
+    from slime_plugins.stackplanner import dcc_archive
+
+    task = "rulearena-nba-comp0-000"
+    material = {"documents": [], "rules": []}
+    episode = SimpleNamespace(
+        public_row=material, bundle=tmp_path, base_prompt_sha256="prompt-sha", sources={}
+    )
+    monkeypatch.setattr(
+        dcc_archive, "_bundle_inputs", lambda _: {task: ("input-sha", "prompt-sha")}
+    )
+    path = tmp_path / "attempts/0000/model-events.jsonl"
+    path.parent.mkdir(parents=True)
+    prompt = "--- BEGIN USER INPUT ---\nReview the NBA scenario.\n--- END USER INPUT ---"
+    messages = [
+        dict(type="system", id="input-thread", content="Dynamic context"),
+        dict(type="human", id="input-thread__user", name="user-input", content=prompt),
+    ]
+    events = [
+        dict(kind="model_request", scope="central", decision_id="decision", messages=messages),
+        dict(kind="provider_request", decision_id="decision",
+             request={"messages": [{"role": "user", "content": prompt}]}),
+    ]
+    path.write_text("".join(
+        json.dumps(dict(event, event_index=index, episode_id="episode")) + "\n"
+        for index, event in enumerate(events)
+    ))
+    prediction = dict(
+        task_id=task, materials=material, input_sha256="input-sha", attempt="0000",
+        trace_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        episode_id="episode", thread_id="thread",
+    )
+    missing = []
+    archived_prompt, _, _, _ = dcc_archive._native_episode(tmp_path, prediction, episode, missing)
+    assert archived_prompt == prompt
+    assert missing == []

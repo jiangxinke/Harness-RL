@@ -10,10 +10,12 @@ import math
 import os
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from deerflow.models.vllm_provider import VllmChatModel
 from langchain_openai import ChatOpenAI
@@ -34,6 +36,9 @@ from .benchmarks import (
 )
 
 
+_episode_traces = WeakValueDictionary()
+
+
 class _LoopLocalTransport:
     """Keep native model behavior while isolating its asynchronous pool."""
 
@@ -47,7 +52,17 @@ class _LoopLocalTransport:
         # Keep the default sync client proxy-aware too: LangChain's socket
         # transport otherwise shadows environment proxies beside our async client.
         kwargs.setdefault("http_socket_options", ())
+        trace = _episode_traces.get(kwargs.pop("benchmark_trace_id", None))
+        if trace is not None:
+            kwargs["callbacks"] = [*(kwargs.get("callbacks") or []), trace]
         super().__init__(**kwargs)
+        object.__setattr__(self, "_reference_trace", trace)
+
+    def _get_request_payload(self, *args, **kwargs):
+        payload = super()._get_request_payload(*args, **kwargs)
+        if self._reference_trace is not None:
+            self._reference_trace.payload(payload)
+        return payload
 
 
 class BenchmarkChatOpenAI(_LoopLocalTransport, ChatOpenAI):
@@ -74,6 +89,8 @@ class Settings:
     recover_qwen_tool_calls: bool = False
     dataset_plugins: tuple[str, ...] = ()
     non_interactive: bool = True
+    trace_model_calls: bool = False
+    rollout_index: int | None = None
 
     def __post_init__(self) -> None:
         from deerflow.sp.agent_tools import DEFAULT_SP_ACTION_LIMIT
@@ -109,7 +126,7 @@ def json_value(value: Any) -> Any:
     return type(value).__name__
 
 
-def effective_app(settings: Settings, benchmark: str | None = None):
+def effective_app(settings: Settings, benchmark: str | None = None, *, trace_id=None):
     """Resolve the same endpoint for native helpers that bypass role injection.
 
     In particular native context compaction constructs its own model from
@@ -135,6 +152,8 @@ def effective_app(settings: Settings, benchmark: str | None = None):
         "max_retries": 0,
         "streaming": False,
     }
+    if trace_id is not None:
+        values["benchmark_trace_id"] = trace_id
     if settings.thinking:
         values["extra_body"] = {"thinking": {"type": settings.thinking}}
     # Revalidate so AppConfig rebuilds its native name -> model indexes; merely
@@ -218,7 +237,41 @@ async def _run_task(
     abort = threading.Event()
     context["__run_abort_event"] = abort
     state = {}
-    app = effective_app(settings, task.benchmark)
+    observer = None
+    if settings.trace_model_calls:
+        from .reference_trace import ReferenceTrace
+
+        observer = ReferenceTrace(
+            output_dir / "model-events.jsonl",
+            context["episode_id"],
+            os.environ.get(settings.api_key_env),
+        )
+        _episode_traces[identity] = observer
+    if settings.rollout_index is not None:
+        result.update(
+            rollout_index=settings.rollout_index,
+            attempt=output_dir.name,
+            model=settings.model,
+            thinking=settings.thinking,
+        )
+        from .offline import write_json
+
+        write_json(
+            output_dir / "attempt.json",
+            {
+                **result,
+                "status": "started",
+                "temperature": settings.temperature,
+                "top_p": settings.top_p,
+                "seed": settings.seed,
+                "max_tokens": settings.max_tokens,
+                "timeout": settings.timeout,
+                "max_actions": settings.max_iterations,
+            },
+        )
+    app = effective_app(
+        settings, task.benchmark, trace_id=identity if observer else None
+    )
     set_app_config(app)
     # This entry point runs tasks serially. Rebuild the native provider so its
     # static public-skill mount follows the current dataset's skill root.
@@ -232,6 +285,10 @@ async def _run_task(
         },
         "context": context,
     }
+    if observer:
+        config["configurable"].update(
+            sp_training_trace_observer=observer, sp_passive_trace=True
+        )
     inputs = {}
     phase = "input"
 
@@ -240,7 +297,11 @@ async def _run_task(
         # Deliberately no executor_provider/action_executor override: the SP
         # default DR2SPExecutorProvider owns native role execution and tools.
         graph = make_sp_agent(config, app_config=app)
-        with (output_dir / "trace.jsonl").open("x", encoding="utf-8") as trace:
+        with (
+            nullcontext(None)
+            if observer
+            else (output_dir / "trace.jsonl").open("x", encoding="utf-8")
+        ) as trace:
             async for kind, payload in graph.astream(
                 inputs,
                 config={
@@ -252,6 +313,8 @@ async def _run_task(
             ):
                 if kind == "values":
                     state = payload
+                if trace is None:
+                    continue
                 trace.write(
                     json.dumps(
                         {"kind": kind, "data": json_value(payload)}, ensure_ascii=False
@@ -259,9 +322,14 @@ async def _run_task(
                     + "\n"
                 )
                 trace.flush()
-            os.fsync(trace.fileno())
+            if trace is not None:
+                os.fsync(trace.fileno())
 
     try:
+        if settings.rollout_index is not None:
+            from dcc_harness.data import material_inventory
+
+            result["materials"] = material_inventory(task)
         inputs = build_inputs(plugin, task.public_input(), thread_id)
         phase = "inference"
         await asyncio.wait_for(execute(), timeout=settings.timeout)
@@ -294,7 +362,14 @@ async def _run_task(
             status="input_error" if phase == "input" else "protocol_error",
             detail=type(exc).__name__,
         )
-    except (TimeoutError, ConnectionError, ImportError) as exc:
+    except TimeoutError as exc:
+        result.update(
+            status="timeout"
+            if settings.rollout_index is not None
+            else "infrastructure_error",
+            detail=type(exc).__name__,
+        )
+    except (ConnectionError, ImportError) as exc:
         result.update(status="infrastructure_error", detail=type(exc).__name__)
     except Exception as exc:
         # Do not dump SDK request headers or credentials. Full native state and
@@ -314,22 +389,49 @@ async def _run_task(
     result.update(
         elapsed_seconds=time.monotonic() - started,
         native_iterations=state.get("sp_loop_iteration"),
-        native_handler_result=json_value(state.get("sp_last_handler_result")),
+        native_handler_result=(
+            {
+                k: v
+                for k, v in (state.get("sp_last_handler_result") or {}).items()
+                if k
+                in {
+                    "action_id",
+                    "action_type",
+                    "next_step",
+                    "completion_status",
+                    "stop_reason",
+                }
+            }
+            if observer
+            else json_value(state.get("sp_last_handler_result"))
+        ),
     )
-    (output_dir / "state.json").write_text(
-        json.dumps(json_value(state), ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    if observer:
+        from deerflow.sp.training_trace import record_central_scope_end
+
+        record_central_scope_end(
+            lambda event: observer({**event, "status": result["status"]}), state
+        )
+        result["trace_summary"] = observer.close()
+        with observer.path.open("rb") as events:
+            result["trace_sha256"] = hashlib.file_digest(events, "sha256").hexdigest()
+    else:
+        (output_dir / "state.json").write_text(
+            json.dumps(json_value(state), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     tool_log = (
         get_paths().thread_dir(thread_id, user_id=context["user_id"])
         / "benchmark-tools.jsonl"
     )
     result["tool_events"] = (
         [json.loads(line) for line in tool_log.read_text(encoding="utf-8").splitlines()]
-        if tool_log.exists()
+        if not observer and tool_log.exists()
         else []
     )
-    with (output_dir / "result.json").open("x", encoding="utf-8") as handle:
+    with (output_dir / "result.tmp").open("x", encoding="utf-8") as handle:
         json.dump(result, handle, ensure_ascii=False, indent=2, allow_nan=False)
         handle.flush()
         os.fsync(handle.fileno())
+    os.replace(output_dir / "result.tmp", output_dir / "result.json")
     return result

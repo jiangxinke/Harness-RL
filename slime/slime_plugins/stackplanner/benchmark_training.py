@@ -383,6 +383,7 @@ async def _generate_episode(args, base_sample, evaluation):
                 episode_id=episode_id,
                 require_shared_context=False,
             )
+            dcc_episode.native_input_sha256 = task.input_sha256()
         task_dataset = str(
             ((base_sample.metadata or {}).get("benchmark_task") or {})
             .get("metadata", {})

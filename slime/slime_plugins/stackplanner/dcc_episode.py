@@ -61,6 +61,8 @@ class DCCEpisode:
             "limits": (config.max_iterations, config.max_response_tokens, config.max_context_tokens,
                        config.max_parallel_delegates, config.subagent_max_turns),
         }
+        self.base_prompt_sha256 = _digest(prompt)
+        self.native_input_sha256 = None
         self.task_text = self.prompt = prompt
         self.bundle: Path | None = None
         self.public_row: dict[str, Any] | None = None
@@ -185,6 +187,8 @@ class DCCEpisode:
             "id": self.id,
             "record_id": self.record_id,
             "team_config": self.team_config,
+            **({"split": self.public_row.get("split") if self.public_row else None,
+                "input_sha256": self.native_input_sha256} if self.native_input_sha256 else {}),
             "context": self.context,
             "policy": policy,
             "posterior_reference": posterior_reference,

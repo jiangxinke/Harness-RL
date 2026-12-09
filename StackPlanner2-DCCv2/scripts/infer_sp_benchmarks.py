@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import fcntl
 import hashlib
 import json
 import os
@@ -158,6 +159,22 @@ def parser() -> argparse.ArgumentParser:
         help="Trusted module:plugin_or_factory; repeat to register more datasets for this run",
     )
     p.add_argument("--run-dir", type=Path)
+    p.add_argument("--trace-model-calls", action="store_true")
+    p.add_argument(
+        "--rollout-index",
+        type=int,
+        choices=range(4),
+        help="Fixed DCC training partition, independent round 0..3",
+    )
+    p.add_argument(
+        "--retry-infrastructure",
+        action="store_true",
+        help="On resume, retain one additional diagnostic attempt per recorded infrastructure failure",
+    )
+    p.add_argument(
+        "--smoke-task-id",
+        help="Sample one task from a validated indexed DCC training partition",
+    )
     p.add_argument(
         "--config", type=Path, default=ROOT / "configs/stackplanner_benchmarks.yaml"
     )
@@ -213,6 +230,47 @@ def read_rows(path: Path) -> list[dict]:
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+
+
+def recover_prediction_tail(path: Path, tasks, rollout_index: int) -> None:
+    """Complete only an exact prefix of the fsynced per-attempt prediction."""
+    if not path.exists():
+        return
+    with path.open("rb+") as handle:
+        last = b""
+        completed_ids = set()
+        for line in handle:
+            if line.endswith(b"\n"):
+                completed_ids.add(json.loads(line)["task_id"])
+            last = line
+        if not last or last.endswith(b"\n"):
+            return
+        attempts = path.parent / "attempts"
+        matches = []
+        for index, task in enumerate(tasks):
+            if task.id in completed_ids:
+                continue
+            slot = f"{index:04d}"
+            for directory in [attempts / slot, *attempts.glob(f"{slot}-restart-*")]:
+                saved = directory / "result.json"
+                if not saved.is_file():
+                    continue
+                row = json.loads(saved.read_bytes())
+                candidate = (
+                    json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+                ).encode()
+                if candidate.startswith(last):
+                    validate_prediction_rows([row], [task])
+                    if (
+                        row.get("rollout_index") == rollout_index
+                        and row.get("attempt") == directory.name
+                    ):
+                        matches.append(candidate)
+        if len(matches) != 1:
+            raise ValueError("partial prediction does not identify a unique saved slot")
+        handle.write(matches[0][len(last) :])
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 async def main_async(args) -> int:
@@ -287,6 +345,34 @@ async def main_async(args) -> int:
     if not tasks:
         raise ValueError("task file is empty")
     validate_disjoint(tasks)
+    if args.smoke_task_id is not None and args.rollout_index is None:
+        raise ValueError("--smoke-task-id requires --rollout-index")
+    if args.retry_infrastructure and not (
+        args.resume and args.rollout_index is not None
+    ):
+        raise ValueError("infrastructure retries require a resumed DCC round")
+    if args.rollout_index is not None:
+        definitions = {
+            "dcc_files": ("finauditing", 882),
+            "dcc_inline": ("rulearena-nba", 173),
+        }
+        if args.benchmark not in definitions:
+            raise ValueError("DCC rounds require the file or inline benchmark")
+        dataset, count = definitions[args.benchmark]
+        path = ROOT / "configs/dcc/splits" / f"{dataset}-80-20-v1.json"
+        expected = json.loads(path.read_text())["partitions"]["train"]
+        if (
+            len(tasks) != count
+            or {t.id for t in tasks} != set(expected)
+            or any(t.split != "train" or t.benchmark != args.benchmark for t in tasks)
+        ):
+            raise ValueError(
+                "round tasks differ from the fixed internal training partition"
+            )
+        if args.smoke_task_id is not None:
+            tasks = [task for task in tasks if task.id == args.smoke_task_id]
+            if not tasks:
+                raise ValueError("--smoke-task-id must belong to the training partition")
     if args.dataset_source == "widesearch-official" and (
         len(tasks) != 200
         or any(t.split != "test" or t.benchmark != "widesearch" for t in tasks)
@@ -308,6 +394,8 @@ async def main_async(args) -> int:
         thinking=args.thinking,
         recover_qwen_tool_calls=args.recover_qwen_tool_calls,
         dataset_plugins=specs,
+        trace_model_calls=args.trace_model_calls,
+        rollout_index=args.rollout_index,
     )
     from uuid import uuid4
 
@@ -388,16 +476,40 @@ async def main_async(args) -> int:
         "platform": platform.system(),
         "concurrency": 1,
     }
+    if args.smoke_task_id is not None:
+        identity["smoke_task_id"] = args.smoke_task_id
     ensure_manifest(args.run_dir, identity, resume=args.resume)
     random.seed(args.seed)
     predictions = args.run_dir / "predictions.jsonl"
+    if args.resume and args.rollout_index is not None:
+        recover_prediction_tail(predictions, tasks, args.rollout_index)
     rows = read_rows(predictions)
     validate_prediction_rows(rows, tasks)
-    seen = {r["task_id"] for r in rows}
+    if args.rollout_index is not None and any(
+        r.get("rollout_index") != args.rollout_index for r in rows
+    ):
+        raise ValueError("saved predictions include another sampling round")
+    seen = {r["task_id"]: r for r in rows}
     for index, task in enumerate(tasks):
+        attempts = args.run_dir / "attempts"
+        slot = f"{index:04d}"
         if task.id in seen:
+            if (
+                args.retry_infrastructure
+                and seen[task.id]["status"] == "infrastructure_error"
+            ):
+                from uuid import uuid4
+
+                await run_task(
+                    task, settings, output_dir=attempts / f"{slot}-infra-{uuid4().hex}"
+                )
             continue
-        attempt_dir = args.run_dir / "attempts" / f"{index:04d}"
+        attempt_dir = attempts / slot
+        if args.rollout_index is not None and args.resume:
+            generation = 0
+            while attempt_dir.exists() and not (attempt_dir / "result.json").exists():
+                generation += 1
+                attempt_dir = attempts / f"{slot}-restart-{generation}"
         # A crash after result fsync but before the prediction append is
         # recoverable without rerunning an expensive model. Preserve traces.
         saved = attempt_dir / "result.json"
@@ -408,6 +520,11 @@ async def main_async(args) -> int:
                 )
             row = json.loads(saved.read_text(encoding="utf-8"))
             validate_prediction_rows([row], [task])
+            if args.rollout_index is not None and (
+                row.get("rollout_index"),
+                row.get("attempt"),
+            ) != (args.rollout_index, attempt_dir.name):
+                raise ValueError("saved attempt differs from its sampling slot")
         else:
             row = await run_task(task, settings, output_dir=attempt_dir)
         with predictions.open("a", encoding="utf-8") as handle:
@@ -457,7 +574,15 @@ def main() -> int:
     p = parser()
     args = p.parse_args()
     try:
-        return asyncio.run(main_async(args))
+        if args.run_dir is None:
+            return asyncio.run(main_async(args))
+        args.run_dir.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(args.run_dir, os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return asyncio.run(main_async(args))
+        finally:
+            os.close(descriptor)
     except (ValueError, FileNotFoundError) as exc:
         p.error(str(exc))
 

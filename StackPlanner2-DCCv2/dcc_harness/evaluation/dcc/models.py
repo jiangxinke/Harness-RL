@@ -15,6 +15,12 @@ class ModelCallError(RuntimeError):
     pass
 
 
+class ModelInfrastructureError(ModelCallError):
+    """Evaluator transport or credentials prevented a model response."""
+
+    infrastructure_failure = True
+
+
 class Model:
     def __init__(self, config: dict, context, role: str, *, default_model: str):
         allowed = {"use", "model", "base_url", "api", "api_key_env", "api_key_file_env", "api_key_file", "timeout", "max_tokens", "revision", "thinking"}
@@ -71,7 +77,7 @@ class Model:
         if not key and key_path:
             key = Path(key_path).read_text().strip()
         if not key:
-            raise ModelCallError("configure the evaluator's API key environment or private key file")
+            raise ModelInfrastructureError("configure the evaluator's API key environment or private key file")
         try:
             with OpenAI(api_key=key, base_url=self.base_url, timeout=float(self.config.get("timeout", 120)), max_retries=0) as client:
                 if api == "responses":
@@ -92,7 +98,7 @@ class Model:
         except ModelCallError:
             raise
         except (OpenAIError, OSError) as exc:
-            raise ModelCallError(f"judge request failed: {type(exc).__name__}") from None
+            raise ModelInfrastructureError(f"judge request failed: {type(exc).__name__}") from None
 
 
 def model_for(config: dict | None, context, role: str, *, default_model: str) -> Model:

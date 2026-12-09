@@ -812,3 +812,5 @@ retains native `read_file`/`grep`, while `1` preserves the existing opt-in remov
 of repeated source reads while the complete originals remain visible. Original
 tool results, real EOF responses, partial/blocked status, acceptance and call
 budgets remain unchanged; existing syntax-final turns carry the same verified fact.
+
+固定 DCC 训练划分的四轮原生采样、逐轮评分和冻结回放命令见[强参考采样说明](docs/DCC_REFERENCE_ROUNDS.md)。

@@ -115,6 +115,8 @@ def _artifacts(state: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 def _policy_termination(state: Mapping[str, Any]) -> str | None:
+    if state.get("sp_recovery_exhausted"):
+        return "recovery_exhausted"
     result = state.get("sp_last_handler_result")
     if not isinstance(result, Mapping):
         return None

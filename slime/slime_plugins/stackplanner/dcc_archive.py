@@ -7,6 +7,7 @@ import hashlib
 import json
 from collections import defaultdict
 from pathlib import Path
+from functools import lru_cache
 
 _ROOT = Path(__file__).resolve().parents[3]
 _DATASETS = {"rulearena_nba", "finauditing_finre", "finauditing_finmr", "finauditing_finsm"}
@@ -38,6 +39,12 @@ def _score(prediction, score, dataset):
     task = prediction["task_id"]
     if (score["benchmark"], score["split"]) != (prediction["benchmark"], prediction["split"]):
         raise ValueError(f"Score and prediction use different settings for {task}")
+    if "rollout_index" in prediction:
+        for key in ("episode_id", "rollout_index", "input_sha256", "materials", "delivery_sha256", "trace_sha256"):
+            if key not in score or score[key] != prediction.get(key):
+                raise ValueError(f"Score belongs to another attempt or input for {task}")
+        if score["status"] in {"evaluation_error", "invalid_prediction"}:
+            return None
     if score["status"] == "inference_failed" and prediction["status"] != "completed":
         return None
     metrics = score.get("metrics", {})
@@ -49,6 +56,8 @@ def _score(prediction, score, dataset):
         value = len(gold.intersection(metrics["predicted_items"][:20])) / len(gold) if gold else 0.0
     elif dataset == "finauditing_finmr":
         label = metrics["judge_label"]
+        if label is None and "rollout_index" in prediction:
+            return None
         if label not in {"A", "C", "E", "S"}:
             raise ValueError(f"Unrecognized archived FinMR judge label for {task}")
         value = float(label == "A")
@@ -234,11 +243,80 @@ def _sources(episode, prompt, uploads, versions, missing):
     return sources
 
 
-def _benchmark_run(root, tasks, *, posterior_reference=True):
+@lru_cache(maxsize=4)
+def _bundle_inputs(bundle):
+    from dcc_harness.data import load_tasks
+
+    return {t.id: (t.input_sha256(), hashlib.sha256(t.prompt.encode()).hexdigest())
+            for t in load_tasks(bundle / "public/tasks.jsonl")}
+
+
+def _native_episode(inference, pred, episode, missing):
+    task = pred["task_id"]
+    materials = {kind: [item["sha256"] for item in episode.public_row[kind]] for kind in ("documents", "rules")}
+    if (pred["materials"] != materials or
+            _bundle_inputs(episode.bundle)[task] != (pred["input_sha256"], episode.base_prompt_sha256)):
+        raise ValueError(f"Native and replay public inputs differ for {task}")
+    name = pred["attempt"]
+    if not name or Path(name).name != name or name in {".", ".."}:
+        raise ValueError("Invalid archive attempt")
+    path = inference / "attempts" / name / "model-events.jsonl"
+    trace = []
+    if pred.get("trace_sha256") and path.is_file():
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != pred["trace_sha256"]:
+                raise ValueError(f"Changed raw trajectory for {task}")
+        trace = list(_jsonl(path))
+        if any(e["episode_id"] != pred["episode_id"] or e["event_index"] != i for i, e in enumerate(trace)):
+            raise ValueError(f"Trace episode or event sequence differs for {task}")
+    missing.extend(pred.get("trace_summary", {}).get("missing", []))
+    wire = {e["decision_id"]: e["request"] for e in trace if e["kind"] == "provider_request"
+            and e.get("decision_id") and "messages" in e["request"]}
+    for event in trace:
+        if event["kind"] != "model_request":
+            continue
+        payload = wire.get(event["decision_id"])
+        if payload is None:
+            missing.append("effective_request_unavailable")
+            event.update(visibility_estimated=True, effective_history=False)
+            continue
+        observed = [(m.get("tool_call_id"), m.get("content")) for m in event["messages"] if m["type"] == "tool"]
+        sent = [(m.get("tool_call_id"), m.get("content")) for m in payload["messages"] if m["role"] == "tool"]
+        if observed != sent:
+            missing.append("wire_receipt_mismatch")
+            event.update(visibility_estimated=True, effective_history=False)
+        event["request_model"] = payload.get("model")
+    if not wire:
+        missing.append("effective_request_unavailable")
+    sources = dict(episode.sources)
+    for i, item in enumerate(episode.public_row["documents"]):
+        name = f"dcc-document-{i}.txt"
+        source = episode.sources[item["id"]]
+        sources[name] = sources["/mnt/user-data/uploads/" + name] = source
+    input_id = "input-" + pred["thread_id"]
+    # DynamicContextMiddleware wraps the native user input and suffixes its ID.
+    prompt = next((
+        message["content"]
+        for event in trace
+        if event["kind"] == "model_request" and event["scope"] == "central"
+        and event["decision_id"] in wire
+        for message in event["messages"]
+        if message["type"] == "human" and (
+            message.get("id") == input_id
+            or (message.get("id") == f"{input_id}__user" and message.get("name") == "user-input")
+        )
+    ), None)
+    if not prompt:
+        missing.append("archived_central_request_unavailable")
+    return prompt, trace, sources, path
+
+
+def _benchmark_run(root, tasks, *, posterior_reference=True, evaluation=None):
     inference = root / "inference"
-    evaluation = root / "evaluation-accuracy"
-    if not evaluation.is_dir():
-        evaluation = root / "evaluation-completed-subset"
+    if evaluation is None:
+        evaluation = root / "evaluation-accuracy"
+        if not evaluation.is_dir():
+            evaluation = root / "evaluation-completed-subset"
     model = None
     policy = f"archive/{root.name}"
     summary = root / "baseline-summary.json"
@@ -247,6 +325,14 @@ def _benchmark_run(root, tasks, *, posterior_reference=True):
             model = json.load(stream).get("model")
             policy = model or policy
     scores_path = _archive_file(evaluation / "scores.jsonl")
+    eval_manifest = evaluation / "manifest.json"
+    manifest_sha = None
+    if eval_manifest.is_file() and (inference / "manifest.json").is_file():
+        manifest_bytes = (inference / "manifest.json").read_bytes()
+        if json.loads(manifest_bytes).get("settings", {}).get("rollout_index") is not None:
+            manifest_sha = hashlib.sha256(eval_manifest.read_bytes()).hexdigest()
+            if json.loads(eval_manifest.read_bytes()).get("inference_manifest_sha256") != hashlib.sha256(manifest_bytes).hexdigest():
+                raise ValueError("Evaluation belongs to another sampling run")
     scores = {}
     for row in _jsonl(scores_path):
         task = row["task_id"]
@@ -271,30 +357,48 @@ def _benchmark_run(root, tasks, *, posterior_reference=True):
             raise ValueError(f"Archived delivery checksum differs for {task}")
         path = inference / "attempts" / f"{index:04}" / "trace.jsonl"
         missing = [] if task in scores else ["archived_terminal_score_unavailable"]
-        try:
-            path = _archive_file(path)
-        except FileNotFoundError:
-            prompt, trace, sources = episode.prompt, [], {}
-            missing.append("archived_model_trace_unavailable")
+        if "rollout_index" in pred:
+            prompt, trace, sources, path = _native_episode(inference, pred, episode, missing)
+            model = policy = pred["model"]
+            if reward is None:
+                missing.append("terminal_reward_unavailable")
         else:
-            prompt, trace, uploads, versions = _trace(path, pred)
-            sources = _sources(episode, prompt, uploads, versions, missing) if prompt else {}
-            if not prompt:
-                missing.append("archived_central_request_unavailable")
+            try:
+                path = _archive_file(path)
+            except FileNotFoundError:
+                prompt, trace, sources = episode.prompt, [], {}
+                missing.append("archived_model_trace_unavailable")
+            else:
+                prompt, trace, uploads, versions = _trace(path, pred)
+                sources = _sources(episode, prompt, uploads, versions, missing) if prompt else {}
+                if not prompt:
+                    missing.append("archived_central_request_unavailable")
         record = episode.manifest(policy=policy, reward=reward, delivery=delivery,
-                                  delivery_path=pred.get("final_artifact"), termination=pred["status"],
+                                  delivery_path=(pred.get("final_artifact") or {}).get("virtual_path") if isinstance(pred.get("final_artifact"), dict) else pred.get("final_artifact"), termination=pred["status"],
                                   posterior_reference=posterior_reference)
+        if "rollout_index" in pred:
+            scalar = {"finauditing_finsm": "recall_at_20", "finauditing_finmr": "judge_label_A"}.get(episode.context[0], "accuracy")
+            if not manifest_sha:
+                raise ValueError("Missing bound evaluation manifest")
+            record.update(evaluation_manifest_sha256=manifest_sha, input_sha256=pred["input_sha256"], rollout_index=pred["rollout_index"], split=pred["split"], materials=pred["materials"],
+                          trace_sha256=pred.get("trace_sha256"), delivery_sha256=pred.get("delivery_sha256"),
+                          reward_source=scalar, official_evaluation_version=scores.get(task, {}).get("metrics", {}).get("evaluation_version"))
         identity = pred["episode_id"]
-        yield dict(record, id=identity, record_id=identity, model=model, task_text=episode.public_row["question"].strip(), prompt=prompt, trace=trace,
+        row = dict(record, id=identity, record_id=identity, model=model, task_text=episode.public_row["question"].strip(), prompt=prompt, trace=trace,
                    sources=sources, missing=missing, reference_source=str(path), reference_scores=str(scores_path),
                    reference_input_sha256=pred["input_sha256"])
+        if posterior_reference and "rollout_index" in pred:
+            from .dcc_replay import native_reference_admission
+
+            row["reference_admission"] = native_reference_admission(row)
+        yield row
 
 
 def _tuple(value):
     return tuple(map(_tuple, value)) if isinstance(value, list) else value
 
 
-def _exported(path, examples, *, reference_only=True):
+def _exported(path, examples, *, reference_only=True, require_context=False):
     with _open(path) as stream:
         episodes = json.load(stream)
     if isinstance(episodes, dict) and {"id", "context", "trace"} <= episodes.keys():
@@ -303,6 +407,8 @@ def _exported(path, examples, *, reference_only=True):
         raise ValueError(f"Expected raw DCC episode object or array in {path}")
     for row in episodes:
         context = _tuple(row["context"])
+        if require_context and context not in examples:
+            raise ValueError(f"Archived context differs from selected task in {path}")
         if context not in examples or (reference_only and row.get("posterior_reference") is not True):
             continue
         if not isinstance(row.get("trace"), list):
@@ -327,6 +433,8 @@ def load_references(inputs, examples, episode_ids=()):
         path = Path(name)
         rows = _benchmark_run(path, tasks) if path.is_dir() else _exported(path, examples)
         for row in rows:
+            if "rollout_index" in row and not row.get("reference_admission", {}).get("accepted"):
+                continue
             identity = row.get("record_id", row["id"])
             selected = wanted.intersection((identity, row["id"]))
             if wanted and not selected:

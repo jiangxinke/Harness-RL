@@ -110,6 +110,14 @@ def test_policy_termination_classifies_native_loop_and_fatal_action_state():
     assert _policy_termination({}) is None
 
 
+def test_policy_termination_rejects_native_unverified_draft_after_recovery():
+    state = {
+        "sp_recovery_exhausted": {"target_agent": "researcher", "attempts": 2, "limit": 2},
+        "sp_last_handler_result": {"next_step": "continue", "action_type": "DELEGATE"},
+    }
+    assert _policy_termination(state) == "recovery_exhausted"
+
+
 def test_exception_policy_termination_is_narrow_and_fail_closed():
     GraphRecursionError = type("GraphRecursionError", (RuntimeError,), {})
     ActionValidationError = type("ActionValidationError", (ValueError,), {})

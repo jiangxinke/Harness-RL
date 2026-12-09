@@ -104,6 +104,10 @@ The native SP source, dataset plugins and benchmark evaluation commands live in
 Harness-RL supplies the external SLIME training adapter. Dataset-specific tools
 and rewards are injected through the native plugin/provider interfaces.
 
+When native StackPlanner exhausts recovery, DCC sampling records
+`recovery_exhausted` with zero reward. The trace retains the unverified draft
+for diagnosis.
+
 Episode shutdown propagates as cooperative cancellation through native model
 error handling. An elapsed episode deadline keeps its original failure status
 while active requests and child tasks drain; shutdown cannot create provider

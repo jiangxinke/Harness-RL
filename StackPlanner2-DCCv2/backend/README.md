@@ -643,3 +643,5 @@ different supported issues may share one quotation and must remain distinct.
 The host neither deduplicates nor supplies quotations or replacement answers;
 original bytes, partial status, source/schema checks, calls and budgets remain
 unchanged. Missing provenance or no strong signal retains the ordinary prompt.
+
+Native benchmark experiments support passive Central and subagent request capture. See the [reference sampling commands](../docs/DCC_REFERENCE_ROUNDS.md).

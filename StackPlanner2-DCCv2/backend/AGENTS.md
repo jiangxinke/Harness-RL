@@ -1758,3 +1758,5 @@ current proof or unavailable context budgets. Fresh-process real native builder
 tests in `test_sp_clause_delivery_prompt.py` cover both read-policy flags in
 sync/async HTTP, a complete four-line original with its actual beyond-EOF result,
 and unchanged model-owned complete/partial/blocked outputs.
+
+The native benchmark sets `sp_passive_trace` alongside its episode observer. Both Central and DR2 child scopes must forward the original model request and preserve the native tool permissions in this mode. Training-only receipt budgeting and actor decision headers belong to the training path.

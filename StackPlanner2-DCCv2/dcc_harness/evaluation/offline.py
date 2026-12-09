@@ -126,7 +126,21 @@ def validate_prediction_rows(rows: list[dict], tasks: list[Task]) -> None:
 
 def inference_summary(rows: list[dict], expected_tasks: int) -> dict:
     completed = sum(row.get("status") == "completed" for row in rows)
+    usage = {}
+    traced = [r["trace_summary"] for r in rows if "trace_summary" in r]
+    if traced:
+        totals, coverage = Counter(), Counter()
+        for trace in traced:
+            totals.update(trace["observed_token_totals"])
+            coverage.update(trace["responses_reporting_field"])
+        usage = dict(
+            model_responses=sum(t["model_responses"] for t in traced),
+            observed_token_totals=dict(totals),
+            responses_reporting_field=dict(coverage),
+            elapsed_task_seconds=sum(r.get("elapsed_seconds", 0) for r in rows),
+        )
     return {
+        **({"usage": usage} if traced else {}),
         "protocol": PROTOCOL,
         "phase": "inference",
         "retrieval": retrieval_diagnostics(rows),
@@ -260,7 +274,17 @@ def evaluate_run(
     expected = [
         r for r in expected_all if benchmark is None or r["benchmark"] == benchmark
     ]
-    selected = [t for t in tasks if benchmark is None or t.benchmark == benchmark]
+    smoke_task_id = manifest.get("smoke_task_id")
+    if smoke_task_id is not None and (
+        len(expected_all) != 1 or expected_all[0]["task_id"] != smoke_task_id
+    ):
+        raise ValueError("invalid inference smoke-task manifest")
+    selected = [
+        t
+        for t in tasks
+        if (benchmark is None or t.benchmark == benchmark)
+        and (smoke_task_id is None or t.id == smoke_task_id)
+    ]
     if not selected or sorted(expected, key=lambda r: r["task_id"]) != sorted(
         [task_identity(t) for t in selected], key=lambda r: r["task_id"]
     ):
@@ -342,6 +366,24 @@ def evaluate_run(
             "status": "ready",
         }
         prediction = by_id.get(task.id)
+        if prediction and manifest.get("settings", {}).get("rollout_index") is not None:
+            from dcc_harness.data import material_inventory
+
+            if prediction.get("rollout_index") != manifest["settings"][
+                "rollout_index"
+            ] or prediction.get("materials") != material_inventory(task):
+                raise ValueError(
+                    "prediction sampling slot or material inventory differs"
+                )
+            for key in (
+                "episode_id",
+                "rollout_index",
+                "input_sha256",
+                "materials",
+                "delivery_sha256",
+                "trace_sha256",
+            ):
+                result[key] = prediction.get(key)
         if prediction is None or prediction.get("status") != "completed":
             result.update(
                 status="missing_prediction"
@@ -374,9 +416,14 @@ def evaluate_run(
         "expected_tasks": len(selected),
         "complete_split": False,
         "diagnostic_partial": allow_partial,
+        "completed_tasks": sum(row["status"] == "completed" for row in rows),
+        "scored_tasks": 0,
+        "inference_status_counts": dict(Counter(row["status"] for row in rows)),
         "preflight_failures": failures,
         "benchmarks": {},
     }
+    if smoke_task_id is not None:
+        report["smoke_task_id"] = smoke_task_id
     if failures and not allow_partial:
         report["status"] = "preflight_failed"
         write_json(output_dir / "report.json", report)
@@ -415,12 +462,20 @@ def evaluate_run(
                         json.dumps(metrics, allow_nan=False)
                         row.update(status="scored", metrics=metrics)
                 except Exception as exc:
-                    row.update(status="evaluation_error", error_type=type(exc).__name__)
+                    row.update(
+                        status="evaluation_error",
+                        error_type=type(exc).__name__,
+                        infrastructure_failure=isinstance(exc, OSError)
+                        or getattr(exc, "infrastructure_failure", False),
+                    )
                 row["elapsed_seconds"] = time.monotonic() - started
             handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             handle.flush()
         os.fsync(handle.fileno())
-    complete = all(row["status"] == "scored" for row in parsed)
+    partial_scores = sum(
+        bool(row.get("metrics", {}).get("partial_score")) for row in parsed
+    )
+    complete = all(row["status"] == "scored" for row in parsed) and not partial_scores
     aggregation_failed = False
     for name, plugin in plugins.items():
         scored = [
@@ -449,6 +504,15 @@ def evaluate_run(
                 group.update(status="aggregation_error", error_type=type(exc).__name__)
         report["benchmarks"][name] = group
     report.update(
+        evaluation_infrastructure_failures=sum(
+            bool(
+                row.get("infrastructure_failure")
+                or row.get("metrics", {}).get("infrastructure_failure")
+            )
+            for row in parsed
+        ),
+        partially_scored_tasks=partial_scores,
+        scored_tasks=sum(row["status"] == "scored" for row in parsed),
         complete_split=complete and not aggregation_failed,
         status="completed"
         if complete and not aggregation_failed

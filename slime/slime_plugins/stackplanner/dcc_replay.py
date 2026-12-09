@@ -717,6 +717,8 @@ def _model_steps(events):
             missing = []
             if "messages" not in request or request.get("visibility_estimated"):
                 missing.append("effective_request_unavailable")
+            if any(row.get("origin_decision_id") is None for row in request.get("first_visible_receipts", ())):
+                missing.append("receipt_owner_unknown")
             if not model_messages:
                 missing.append("model_response_unavailable")
             if context_overflow:
@@ -1497,7 +1499,8 @@ def _replay_scope(episode, scope, steps, checks=(), *, learn=None, induct=False)
                 for fact, path, statement in comparison_reports(text, parts, targets, aliases, standards):
                     certificates.append((fact, path, statement))
 
-            _observe_text(text, workspace, available, aliases, text, learn, origin,
+            report = episode.get("final_answer") if induct and "rollout_index" in episode else text
+            _observe_text(text, workspace, available, aliases, report, learn, origin,
                           task_fragment=task_fragment, sources=sources, dataset=context[0], certificates=certificates)
         for fact, path, _ in certificates:
             for prior in list(report_paths):
@@ -1611,7 +1614,28 @@ def _strong(episode):
     return episode.get("posterior_reference") is True or ("posterior_reference" not in episode and episode.get("policy") == "strong")
 
 
+def native_reference_admission(episode):
+    """Apply the predeclared per-subtask scalar and locate a verified delivered finding."""
+    if episode.get("termination") != "completed":
+        return {"accepted": False, "reason": "native_delivery_incomplete"}
+    if episode.get("terminal_score") != 1.0:
+        return {"accepted": False, "reason": "subtask_score_below_one_or_missing"}
+    if not episode.get("trace_sha256") or episode.get("missing"):
+        return {"accepted": False, "reason": "trace_incomplete"}
+    learned = defaultdict(lambda: defaultdict(set))
+    for scope, steps in _model_steps(episode["trace"]):
+        _replay_scope(episode, scope, steps, learn=learned, induct=True)
+    for check in _freeze_checks(learned):
+        for proof in check.proofs:
+            if proof.report_anchor and proof.report_evidence and proof.verdict_evidence:
+                return {"accepted": True, "check_id": check.id, "decision_id": proof.decision_id,
+                        "report_anchor": proof.report_anchor, "evidence": [asdict(ref) for ref in proof.report_evidence]}
+    return {"accepted": False, "reason": "no_verified_finding_in_delivery"}
+
+
 def _eligible(episode, threshold):
+    if "rollout_index" in episode and not episode.get("reference_admission", {}).get("accepted"):
+        return False
     score = episode.get("terminal_score")
     return _strong(episode) and isinstance(score, (int, float)) and isfinite(score) and threshold <= score <= 1
 

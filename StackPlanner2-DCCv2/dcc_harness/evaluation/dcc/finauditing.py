@@ -88,6 +88,7 @@ def _finsm_aggregate(metrics, options, _context):
         "n_empty_predictions": sum(not row["predicted_items"] for row in metrics),
         "ks": ks,
         "ignore_empty_gold": ignore,
+        "metric_denominators": {key: sum(bool(row["gold_items"]) or not ignore for row in metrics) for key in result},
     }
 
 

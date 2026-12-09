@@ -225,3 +225,17 @@ def validate_disjoint(*collections: Iterable[Task]) -> None:
                         f"input file bundle leaks across splits: {task.id}"
                     )
                 documents[key_files] = task.split
+
+
+def material_inventory(task):
+    context = json.loads(
+        next(
+            (item.text for item in task.files if item.name == "dcc-context.json"), "{}"
+        )
+    )
+    if not all(isinstance(context.get(kind), list) for kind in ("documents", "rules")):
+        raise ValueError("DCC public material inventory is missing")
+    return {
+        kind: [item["sha256"] for item in context[kind]]
+        for kind in ("documents", "rules")
+    }

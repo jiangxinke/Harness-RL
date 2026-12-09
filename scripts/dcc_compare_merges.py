@@ -69,24 +69,37 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archives", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--embedding-dir", type=Path)
     backend = parser.add_mutually_exclusive_group()
+    backend.add_argument("--skip-judge", action="store_true", help="Compare exact, Jaccard and local semantic cosine only")
     backend.add_argument("--judge-review", type=Path)
     backend.add_argument("--judge-model", default=DEFAULT_JUDGE_MODEL, help="Run the online bidirectional judge for every eligible pair")
     args = parser.parse_args()
-    if not args.judge_review and args.judge_model.startswith("deepseek-") and not os.getenv("DEEPSEEK_API_KEY"):
+    if not args.skip_judge and not args.judge_review and args.judge_model.startswith("deepseek-") and not os.getenv("DEEPSEEK_API_KEY"):
         parser.error("Set DEEPSEEK_API_KEY to use the DeepSeek judge")
     paths = sorted(args.archives.glob("*/*.raw-episodes.json.gz"))
     if not paths:
         parser.error("No raw episode archives found")
+    ledger = args.archives / "frozen-sha256.json"
+    inventory = json.loads(ledger.read_text()) if ledger.exists() else None
+    if inventory is not None and set(inventory) != {p.name.removesuffix(".raw-episodes.json.gz") for p in paths}:
+        raise ValueError("Frozen archive inventory differs")
     review = json.loads(args.judge_review.read_text()) if args.judge_review else None
-    embedding = local_model_id(args.archives / "model", summary=True)
+    embedding = local_model_id(args.embedding_dir or args.archives / "model", summary=True)
     judge_method = "judge-batch" if review else "judge-direct"
     judge_model = review["model"] if review else args.judge_model
+    methods = [("exact", .85, None), ("jaccard-score", .85, None), ("cosine", .92, embedding)]
+    if not args.skip_judge:
+        methods.append((judge_method, .85, judge_model))
     args.output.mkdir(parents=True, exist_ok=False)
     rows = []
     for path in paths:
-        with gzip.open(path, "rt") as stream:
-            episodes = json.load(stream)
+        compressed = path.read_bytes()
+        archive_sha256 = hashlib.sha256(compressed).hexdigest()
+        episodes = json.loads(gzip.decompress(compressed))
+        del compressed
+        if inventory is not None and inventory.get(path.name.removesuffix(".raw-episodes.json.gz")) != archive_sha256:
+            raise ValueError(f"Frozen archive checksum differs for {path}")
         for ep in episodes:
             ep["context"] = freeze(ep["context"])
         lanes, checks = replay_group(episodes)
@@ -97,8 +110,7 @@ def main():
         folder = args.output / group
         folder.mkdir(exist_ok=True)
         judge = None
-        for method, threshold, model in [("exact", .85, None), ("jaccard-score", .85, None),
-                                         ("cosine", .92, embedding), (judge_method, .85, judge_model)]:
+        for method, threshold, model in methods:
             start = perf_counter()
             graph = build_graph(lanes, checks, merge=method, threshold=threshold, model=model,
                                 judge_fn=judge, score=True)
@@ -115,10 +127,10 @@ def main():
             rows.append(dict(group=group, task=task, method=method, episodes=len(episodes),
                              build_seconds=round(seconds, 3), **stats))
             graph["checks"] = [asdict(c) for c in checks]
-            graph["archive_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            graph["archive_sha256"] = archive_sha256
             with gzip.open(folder / f"{task}.{method}.json.gz", "wt", compresslevel=1) as stream:
                 json.dump(graph, stream, ensure_ascii=False)
-        print(group, task, [r["nodes"] for r in rows[-4:]], flush=True)
+        print(group, task, [r["nodes"] for r in rows[-len(methods):]], flush=True)
     with (args.output / "statistics.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0])
         writer.writeheader()
