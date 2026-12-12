@@ -26,6 +26,11 @@ and weight synchronization.
 
 ## Repository layout
 
+Rollout queue correctness and the distinction between batch prefetch, continuous
+in-flight episodes, and token-prefix partial rollout are documented in
+[Partial rollout](docs/partial_rollout.md). Scheduling applies equally to custom
+Harnesses; an unfinished episode is not a rewarded training group.
+
 ```text
 .
 ├── StackPlanner2.0/                  # Multi-agent harness and runtime

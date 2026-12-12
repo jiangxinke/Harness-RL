@@ -82,7 +82,8 @@ class AsyncRolloutWorker:
         self.data_buffer = data_buffer
         self.concurrency = concurrency
         self.running = True
-        self.output_queue: queue.Queue[tuple[int, list[Sample]]] = queue.Queue(maxsize=1000)
+        self.output_queue: queue.Queue[tuple[int, list[Sample]]] = queue.Queue()
+        self.poll_interval = 0.05
         self.worker_thread: threading.Thread | None = None
         self.state = GenerateState(args)
 
@@ -98,9 +99,12 @@ class AsyncRolloutWorker:
         if self.worker_thread and self.worker_thread.is_alive():
             self.worker_thread.join(timeout=5)
 
-    def get_completed_groups(self) -> list[tuple[int, list[Sample]]]:
+    def get_completed_groups(self, limit: int | None = None) -> list[tuple[int, list[Sample]]]:
+        """Consume at most limit groups, preserving surplus groups in FIFO order."""
+        if limit is not None and limit < 0:
+            raise ValueError("Completed-group limit must be non-negative")
         completed: list[tuple[int, list[Sample]]] = []
-        while True:
+        while limit is None or len(completed) < limit:
             try:
                 completed.append(self.output_queue.get_nowait())
             except queue.Empty:
@@ -133,7 +137,7 @@ class AsyncRolloutWorker:
                     active_tasks -= done
 
                 # Top up.
-                while len(active_tasks) < max_concurrent and self.running:
+                while len(active_tasks) + self.output_queue.qsize() < max_concurrent and self.running:
                     groups = self.data_buffer.get_samples(1)
                     if not groups:
                         break
@@ -151,10 +155,10 @@ class AsyncRolloutWorker:
                         task.add_done_callback(self._make_done_cb(gid))
                         active_tasks.add(task)
 
-                await asyncio.sleep(1)
+                await asyncio.sleep(self.poll_interval)
             except Exception as e:  # noqa: BLE001
                 logger.exception("fully-async loop iteration error: %s", e)
-                await asyncio.sleep(1)
+                await asyncio.sleep(self.poll_interval)
 
         if active_tasks:
             logger.info(
@@ -186,7 +190,7 @@ class AsyncRolloutWorker:
                 except Exception:  # noqa: BLE001
                     logger.exception("fully-async: failed to requeue aborted group")
                 return
-            self.output_queue.put((gid, result))
+            self.output_queue.put_nowait((gid, result))
 
         return _cb
 
@@ -211,7 +215,7 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> list[li
     while len(collected) < target:
         # Pull whatever's done.
         drained = 0
-        for gid, group in worker.get_completed_groups():
+        for gid, group in worker.get_completed_groups(limit=target - len(collected)):
             collected[gid] = group
             drained += 1
 
@@ -238,7 +242,7 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> list[li
                 return int(idx)
         return 0
 
-    out = sorted(collected.values(), key=_key)[:target]
+    out = sorted(collected.values(), key=_key)
     logger.info(
         "fully-async rollout %d: done in %.1fs, queue_left=%d",
         rollout_id,
