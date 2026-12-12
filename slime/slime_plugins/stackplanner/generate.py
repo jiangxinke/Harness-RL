@@ -21,9 +21,18 @@ from typing import Any
 from .config import TrainingConfig
 from .model_factory import EpisodeModelFactory, make_openai_model_builder
 from .rewards import EpisodeOutcome, RewardResult
+from .routing import Backend
 from .sampling import validate_builtin_sampling
 
 logger = logging.getLogger(__name__)
+
+
+class FrozenProviderInfrastructureError(RuntimeError):
+    """Stop an invalid episode after a confirmed frozen provider service error."""
+
+    def __init__(self, provider_errors: list[dict[str, Any]]) -> None:
+        super().__init__("unresolved frozen provider service error")
+        self.provider_errors = provider_errors
 
 
 def _load_function(path: str):
@@ -159,6 +168,17 @@ async def _finish_policy_failure(
     episode_id: str,
     termination: str,
 ) -> list[Any]:
+    snapshot = getattr(factory, "provider_calls", None)
+    calls = snapshot(seal=True) if snapshot is not None else ()
+    failures = [call for call in calls if call.route.backend is Backend.FROZEN and call.state == "service_error"]
+    if failures:
+        diagnostics = [dataclasses.asdict(call) for call in failures]
+        await _abort_factory(factory, episode_id=episode_id)
+        if factory.config.infrastructure_failure_policy == "fail":
+            raise FrozenProviderInfrastructureError(diagnostics) from None
+        samples = _aborted_sample(base_sample, episode_id=episode_id, reason="frozen-provider-service-error")
+        samples[0].metadata["infrastructure_failure"]["provider_errors"] = diagnostics
+        return samples
     samples = await factory.finish(
         base_sample=base_sample,
         rollout_id=_rollout_id(base_sample, episode_id),
@@ -465,6 +485,8 @@ async def generate(
     except asyncio.CancelledError:
         await _abort_factory(factory, episode_id=episode_id)
         raise
+    except FrozenProviderInfrastructureError:
+        raise
     except Exception as exc:
         policy_termination = _exception_policy_termination(exc)
         if factory is not None and policy_termination is not None and not search_failures:
@@ -477,6 +499,8 @@ async def generate(
                 )
             except asyncio.CancelledError:
                 await _abort_factory(factory, episode_id=episode_id)
+                raise
+            except FrozenProviderInfrastructureError:
                 raise
             except Exception:
                 logger.exception(

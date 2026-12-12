@@ -86,6 +86,62 @@ class ActorSession:
     parent_action_id: str | None = None
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class ProviderCall:
+    route: RoleRoute
+    run_id: str
+    parent_run_id: str | None
+    state: str = "pending"
+    error_type: str | None = None
+    status_code: int | None = None
+
+
+def _provider_error(error: BaseException) -> tuple[str, str, int | None]:
+    import concurrent.futures
+
+    import httpx
+    import openai
+
+    if isinstance(error, (asyncio.CancelledError, concurrent.futures.CancelledError)):
+        return "cancelled", type(error).__name__, None
+    if isinstance(error, (openai.APIConnectionError, httpx.NetworkError, httpx.TimeoutException)):
+        return "service_error", type(error).__name__, None
+    if isinstance(error, (openai.APIStatusError, httpx.HTTPStatusError)):
+        status = error.status_code if isinstance(error, openai.APIStatusError) else error.response.status_code
+        state = "service_error" if status in {408, 429} or 500 <= status < 600 else "unknown"
+        return state, type(error).__name__, status
+    return "unknown", type(error).__name__, None
+
+
+def _provider_callback(factory: EpisodeModelFactory, route: RoleRoute) -> Any:
+    from langchain_core.callbacks import BaseCallbackHandler
+
+    class ProviderCallback(BaseCallbackHandler):
+        run_inline = True
+
+        def on_chat_model_start(self, serialized, messages, *, run_id, parent_run_id=None, **kwargs):
+            record = ProviderCall(route, str(run_id), str(parent_run_id) if parent_run_id is not None else None)
+            with factory._lock:
+                if not factory._sealed:
+                    factory._provider_calls.setdefault(record.run_id, record)
+
+        def _complete(self, run_id, state, error_type=None, status_code=None):
+            with factory._lock:
+                record = factory._provider_calls.get(str(run_id))
+                if not factory._sealed and record is not None and record.route == route and record.state == "pending":
+                    factory._provider_calls[record.run_id] = dataclasses.replace(
+                        record, state=state, error_type=error_type, status_code=status_code,
+                    )
+
+        def on_llm_end(self, response, *, run_id, **kwargs):
+            self._complete(run_id, "completed")
+
+        def on_llm_error(self, error, *, run_id, **kwargs):
+            self._complete(run_id, *_provider_error(error))
+
+    return ProviderCallback()
+
+
 def make_openai_model_builder(
     *,
     base_url: str,
@@ -123,6 +179,7 @@ def make_openai_model_builder(
         requested_model: str,
         session_id: str | None,
         role: str,
+        _provider_observer: Any = None,
         **_: Any,
     ) -> Any:
         # Shared-all-agents runs never call the frozen fallback. Keep endpoint
@@ -148,6 +205,16 @@ def make_openai_model_builder(
         kwargs = dict(model_kwargs or {})
         if recover_qwen_tool_calls:
             kwargs["syntax_grammar_backend"] = syntax_grammar_backend
+        if _provider_observer is not None:
+            from langchain_core.callbacks import BaseCallbackManager
+
+            callbacks = kwargs.get("callbacks")
+            if isinstance(callbacks, BaseCallbackManager):
+                callbacks = callbacks.copy()
+                callbacks.add_handler(_provider_observer)
+            else:
+                callbacks = [*(callbacks or []), _provider_observer]
+            kwargs["callbacks"] = callbacks
         # LangChain caches its default async httpx client by endpoint/timeout.
         # Central and delegated models intentionally execute on different
         # event loops during StackPlanner training, so that process-global
@@ -164,6 +231,7 @@ def make_openai_model_builder(
             **kwargs,
         )
 
+    build._stackplanner_provider_callbacks = True
     return build
 
 
@@ -193,6 +261,7 @@ class EpisodeModelFactory:
         self.sessions = SessionManager(episode_id)
         self._actor_sessions: dict[str, ActorSession] = {}
         self._attempts: dict[tuple[str, str, str, int], int] = {}
+        self._provider_calls: dict[str, ProviderCall] = {}
         self._lock = threading.Lock()
         self._sealed = False
 
@@ -229,6 +298,9 @@ class EpisodeModelFactory:
             "continuation_attempt": int(continuation_attempt or 0),
             "requested_model": model_name,
         }
+        builder = self.frozen_model_builder if route.backend is Backend.FROZEN else self.actor_model_builder
+        if getattr(builder, "_stackplanner_provider_callbacks", False) is True:
+            metadata["_provider_observer"] = _provider_callback(self, route)
         if route.backend is Backend.FROZEN:
             if route.trainable:
                 raise ValueError(f"role {role!r} cannot be trainable through a frozen backend")
@@ -308,6 +380,14 @@ class EpisodeModelFactory:
 
     def routing_table(self) -> list[dict[str, object]]:
         return self.router.table()
+
+    def provider_calls(self, *, seal: bool = False) -> tuple[ProviderCall, ...]:
+        """Snapshot typed provider outcomes without retaining request or error payloads."""
+
+        with self._lock:
+            if seal:
+                self._sealed = True
+            return tuple(self._provider_calls.values())
 
     async def finish(
         self,
