@@ -111,7 +111,39 @@ This frozen version's publication counter restarts: served labels are `1`, `2`
 before restart and `1` after it, despite the continued data cursor and changed
 weights. Those are observed response labels, not globally comparable policy
 steps. Neither checkpoint paths nor rollout IDs repair that missing provenance.
-Persisting actual publication state is a separate correctness follow-up.
+The subsequent [publication-state change](publication_state.md) persists actual
+allocator/completed-publication state in native checkpoints, with CPU regression
+coverage. It has not yet been rerun on GPUs; it does not retroactively repair
+these frozen-run labels or provide a crash-safe publication journal.
+
+## Native DCC NBA attempt
+
+The DCC NBA run at frozen commit `0a5db9d` used the existing continuous worker,
+four actor GPUs (TP2/DP2), two separate rollout GPUs and the unchanged two-GPU
+frozen research-role endpoint. It completed two native steps and full/HF saving,
+then exited 0 at 12:49:22 UTC. Both batches had reward min/max/mean 0, advantages
+0 and gradient norm 0. `optimizer_update_successful=1` records a successful
+optimizer call here; it does not establish effective learning.
+An independent CPU comparison of the exported layer-0 query and layer-35 output
+projections found zero changed elements in both complete 16,777,216-element
+tensors, with identical byte hashes. This check covers those tensors, not the
+entire model.
+
+All 24 persisted episodes, including drained surplus, ended in
+`recovery_exhausted`, without accepted delivery. Several frozen research calls
+failed the real context check after repeated long-rule reads: for example,
+40,199 input tokens plus 2,048 completion tokens exceed the model's 40,960-token
+context. A prior attempt also exposed an overlong Unix IPC path in TMPDIR;
+another was stopped before optimization after discovering that the configured
+six subagent turns were six graph nodes, below the middleware-to-first-model
+path. Failed attempts are retained and excluded from successful learning claims.
+
+Artifacts are in
+`/home/aiscuser/zzx/SP/sprl-1212-runs/gpu/dcc-nba-0a5db9d-v3` and the private
+native run directory recorded there. A new configuration is being checked using
+existing native source-prefetch and read-size settings, with the original
+full-source/delivery/reward requirements. No resampling policy or reduced source
+coverage is used to turn these zero-gradient batches into a claimed success.
 
 ## Remaining integration checks
 

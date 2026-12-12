@@ -272,9 +272,9 @@ def test_rollout_grouping_keeps_samples_together():
     for step_i, n_mbs in enumerate(nmb):
         step_locals = sorted(j for mbs in mbi[0][mbs_cursor : mbs_cursor + n_mbs] for j in mbs)
         step_globals = [rank0_partition[j] for j in step_locals]
-        assert (
-            sorted(step_globals) == expected_per_step[step_i]
-        ), f"step {step_i} samples = {step_globals}, expected {expected_per_step[step_i]}"
+        assert sorted(step_globals) == expected_per_step[step_i], (
+            f"step {step_i} samples = {step_globals}, expected {expected_per_step[step_i]}"
+        )
         mbs_cursor += n_mbs
     assert_invariants(
         partitions,
@@ -353,6 +353,65 @@ def test_rejects_when_fewer_rollouts_than_gbs():
     tp = make_tp(dp_size=1)
     with pytest.raises(AssertionError, match="num_rollouts"):
         build_dp_schedule(args, tp, [3] * 6, global_batch_size=4, rollout_indices=[0, 0, 1, 1, 2, 2])
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("dp_size", [1, 2, 4])
+@pytest.mark.parametrize(
+    "masks,step",
+    [
+        ([[0]] * 8, 0),
+        ([[1]] * 4 + [[0]] * 4, 1),
+        ([[0]] * 4 + [[1]] * 4, 0),
+        ([[0]] * 4 + [[1]], 0),
+        ([[]] * 4, 0),
+    ],
+)
+def test_rejects_each_planned_global_step_without_loss_tokens(dynamic, dp_size, masks, step):
+    args = make_args(use_dynamic_batch_size=dynamic, max_tokens_per_gpu=12)
+    with pytest.raises(ValueError, match=f"step {step}:.*no valid loss tokens"):
+        build_dp_schedule(
+            args,
+            make_tp(dp_size=dp_size),
+            [3] * len(masks),
+            global_batch_size=4,
+            rollout_indices=list(range(len(masks))),
+            loss_masks=masks,
+        )
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_valid_tokens_on_another_dp_rank_preserve_legacy_schedule(dynamic, cp_size):
+    args = make_args(use_dynamic_batch_size=dynamic, max_tokens_per_gpu=1)
+    config = make_tp(dp_size=2, cp_size=cp_size)
+    options = dict(global_batch_size=4, rollout_indices=list(range(4)))
+    legacy = build_dp_schedule(args, config, [3] * 4, **options)
+    masks = [[0], [1], [0], [1]]
+
+    actual = build_dp_schedule(args, config, [3] * 4, loss_masks=masks, **options)
+
+    assert actual == legacy
+    assert not any(any(masks[index]) for index in actual[0][0])
+    assert any(any(masks[index]) for index in actual[0][1])
+
+
+def test_step_mask_check_uses_all_fanout_siblings_and_ignores_trimmed_empty_tail():
+    args = make_args()
+    options = dict(global_batch_size=2, rollout_indices=[7, 9, 7, 11])
+    legacy = build_dp_schedule(args, make_tp(), [3] * 4, **options)
+
+    actual = build_dp_schedule(args, make_tp(), [3] * 4, loss_masks=[[0], [0], [1], []], **options)
+
+    assert actual == legacy
+    assert actual[0] == [[0, 2, 1]]
+
+
+def test_optional_loss_masks_must_align_with_samples():
+    with pytest.raises(ValueError, match="loss_masks.*length"):
+        build_dp_schedule(
+            make_args(), make_tp(), [3] * 4, global_batch_size=4, rollout_indices=list(range(4)), loss_masks=[[1]]
+        )
 
 
 if __name__ == "__main__":

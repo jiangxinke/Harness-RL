@@ -87,6 +87,7 @@ def build_dp_schedule(
     global_batch_size: int,
     rollout_indices: list[int],
     sample_group_keys: list[object] | None = None,
+    loss_masks: list[list[int]] | None = None,
 ) -> tuple[list[list[int]], list[list[list[int]]], list[int], list[int]]:
     """Compute the per-rank DP partition and micro-batch schedule.
 
@@ -104,6 +105,8 @@ def build_dp_schedule(
             samples don't fit are dropped.
         rollout_indices: rollout id for each sample (``samples[i].index``).
             Samples sharing the same id are kept together in one step.
+        loss_masks: optional response masks, one per sample. Reject planned
+            global steps without any loss-contributing tokens when provided.
 
     Returns:
         ``(partitions, micro_batch_indices, num_microbatches, global_batch_sizes)``.
@@ -114,6 +117,8 @@ def build_dp_schedule(
     cp_size = train_parallel_config["cp_size"]
     vpp_size = train_parallel_config["vpp_size"]
     mb_group = train_parallel_config["microbatch_group_size_per_vp_stage"]
+    if loss_masks is not None and len(loss_masks) != len(total_lengths):
+        raise ValueError("loss_masks length must match the sample lengths")
 
     max_per_bin = None
     if args.use_dynamic_batch_size:
@@ -147,6 +152,8 @@ def build_dp_schedule(
     for step_i in range(num_steps):
         step_rollouts = rollout_ids[step_i * global_batch_size : (step_i + 1) * global_batch_size]
         sample_indices = [pos for rid in step_rollouts for pos in rollout_id_to_samples[rid]]
+        if loss_masks is not None and not any(any(loss_masks[index]) for index in sample_indices):
+            raise ValueError(f"step {step_i}: no valid loss tokens in planned global step (all loss masks are zero)")
         step_lengths = [total_lengths[i] for i in sample_indices]
         global_batch_sizes.append(global_batch_size)
         assert len(sample_indices) >= dp_size, (

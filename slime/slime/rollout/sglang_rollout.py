@@ -54,7 +54,7 @@ def supports_sample_resumption(generate_func: Callable) -> bool:
 def _is_finished(samples) -> bool:
     leaves = list(iter_samples(samples))
     return bool(leaves) and all(
-        sample.status in (Sample.Status.COMPLETED, Sample.Status.TRUNCATED) for sample in leaves
+        sample.remove_sample or sample.status in (Sample.Status.COMPLETED, Sample.Status.TRUNCATED) for sample in leaves
     )
 
 
@@ -454,7 +454,9 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
                 continue
             leaves = list(iter_samples(group))
             unfinished = [
-                sample for sample in leaves if sample.status in (Sample.Status.PENDING, Sample.Status.ABORTED)
+                sample
+                for sample in leaves
+                if not _is_finished(sample) and sample.status in (Sample.Status.PENDING, Sample.Status.ABORTED)
             ]
             if not unfinished:
                 raise RuntimeError("Abort drain returned samples without a supported terminal or resumable status.")

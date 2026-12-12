@@ -2,6 +2,7 @@
 
 import ast
 import copy
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,7 +24,13 @@ ROLLOUT = ROOT / "slime/slime/ray/rollout.py"
 def manager():
     tree = ast.parse(ROLLOUT.read_text())
     definition = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RolloutManager")
-    names = {"_post_process_rewards", "_convert_samples_to_train_data", "_split_train_data_by_dp"}
+    names = {
+        "generate",
+        "_save_debug_rollout_data",
+        "_post_process_rewards",
+        "_convert_samples_to_train_data",
+        "_split_train_data_by_dp",
+    }
     definition.body = [node for node in definition.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert len(definition.body) == len(names)
     definition.bases = []
@@ -40,12 +47,17 @@ def manager():
         Sample=Sample,
         torch=torch,
         np=np,
+        time=time,
+        Path=Path,
         Any=object,
         build_dp_schedule=build_dp_schedule,
         get_source=data_module.get_source,
         normalize_group_rewards_by_rollout=normalize_group_rewards_by_rollout,
         Box=Box,
         ray=SimpleNamespace(put=copy.deepcopy),
+        set_current_rollout_id=lambda rollout_id: None,
+        _log_rollout_data=lambda *args: None,
+        logger=SimpleNamespace(info=lambda *args: None),
     )
     module = ast.fix_missing_locations(ast.Module(body=helpers + [definition], type_ignores=[]))
     exec(compile(module, str(ROLLOUT), "exec"), namespace)
@@ -162,3 +174,62 @@ def test_actual_dp_partition_preserves_every_sample_metadata_and_token_annotatio
     assert sorted(seen) == list(range(8))
     assert [seen[index] for index in range(8)] == metadata
     assert [row.train_metadata for row in samples] == metadata
+
+
+@pytest.mark.parametrize("transport", ["object-store", "nixl"])
+@pytest.mark.parametrize(
+    "removed,step",
+    [([True] * 4, 0), ([False] * 4 + [True] * 4, 1), ([True] * 4 + [False], 0)],
+)
+def test_manager_rejects_empty_step_before_ray_put_and_retains_raw_dump(manager, tmp_path, removed, step, transport):
+    """Block training publication after generation has already consumed source output."""
+    samples = [sample(index, None) for index in range(len(removed))]
+    for index, (item, remove) in enumerate(zip(samples, removed, strict=True)):
+        item.rollout_id = index
+        item.remove_sample = remove
+        item.status = Sample.Status.ABORTED if remove else Sample.Status.COMPLETED
+    manager.train_parallel_config = dict(dp_size=2, cp_size=2, vpp_size=1, microbatch_group_size_per_vp_stage=1)
+    manager.args.ci_test = False
+    manager.args.debug_rollout_only = False
+    manager.args.save_debug_rollout_data = str(tmp_path / "raw-{rollout_id}.pt")
+    manager.args.rollout_data_transport = transport
+    manager.health_monitoring_resume = lambda: None
+    pending_rollouts = [samples]
+    manager._get_rollout_data = lambda *, rollout_id: (pending_rollouts.pop(0), None)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("an empty planned step must fail before any Ray object is published")
+
+    manager._split_train_data_by_dp.__func__.__globals__["ray"].put = forbidden
+
+    with pytest.raises(ValueError, match=f"step {step}:.*no valid loss tokens"):
+        manager.generate(3)
+
+    assert pending_rollouts == []
+    dump = torch.load(tmp_path / "raw-3.pt", weights_only=False)
+    assert dump["rollout_id"] == 3
+    assert [item["remove_sample"] for item in dump["samples"]] == removed
+    assert all(item["loss_mask"] is None for item in dump["samples"])
+    assert [item.loss_mask for item in samples] == [[0, 0] if remove else [1, 1] for remove in removed]
+
+
+def test_manager_keeps_equal_reward_valid_tokens_with_masked_other_rank(manager):
+    samples = [sample(index, None) for index in range(4)]
+    for index, item in enumerate(samples):
+        item.rollout_id = index
+        item.group_index = 0
+        item.remove_sample = index % 2 == 0
+        item.reward = 0.0 if item.remove_sample else 1.0
+    manager.args.rewards_normalization = True
+    manager.args.n_samples_per_prompt = 4
+    manager.args.grpo_std_normalization = True
+    manager.train_parallel_config = dict(dp_size=2, cp_size=1, vpp_size=1, microbatch_group_size_per_vp_stage=1)
+
+    converted = manager._convert_samples_to_train_data(samples)
+    references = manager._split_train_data_by_dp(converted)
+
+    assert converted["rewards"] == [0.0] * 4
+    assert [reference.inner["partition"] for reference in references] == [[0, 2], [1, 3]]
+    assert all(not mask.any() for mask in references[0].inner["loss_masks"])
+    assert all(mask.any() for mask in references[1].inner["loss_masks"])
+    assert all(reference.inner["global_batch_sizes"] == [4] for reference in references)

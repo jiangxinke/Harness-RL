@@ -29,7 +29,7 @@ import queue
 import threading
 import time
 
-from slime.rollout.sglang_rollout import GenerateState, generate_and_rm_group
+from slime.rollout.sglang_rollout import GenerateState, _is_finished, generate_and_rm_group
 from slime.rollout.base_types import iter_samples
 from slime.utils.async_utils import run
 from slime.utils.http_utils import get_rollout_num_engines
@@ -231,11 +231,14 @@ class AsyncRolloutWorker:
                 samples = list(iter_samples(result))
                 if not samples:
                     raise ValueError("Generation returned an empty segmented group")
-                if any(s.status in (Sample.Status.ABORTED, Sample.Status.PENDING) for s in samples):
+                unfinished = [
+                    s for s in samples if not _is_finished(s) and s.status in (Sample.Status.ABORTED, Sample.Status.PENDING)
+                ]
+                if unfinished:
                     # Tokens cannot reconstruct a closed sandbox or undo tools.
                     if any(isinstance(sample, list) for sample in result):
                         raise RuntimeError("Segmented Harness output needs a live-session resume contract")
-                    for sample in result:
+                    for sample in unfinished:
                         path = getattr(sample, "generate_function_path", None) or getattr(
                             self.args, "custom_generate_function_path", None
                         )
