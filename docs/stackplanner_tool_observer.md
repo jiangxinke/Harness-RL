@@ -18,13 +18,18 @@ export SP_TRAINING_TOOL_OBSERVATION_DIR=/private/new-run/tool-observations
 ```
 
 The native integration points are
-[DR2SPExecutorProvider.observe_step](../StackPlanner2.0/backend/packages/harness/deerflow/sp/runtime.py),
-[SubagentExecutor](../StackPlanner2.0/backend/packages/harness/deerflow/subagents/executor.py)
-and [step capture](../StackPlanner2.0/backend/packages/harness/deerflow/subagents/step_events.py).
+[DR2SPExecutorProvider.observe_step](../StackPlanner2-DCCv2/backend/packages/harness/deerflow/sp/runtime.py),
+[SubagentExecutor](../StackPlanner2-DCCv2/backend/packages/harness/deerflow/subagents/executor.py)
+and [step capture](../StackPlanner2-DCCv2/backend/packages/harness/deerflow/subagents/step_events.py).
 Consume the raw custom event before any compact UI conversion: that conversion
 discards call IDs and status information needed for pairing. The native JSONL
 RunEventStore and tracing backends are separate interfaces; enabling them does
 not connect this helper to the training entry.
+
+This opt-in is connected to `slime_plugins.stackplanner.generate.generate`.
+The separate `benchmark_training.generate` route keeps its existing native
+stream and structural traces; enabling this variable does not add tool snapshots
+to that benchmark route.
 
 Each snapshot contains only episode/task/call SHA-256 hashes, allowed tool names,
 accepted native status, structured exit code and counts. Requests and results
