@@ -116,9 +116,11 @@ def artifact(name):
     leaf = Path(name).name.lower()
     return bool(parts and (parts[0] in ARTIFACT_ROOTS or ARTIFACT_PARTS.intersection(parts)
                           or Path(name).suffix.lower() in ARTIFACT_SUFFIXES
+                          or (leaf.startswith(".env.") and leaf not in {".env.example", ".env.sample", ".env.template"})
                           or leaf.startswith("events.out.tfevents.") or leaf in {
                               ".env", ".env.local", "credentials.json", "ray-auth-token", "launcher.exit",
-                              "driver.exit", "replication-receipt.json"}))
+                              "driver.exit", "replication-receipt.json", "resolved_config.yaml",
+                              "environment.json", "command.txt", "completion_audit.json"}))
 
 
 def inspect_lines(name, lines, terms, findings, reviews, used_reviews):

@@ -31,7 +31,7 @@ python train_harness.py --harness-trainer async --harness-print-command -- \
 ```
 
 `--harness-trainer sync` selects `slime/train.py` and is the default. `async` selects the existing
-`slime/train_async.py` driver. `--harness-print-command` prints a shell-quoted native command and exits;
+`slime/train_async.py` driver. `--harness-print-command` shows the trainer and option names, then exits.
 `--harness-preflight` checks whether a short list of native dependency modules can be discovered,
 reports each missing module, and exits nonzero if any are missing. Neither option starts a trainer.
 They may be combined to print the command and perform the check.
@@ -51,7 +51,8 @@ On dispatch, the wrapper replaces its process with the current Python interprete
 selected native script. It preserves the working directory and environment, prepending only this
 checkout's `slime` directory to `PYTHONPATH`. Existing `PYTHONPATH`, `RAY_ADDRESS`, NCCL settings,
 and custom-hook environment variables remain available. It does not add a DeerFlow path. The preview
-includes the same `PYTHONPATH` prefix so its printed command can be reused directly.
+omits the local interpreter, checkout path, and environment. It masks argument values,
+including custom hook parameters. Use the original arguments to launch training.
 
 For an existing Ray cluster, its daemons may predate the job's environment.
 The native actor helper forwards runtime paths and existing `SP_*` settings.

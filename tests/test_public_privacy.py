@@ -144,7 +144,9 @@ def test_public_links_generic_networking_topology_and_placeholders_are_allowed(r
 
 
 @pytest.mark.parametrize("name", ["runs/example.json", "driver.log", "checkpoint.pt", "launcher.pid",
-                                      "events.out.tfevents.synthetic", ".deer-flow/session.json", ".env"])
+                                      "events.out.tfevents.synthetic", ".deer-flow/session.json", ".env",
+                                      "custom/.env.production", "custom/resolved_config.yaml",
+                                      "custom/environment.json", "custom/command.txt", "custom/metrics/completion_audit.json"])
 def test_private_runtime_artifact_names_are_rejected_without_reading_payload(repo, name):
     track(repo, name, "synthetic artifact\n")
     result = run(repo)
@@ -452,3 +454,11 @@ def test_default_current_tree_does_not_scan_deleted_artifact(repo):
     path.unlink()
     result = run(repo)
     assert result.returncode == 0 and result.stdout == result.stderr == ""
+
+
+@pytest.mark.parametrize("name", [".env.example", ".env.template", ".env.sample"])
+def test_template_files_still_receive_content_checks(repo, name):
+    track(repo, name, 'api_key = "${TOKEN}"')
+    assert run(repo, "--staged").returncode == 0
+    track(repo, name, 'api_key = "' + "Q" * 24 + '"')
+    assert run(repo, "--staged").returncode == 1
