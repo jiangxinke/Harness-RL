@@ -61,18 +61,14 @@ contains the same early-prefetch/save sequence. The fix preserves the local trai
 existing actor-group save API and datasource consumer-snapshot design. It does not import upstream's
 entry-point removal, alternate trainer, or storage transport.
 
-## CPU evidence
+## CPU verification
 
-The initial 20-case suite ran before the production edits: **10 failed, 10 passed** in 2.69 seconds.
-Eight failures showed the cursor one prompt-group ahead of consumed plus saved-prefetched groups;
-one showed `force_sync=False` at a dataset checkpoint; one showed an empty training range requesting
-an unnecessary batch. The same 20 cases passed after the fix in 2.35 seconds.
-
-The extended suite passes **41 tests** in 2.63 seconds:
+Run the contract suite from the repository root with an environment containing
+its dependencies. Keep actual test results and timings in private records.
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=slime \
-  /tmp/sprl-1212-cpu/bin/python -m pytest -p no:cacheprovider -o addopts= -q --tb=short \
+  python -m pytest -p no:cacheprovider -o addopts= -q --tb=short \
   tests/test_async_checkpoint_cpu.py
 ```
 
@@ -94,18 +90,16 @@ Coverage includes:
 - The final rollout is trained once, the final model and datasource are saved once even when the save
   interval does not divide the run length, and resuming that final checkpoint consumes nothing further.
 
-The new tests also passed together with existing initial weight-export, partial-rollout state,
-and fully-async lifecycle regressions: **74 passed** in 6.05 seconds:
+Related regression coverage includes initial weight export, partial-rollout state,
+and fully-async lifecycle:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=slime \
-  /tmp/sprl-1212-cpu/bin/python -m pytest -p no:cacheprovider -o addopts= -q --tb=short \
+  python -m pytest -p no:cacheprovider -o addopts= -q --tb=short \
   tests/test_async_checkpoint_cpu.py tests/test_megatron_initial_weight_sync.py \
   slime/tests/test_partial_rollout_state.py slime/tests/test_fully_async_lifecycle.py
 ```
 
-Ruff 0.14.11 checks and formatting pass with line length 120 for both Python files;
-`git diff --check` passes. No inline comments were added.
 
 ## Scope of the guarantee
 

@@ -213,7 +213,7 @@ class TestChannelConnectionRepository:
 
         await repo.store_credentials(
             connection["id"],
-            access_token="xoxb-secret-access-token",
+            access_token="synthetic-access-token",
             refresh_token="secret-refresh-token",
             token_type="Bearer",
             expires_at=expires_at,
@@ -223,14 +223,14 @@ class TestChannelConnectionRepository:
         async with repo.session_factory() as session:
             row = (await session.execute(select(ChannelCredentialRow))).scalar_one()
             assert row.encrypted_access_token is not None
-            assert "xoxb-secret-access-token" not in row.encrypted_access_token
+            assert "synthetic-access-token" not in row.encrypted_access_token
             assert "secret-refresh-token" not in (row.encrypted_refresh_token or "")
             assert "B123" not in (row.encrypted_extra_json or "")
 
         credentials = await repo.get_credentials(connection["id"])
 
         assert credentials is not None
-        assert credentials["access_token"] == "xoxb-secret-access-token"
+        assert credentials["access_token"] == "synthetic-access-token"
         assert credentials["refresh_token"] == "secret-refresh-token"
         assert credentials["token_type"] == "Bearer"
         assert credentials["expires_at"] == expires_at
@@ -244,7 +244,7 @@ class TestChannelConnectionRepository:
             external_account_id="U-alice",
             workspace_id="T1",
         )
-        await repo.store_credentials(connection["id"], access_token="xoxb-secret-access-token")
+        await repo.store_credentials(connection["id"], access_token="synthetic-access-token")
         wrong_key_repo = ChannelConnectionRepository(
             repo.session_factory,
             cipher=ChannelCredentialCipher.from_key("wrong-encryption-key"),

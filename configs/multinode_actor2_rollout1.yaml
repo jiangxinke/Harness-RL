@@ -6,7 +6,7 @@
   "tokenizer": "models/Qwen2.5-3B-Instruct",
   "data_path": "data/asearcher_train.jsonl",
   "frozen_model": "Qwen2.5-3B-Instruct",
-  "frozen_base_url": "http://node-3:18002/v1",
+  "frozen_base_url": "http://RETRIEVER_HOST:18002/v1",
   "actor_model_name": "Qwen2.5-3B-Instruct",
   "extra_slime_args": [
     "--swiglu",
@@ -61,17 +61,17 @@
   "pipeline_parallel_size": 2,
   "context_parallel_size": 1,
   "actor_node_ips": [
-    "node-0",
-    "node-1"
+    "ACTOR_NODE_A",
+    "ACTOR_NODE_B"
   ],
   "rollout_num_nodes": 1,
   "rollout_gpus_per_node": 8,
   "rollout_tensor_parallel_size": 2,
   "rollout_node_ips": [
-    "node-2"
+    "ROLLOUT_NODE"
   ],
   "colocate": false,
-  "adapter_host": "node-2",
+  "adapter_host": "ROLLOUT_NODE",
   "sglang_router_host": "auto",
   "output_root": "/mnt/shared/harness-rl-outputs",
   "deer_flow_config_path": "configs/multinode_services.yaml"

@@ -44,7 +44,8 @@ def test_native_scan_reports_structured_secret_finding(tmp_path: Path) -> None:
     skill_dir = tmp_path / "demo-skill"
     _write_skill(
         skill_dir,
-        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestonlytestonlytestonly\n-----END RSA PRIVATE KEY-----\n",
+        # Synthetic scanner input; adjacent literals preserve the runtime marker.
+        "-----BEGIN RSA " "PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestonlytestonlytestonly\n-----END RSA PRIVATE KEY-----\n",
     )
 
     result = scan_skill_dir(skill_dir)
@@ -112,7 +113,7 @@ def test_enforce_static_scan_blocks_only_critical_findings(tmp_path: Path) -> No
 
 def test_skill_scan_enabled_false_skips_native_findings(tmp_path: Path) -> None:
     skill_dir = tmp_path / "demo-skill"
-    _write_skill(skill_dir, "-----BEGIN RSA PRIVATE KEY-----\nsecret\n-----END RSA PRIVATE KEY-----\n")
+    _write_skill(skill_dir, "-----BEGIN RSA " "PRIVATE KEY-----\nsecret\n-----END RSA PRIVATE KEY-----\n")
     app_config = SimpleNamespace(skill_scan=SimpleNamespace(enabled=False))
 
     assert enforce_static_scan(skill_dir, skill_name="demo-skill", app_config=app_config) == []

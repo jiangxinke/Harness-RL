@@ -4,7 +4,7 @@ The existing slime trainer and its data source own training and buffering.
 Harness-specific generation remains a `--custom-generate-function-path` hook;
 the scheduler does not inspect StackPlanner roles, tools, or topology.
 
-## First queue-correctness slice
+## Complete-group ownership
 
 - The standard `slime.rollout.sglang_rollout.generate_rollout` path retains
   surplus complete groups returned by the same completion poll in the existing

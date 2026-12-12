@@ -33,7 +33,7 @@ _SECRET_NAME_PATTERNS: tuple[str, ...] = (
 
 # Connection-string / credential-bearing variable names that carry no
 # KEY/SECRET/TOKEN/DSN substring but routinely embed a password (e.g.
-# ``postgresql://user:pw@host/db``). A blanket ``*URL*`` block is intentionally
+# ``postgresql://user:password@example.invalid/db``). A blanket ``*URL*`` block is intentionally
 # avoided — it would strip benign service URLs a skill may legitimately read.
 # A skill that genuinely needs one of these must declare it via required-secrets
 # (the caller then supplies it through context.secrets, and injection wins).

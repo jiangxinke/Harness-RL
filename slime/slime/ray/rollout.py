@@ -305,12 +305,12 @@ class RolloutServer:
 
     @property
     def engines(self):
-        """All node-0 engines across all groups (placeholder groups contribute nothing)."""
+        """Engines on each group's first node (placeholder groups contribute nothing)."""
         return [e for g in self.server_groups for e in g.engines]
 
     @property
     def all_engines(self):
-        """All engines (including non-node-0) across all groups."""
+        """All engines across all groups, including engines on other nodes."""
         return [e for g in self.server_groups for e in g.all_engines]
 
     @property
@@ -324,12 +324,12 @@ class RolloutServer:
 
     @property
     def engine_gpu_counts(self) -> list[int]:
-        """Per-engine GPU count for all node-0 engines, parallel to ``engines``."""
+        """GPU count for each group's first-node engines, parallel to ``engines``."""
         return [g.num_gpus_per_engine for g in self.server_groups for _ in g.engines]
 
     @property
     def engine_gpu_offsets(self) -> list[int]:
-        """Per-engine GPU offset for all node-0 engines, parallel to ``engines``.
+        """GPU offset for each group's first-node engines, parallel to ``engines``.
 
         Accounts for placeholder groups that occupy GPU slots without creating engines.
         """
@@ -542,7 +542,7 @@ class RolloutManager:
 
     @property
     def rollout_engines(self):
-        """All node-0 engines across all servers / models."""
+        """Engines on each group's first node across all servers / models."""
         return [e for srv in self.servers.values() for e in srv.engines]
 
     def get_updatable_engines_and_lock(self):

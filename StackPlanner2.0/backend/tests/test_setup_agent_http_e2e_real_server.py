@@ -70,7 +70,7 @@ def isolated_deer_flow_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     home = tmp_path / "deer-flow-home"
     home.mkdir()
     monkeypatch.setenv("DEER_FLOW_HOME", str(home))
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-key-not-used-because-llm-is-mocked")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic_98f4fbd8505af5d8ec7ac9df35e27d98")
     monkeypatch.setenv("OPENAI_API_BASE", "https://example.invalid")
 
     # Hermetic config: do not depend on whether the dev machine has a real

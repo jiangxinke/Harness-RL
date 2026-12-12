@@ -31,12 +31,12 @@ def test_load_claude_code_credential_from_direct_env(monkeypatch):
 
 def test_load_claude_code_credential_from_anthropic_auth_env(monkeypatch):
     _clear_claude_code_env(monkeypatch)
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sk-ant-oat01-anthropic-auth")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "synthetic-access-token")
 
     cred = load_claude_code_credential()
 
     assert cred is not None
-    assert cred.access_token == "sk-ant-oat01-anthropic-auth"
+    assert cred.access_token == "synthetic-access-token"
     assert cred.source == "claude-cli-env"
 
 

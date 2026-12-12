@@ -22,7 +22,7 @@ def config(**changes):
 
 
 def node(index, *, gpus=8, alive=True):
-    address = f"10.0.0.{index + 1}"
+    address = f"192.0.2.{index + 1}"
     return {
         "NodeID": f"{index:056x}",
         "NodeManagerAddress": address,
@@ -57,7 +57,7 @@ def test_actor_topology_and_independent_rollout_tp(tp, pp, cp, dp, ok):
         {"ray_address": ""},
         {"fully_async": True},
         {"rollout_gpus_per_node": 4},
-        {"actor_node_ips": ["10.0.0.1", "10.0.0.1"]},
+        {"actor_node_ips": ["192.0.2.1", "192.0.2.1"]},
         {"extra_slime_args": ["--rollout-num-gpus=100"]},
         {"extra_slime_args": ["--tensor_model_parallel_size", "8"]},
     ],
@@ -82,7 +82,7 @@ def test_command_passes_rollout_capacity_router_and_tokenizer():
         rollout_num_nodes=1,
         rollout_gpus_per_node=4,
         rollout_tensor_parallel_size=1,
-        sglang_router_host="10.0.0.4",
+        sglang_router_host="192.0.2.4",
         sglang_router_port=31000,
         tokenizer="models/tokenizer",
     )
@@ -93,7 +93,7 @@ def test_command_passes_rollout_capacity_router_and_tokenizer():
         "--rollout-num-gpus": "4",
         "--num-gpus-per-node": "4",
         "--rollout-num-gpus-per-engine": "1",
-        "--sglang-router-ip": "10.0.0.4",
+        "--sglang-router-ip": "192.0.2.4",
         "--sglang-router-port": "31000",
         "--tokenizer-model": str(ROOT / "models/tokenizer"),
     }.items():
@@ -118,7 +118,7 @@ def test_default_single_node_uses_native_trainer_without_live_checks(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "changes", [{"cluster_preflight": True}, {"num_nodes": 2}, {"colocate": False}, {"actor_node_ips": ["10.0.0.1"]}]
+    "changes", [{"cluster_preflight": True}, {"num_nodes": 2}, {"colocate": False}, {"actor_node_ips": ["192.0.2.1"]}]
 )
 def test_cluster_or_explicitly_checked_launch_retains_wrapper(changes):
     command = cli.build_slime_command(config(**changes))
@@ -126,11 +126,11 @@ def test_cluster_or_explicitly_checked_launch_retains_wrapper(changes):
 
 
 def test_ray_address_environment_and_cli_precedence(monkeypatch):
-    monkeypatch.setenv("RAY_ADDRESS", "10.0.0.1:6379")
+    monkeypatch.setenv("RAY_ADDRESS", "192.0.2.1:6379")
     resolved, _, _ = cli.resolve_config(["--run-id", "reuse"])
-    assert resolved.ray_address == "10.0.0.1:6379"
-    resolved, _, _ = cli.resolve_config(["--run-id", "reuse", "--ray-address", "10.0.0.2:6379"])
-    assert resolved.ray_address == "10.0.0.2:6379"
+    assert resolved.ray_address == "192.0.2.1:6379"
+    resolved, _, _ = cli.resolve_config(["--run-id", "reuse", "--ray-address", "192.0.2.2:6379"])
+    assert resolved.ray_address == "192.0.2.2:6379"
 
 
 def test_distinct_nodes_required_and_requested_order_preserved():
@@ -138,8 +138,8 @@ def test_distinct_nodes_required_and_requested_order_preserved():
         num_nodes=2,
         data_parallel_size=16,
         colocate=False,
-        actor_node_ips=["10.0.0.2", "10.0.0.1"],
-        rollout_node_ips=["10.0.0.3"],
+        actor_node_ips=["192.0.2.2", "192.0.2.1"],
+        rollout_node_ips=["192.0.2.3"],
     )
     layout = cli._select_cluster_nodes(cfg, [node(0), node(1), node(2), node(3)])
     assert [item["NodeID"] for item in layout["actor"]] == [node(1)["NodeID"], node(0)["NodeID"]]
@@ -151,18 +151,18 @@ def test_distinct_nodes_required_and_requested_order_preserved():
 
 
 def test_auto_selection_respects_reserved_rollout_node():
-    layout = cli._select_cluster_nodes(config(colocate=False, rollout_node_ips=["10.0.0.1"]), [node(0), node(1)])
+    layout = cli._select_cluster_nodes(config(colocate=False, rollout_node_ips=["192.0.2.1"]), [node(0), node(1)])
     assert layout["actor"][0]["NodeID"] == node(1)["NodeID"]
     assert layout["rollout"][0]["NodeID"] == node(0)["NodeID"]
 
 
 def test_remote_adapter_and_service_loopback_fail_closed(monkeypatch):
-    monkeypatch.setattr(cli, "_search_r1_identity", lambda _: {"endpoint": "http://10.0.0.4:8000"})
+    monkeypatch.setattr(cli, "_search_r1_identity", lambda _: {"endpoint": "http://192.0.2.4:8000"})
     cfg = config(
-        num_nodes=2, data_parallel_size=16, sglang_router_host="auto", frozen_base_url="http://10.0.0.4:18002/v1"
+        num_nodes=2, data_parallel_size=16, sglang_router_host="auto", frozen_base_url="http://192.0.2.4:18002/v1"
     )
     assert not cli._endpoint_check(cfg).ok
-    cfg.adapter_host = "10.0.0.3"
+    cfg.adapter_host = "192.0.2.3"
     assert cli._endpoint_check(cfg).ok
     cfg.frozen_base_url = "http://127.0.0.1:18002/v1"
     assert not cli._endpoint_check(cfg).ok
@@ -322,9 +322,9 @@ def test_native_placement_is_constrained_by_role_and_node(monkeypatch):
     monkeypatch.setattr(ray, "get", lambda refs, **_: refs)
     monkeypatch.setattr(ray, "kill", lambda _: None)
     locations = (
-        [("10.0.0.2", 7 - i) for i in range(8)]
-        + [("10.0.0.1", i) for i in range(8)]
-        + [("10.0.0.3", i) for i in range(8)]
+        [("192.0.2.2", 7 - i) for i in range(8)]
+        + [("192.0.2.1", i) for i in range(8)]
+        + [("192.0.2.3", i) for i in range(8)]
     )
 
     class Info:
@@ -342,9 +342,9 @@ def test_native_placement_is_constrained_by_role_and_node(monkeypatch):
     assert result is pg
     assert indices[:8] == list(reversed(range(8)))
     assert gpu_ids[:8] == list(range(8))
-    assert all("node:10.0.0.2" in bundle for bundle in captured[:8])
-    assert all("node:10.0.0.1" in bundle for bundle in captured[8:16])
-    assert all("node:10.0.0.3" in bundle for bundle in captured[16:])
+    assert all("node:192.0.2.2" in bundle for bundle in captured[:8])
+    assert all("node:192.0.2.1" in bundle for bundle in captured[8:16])
+    assert all("node:192.0.2.3" in bundle for bundle in captured[16:])
 
 
 def trainer_args(cfg):
@@ -403,10 +403,10 @@ def test_launcher_runs_preflight_and_native_parser_before_training(monkeypatch, 
 @pytest.mark.parametrize(
     "mode,address,status,expected",
     [
-        ("reuse", "10.0.0.1:6379", 0, 0),
-        ("auto", "10.0.0.1:6379", 1, 1),
+        ("reuse", "192.0.2.1:6379", 0, 0),
+        ("auto", "192.0.2.1:6379", 1, 1),
         ("reuse", "", 1, 2),
-        ("worker", "10.0.0.1:6379", 0, 0),
+        ("worker", "192.0.2.1:6379", 0, 0),
     ],
 )
 def test_ray_script_reuses_address_without_starting_head(tmp_path, mode, address, status, expected):
@@ -425,7 +425,7 @@ def test_ray_script_reuses_address_without_starting_head(tmp_path, mode, address
         "SP_RAY_MODE": mode,
         "SP_RAY_ADDRESS": address,
         "RAY_ADDRESS": "",
-        "SP_RAY_NODE_IP": "10.0.0.2",
+        "SP_RAY_NODE_IP": "192.0.2.2",
         "SP_RAY_NUM_GPUS": "8",
         "SP_RAY_STATE_ROOT": str(tmp_path / "state"),
         "FAKE_RAY_LOG": str(log),
@@ -439,8 +439,8 @@ def test_ray_script_reuses_address_without_starting_head(tmp_path, mode, address
     assert "--head" not in calls
     assert "stop" not in calls
     if mode == "worker":
-        assert "start --node-ip-address 10.0.0.2" in calls
-        assert "--address 10.0.0.1:6379" in calls
+        assert "start --node-ip-address 192.0.2.2" in calls
+        assert "--address 192.0.2.1:6379" in calls
     else:
         assert "start" not in calls
 
@@ -452,5 +452,5 @@ def test_shipped_single_and_multinode_configs():
     assert multi.num_nodes == 2 and not multi.colocate
     assert multi.effective_rollout_nodes == 1
     assert cli._topology_check(single).ok and cli._topology_check(multi).ok
-    assert dataclasses.asdict(multi)["rollout_node_ips"] == ["node-2"]
-    assert cli._search_r1_identity(multi)["endpoint"] == "http://node-3:8000"
+    assert dataclasses.asdict(multi)["rollout_node_ips"] == ["ROLLOUT_NODE"]
+    assert cli._search_r1_identity(multi)["endpoint"] == "http://RETRIEVER_HOST:8000"

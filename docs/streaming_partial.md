@@ -36,7 +36,7 @@ The semantic source is [THUDM/slime PR #2272](https://github.com/THUDM/slime/pul
 head `4d39b5a606a410c80dd74475a2467b9a94a137fa`, merged as
 `4c1ab40203952b3dcc8582b653f3a83f2c6e8128`. The streaming generator and accumulator
 were also inspected at [main `8ec3d9e`](https://github.com/THUDM/slime/tree/8ec3d9edd9d19ac08e989770dad502f9e3d4db89).
-The accumulator is kept inside the streaming module to respect file ownership.
+The accumulator remains inside the streaming module.
 Local adaptations add atomic sample updates, cumulative prefix validation,
 version retention, and top-p placeholders across resumed calls.
 
@@ -44,7 +44,7 @@ CPU verification uses real HTTPX SSE decoding with `MockTransport` and fragmente
 fake byte streams. No server, tokenizer download, or GPU is needed:
 
 ```bash
-PYTHONPATH=slime CUDA_VISIBLE_DEVICES='' /tmp/sprl-1212-cpu/bin/python -m pytest -q -o addopts='' -p no:cacheprovider slime/tests/test_streaming_partial_cpu.py
+PYTHONPATH=slime CUDA_VISIBLE_DEVICES='' python -m pytest -q -o addopts='' -p no:cacheprovider slime/tests/test_streaming_partial_cpu.py
 ```
 
 This bounded port retains snapshot rebuilding per accepted chunk. It does not
