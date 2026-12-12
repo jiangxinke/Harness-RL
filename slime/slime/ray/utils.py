@@ -1,5 +1,6 @@
 # Adapted from https://github.com/OpenRLHF/OpenRLHF/blob/10c733694ed9fbb78a0a2ff6a05efc7401584d46/openrlhf/trainer/ray/utils.py#L1
 import os
+import re
 
 import ray
 import torch
@@ -50,8 +51,17 @@ RAY_INHERITED_ENV_VARS = (
 
 
 def add_default_ray_env_vars(env_vars: dict[str, str] | None = None) -> dict[str, str]:
+    """Copy runtime paths and names selected by SLIME_RAY_INHERITED_ENV_VARS."""
     inherited = {name: value for name in RAY_INHERITED_ENV_VARS if (value := os.environ.get(name))}
     inherited.update((name, value) for name, value in os.environ.items() if name.startswith("SP_") and value)
+    selector_name = "SLIME_RAY_INHERITED_ENV_VARS"
+    selector = (env_vars or {}).get(selector_name, os.environ.get(selector_name, ""))
+    if selector:
+        names = [name.strip() for name in selector.split(",")]
+        if any(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None for name in names):
+            raise ValueError(f"{selector_name} must contain comma-separated valid shell environment variable names")
+        inherited.update((name, value) for name in names if (value := os.environ.get(name)))
+        inherited[selector_name] = selector
     return RAY_DEFAULT_ENV_VARS | inherited | (env_vars or {})
 
 
