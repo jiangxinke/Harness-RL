@@ -5,7 +5,7 @@ import json
 import logging
 import uuid
 from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from typing import Any
 
@@ -13,7 +13,7 @@ import numpy as np
 from tqdm import tqdm
 
 from slime.backends.sglang_utils.server_control import abort_servers_until_idle
-from slime.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput
+from slime.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, iter_samples
 from slime.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter, should_drop_dynamic_filter_output
 from slime.rollout.sample_hooks import apply_rollout_sample_hooks
 from slime.utils.async_utils import run
@@ -32,11 +32,30 @@ from slime.utils.types import Sample
 
 from .rm_hub import async_rm, batched_async_rm
 
-__all__ = ["generate_rollout", "get_model_url"]
+__all__ = ["generate_rollout", "get_model_url", "supports_sample_resumption"]
 
 logger = logging.getLogger(__name__)
 
 _PROCESSOR_PROMPT_KEYS = {"input_ids", "attention_mask"}
+_REQUEST_ABORT = object()
+
+
+def supports_sample_resumption(generate_func: Callable) -> bool:
+    """Whether a generator explicitly accepts a retained flat Sample.
+
+    ``resume_mode`` must be ``token_prefix`` or ``turn_boundary``. This is
+    independent of ``abort_mode``: cancellation does not authorize restarting
+    a custom episode or replaying its tools. Segmented results cannot restore
+    a live episode through this per-sample interface.
+    """
+    return getattr(generate_func, "resume_mode", None) in ("token_prefix", "turn_boundary")
+
+
+def _is_finished(samples) -> bool:
+    leaves = list(iter_samples(samples))
+    return bool(leaves) and all(
+        sample.status in (Sample.Status.COMPLETED, Sample.Status.TRUNCATED) for sample in leaves
+    )
 
 
 def _prepare_prompt_ids(sample: Sample, tokenizer, processor: Any) -> list[int]:
@@ -132,6 +151,8 @@ class GenerateState(metaclass=SingletonMeta):
         self.remaining_batch_size = 0
         self.pendings = set()
         self.aborted = False
+        self.cancellable_tasks = set()
+        self.active_server_generations = 0
 
     def submit_generate_tasks(self, samples: list[list[Sample]]) -> None:
         for group in samples:
@@ -222,6 +243,47 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
     return sample
 
 
+generate.resume_mode = "token_prefix"
+
+
+async def _run_request_abortable_generate(
+    state: GenerateState,
+    sample: Sample,
+    generate_call: Awaitable[Sample | list[Sample]],
+) -> Sample | list[Sample]:
+    """Consume only cancellation deliberately issued by this rollout's abort.
+
+    The dispatch contract is from THUDM/slime PR #2272. Generators own any
+    worker cleanup by request ID, as in PR #2340; this wrapper never falls
+    back to a server-wide abort for a request-abortable generation.
+    """
+    task = asyncio.current_task()
+    assert task is not None
+    state.cancellable_tasks.add(task)
+    try:
+        return await generate_call
+    except asyncio.CancelledError as error:
+        if error.args != (_REQUEST_ABORT,) or getattr(task, "cancelling", lambda: 1)() != 1:
+            raise
+        if hasattr(task, "uncancel"):
+            task.uncancel()
+        sample.status = Sample.Status.ABORTED
+        return sample
+    finally:
+        state.cancellable_tasks.discard(task)
+
+
+async def _run_server_abort_generate(
+    state: GenerateState,
+    generate_call: Awaitable[Sample | list[Sample]],
+) -> Sample | list[Sample]:
+    state.active_server_generations = getattr(state, "active_server_generations", 0) + 1
+    try:
+        return await generate_call
+    finally:
+        state.active_server_generations -= 1
+
+
 @trace_function("generate_and_rm", target="sample")
 async def generate_and_rm(
     args: Namespace,
@@ -229,16 +291,29 @@ async def generate_and_rm(
     sampling_params: dict[str, Any],
     evaluation: bool = False,
 ) -> Sample | list[Sample]:
-    # mask previous off-policy generation for partial rollout
+    if _is_finished(sample):
+        for leaf in iter_samples(sample):
+            assert leaf.response is not None
+            if not args.group_rm:
+                assert leaf.reward is not None
+        return sample
+    if isinstance(sample, list):
+        raise RuntimeError("Segmented generation results cannot restart an interrupted episode from its inputs.")
+
+    custom_func_path = sample.generate_function_path or args.custom_generate_function_path
+    generate_func = load_function(custom_func_path) if custom_func_path is not None else generate
+    if (
+        sample.status == Sample.Status.ABORTED
+        or sample.response_length > 0
+        or getattr(sample, "_generation_started", False)
+    ) and not supports_sample_resumption(generate_func):
+        raise RuntimeError(
+            "Interrupted custom generation requires explicit resume_mode='token_prefix' or 'turn_boundary'; "
+            "cannot restart an episode or replay tools."
+        )
+
     if args.partial_rollout and args.mask_offpolicy_in_partial_rollout and sample.response_length > 0:
         sample.loss_mask = [0] * sample.response_length
-
-    # For samples with existing response, check if they're complete
-    if sample.status == Sample.Status.COMPLETED or sample.status == Sample.Status.TRUNCATED:
-        assert sample.response is not None
-        if not args.group_rm:
-            assert sample.reward is not None
-        return sample
 
     state = GenerateState(args)
 
@@ -249,20 +324,25 @@ async def generate_and_rm(
             return sample
 
         with state.dp_rank_context() as _:
-            # Check sample.generate_function_path for per-sample custom_generate_function_path (e.g., from eval dataset config)
-            custom_func_path = getattr(sample, "generate_function_path", None) or args.custom_generate_function_path
-
-            if custom_func_path is not None:
-                custom_generate_func = load_function(custom_func_path)
-                # if signature has evaluation, pass evaluation
-                if "evaluation" in inspect.signature(custom_generate_func).parameters:
-                    sample = await custom_generate_func(args, sample, sampling_params, evaluation=evaluation)
-                else:
-                    sample = await custom_generate_func(args, sample, sampling_params)
+            sample._generation_started = True
+            if custom_func_path is not None and "evaluation" in inspect.signature(generate_func).parameters:
+                generate_call = generate_func(args, sample, sampling_params, evaluation=evaluation)
             else:
-                sample = await generate(args, sample, sampling_params)
+                generate_call = generate_func(args, sample, sampling_params)
+
+            if getattr(generate_func, "abort_mode", None) == "request":
+                sample = await _run_request_abortable_generate(state, sample, generate_call)
+            else:
+                sample = await _run_server_abort_generate(state, generate_call)
 
     sample = await apply_rollout_sample_hooks(args, sample, evaluation=evaluation)
+    for leaf in iter_samples(sample):
+        leaf._generation_started = True
+        if leaf.generate_function_path is None:
+            leaf.generate_function_path = custom_func_path
+
+    if not _is_finished(sample):
+        return sample
 
     # for the rm that need the whole group, we will not do the rm here
     if args.group_rm:
@@ -270,18 +350,13 @@ async def generate_and_rm(
 
     if isinstance(sample, list):
         samples = sample
-        if any(sample.status == Sample.Status.ABORTED for sample in samples):
-            return samples
-
-        samples_need_reward = [sample for sample in samples if sample.reward is None]
+        samples_need_reward = [leaf for leaf in iter_samples(samples) if leaf.reward is None]
         with trace_span(samples_need_reward, "reward_model"):
             rewards = await batched_async_rm(args, samples_need_reward)
         for sample, reward in zip(samples_need_reward, rewards, strict=False):
             sample.reward = reward
         return samples
     else:
-        if sample.status == Sample.Status.ABORTED:
-            return sample
         # Some custom generate paths may have already filled the reward.
         if sample.reward is None:
             with trace_span(sample, "reward_model"):
@@ -312,6 +387,12 @@ async def generate_and_rm_group(
 
     # Generate a unique session_id for each sample in the group
     for sample in group:
+        if isinstance(sample, list):
+            if not _is_finished(sample):
+                raise RuntimeError(
+                    "Segmented generation results cannot restart an interrupted episode from its inputs."
+                )
+            continue
         if sample.session_id is None:
             sample.session_id = str(uuid.uuid4())
 
@@ -326,11 +407,15 @@ async def generate_and_rm_group(
     group = await asyncio.gather(*tasks)
 
     # for the rm that need the whole group, we will do the rm here
-    if not state.aborted and args.group_rm:
-        with trace_span(group, "group_reward_model"):
-            rewards = await batched_async_rm(args, group)
-        for sample, reward in zip(group, rewards, strict=False):
-            sample.reward = reward
+    if not state.aborted and args.group_rm and _is_finished(group):
+        leaves = list(iter_samples(group))
+        if all(sample.reward is not None for sample in leaves):
+            return group
+        with trace_span(leaves, "group_reward_model"):
+            rewards = await batched_async_rm(args, leaves)
+        for sample, reward in zip(leaves, rewards, strict=False):
+            if sample.reward is None:
+                sample.reward = reward
 
     return group
 
@@ -342,30 +427,51 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
     assert not state.aborted
     state.aborted = True
 
-    response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/workers")
-    urls = [worker["url"] for worker in response["workers"]]
+    cancellable_tasks = list(getattr(state, "cancellable_tasks", ()))
+    for task in cancellable_tasks:
+        if not getattr(task, "cancelling", lambda: 0)():
+            task.cancel(_REQUEST_ABORT)
 
-    await abort_servers_until_idle(urls)
+    if getattr(state, "active_server_generations", 0):
+        response = await get(f"http://{args.sglang_router_ip}:{args.sglang_router_port}/workers")
+        urls = [worker["url"] for worker in response["workers"]]
+        await abort_servers_until_idle(urls)
+
+    await asyncio.gather(*cancellable_tasks, return_exceptions=True)
 
     # make sure all the pending tasks are finished
     count = 0
     while state.pendings:
         done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
 
-        if not args.partial_rollout:
-            continue
-
-        # for partial rollout, collect the partial samples into the data buffer
         for task in done:
             group = task.result()
-            for sample in group:
+            if _is_finished(group):
+                aborted_samples.append(group)
+                count += len(list(iter_samples(group)))
+                continue
+            if not args.partial_rollout:
+                continue
+            leaves = list(iter_samples(group))
+            unfinished = [
+                sample for sample in leaves if sample.status in (Sample.Status.PENDING, Sample.Status.ABORTED)
+            ]
+            if not unfinished:
+                raise RuntimeError("Abort drain returned samples without a supported terminal or resumable status.")
+            if any(isinstance(sample, list) for sample in group):
+                raise RuntimeError("Segmented interrupted output requires a live episode; cannot buffer a tool replay.")
+            for sample in unfinished:
+                path = sample.generate_function_path or args.custom_generate_function_path
+                generate_func = load_function(path) if path is not None else generate
+                if not supports_sample_resumption(generate_func):
+                    raise RuntimeError("Buffering interrupted custom generation requires an explicit resume_mode.")
+            for sample in leaves:
                 if sample.response and "start_rollout_id" not in sample.metadata:
                     sample.metadata["start_rollout_id"] = rollout_id
             aborted_samples.append(group)
-            count += len(group)
+            count += len(leaves)
 
-    if args.partial_rollout:
-        logger.info(f"Collected {count} partial samples into the data buffer")
+    logger.info("Retained %d samples from abort drain", count)
 
     return aborted_samples
 
@@ -383,7 +489,7 @@ async def generate_rollout_async(
     Returns:
         tuple[RolloutFnTrainOutput, list[list[Sample]]]:
             - data: a list of groups of samples generated by the rollout, length equals `rollout_batch_size`
-            - aborted_samples: any partial groups collected during abort when partial_rollout is enabled
+            - aborted_samples: completed surplus plus safe partial groups retained during abort
     """
     assert args.rollout_global_dataset
 
@@ -414,6 +520,9 @@ async def generate_rollout_async(
         done, state.pendings = await asyncio.wait(state.pendings, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             group: list[Sample] = task.result()
+
+            if not _is_finished(group):
+                raise RuntimeError("Rollout returned unfinished samples; a resumable consumer must retain them.")
 
             if do_print:
                 sample = group[0][0] if isinstance(group[0], list) else group[0]

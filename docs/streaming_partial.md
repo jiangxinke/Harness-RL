@@ -24,10 +24,13 @@ versions are recorded once per call, including canceled calls; a version change
 within a request is rejected. Unreceived versions cannot be inferred.
 
 The generator declares `abort_mode = "request"` and closes only its own HTTP
-stream on cancellation. Rollout-wide request cancellation additionally requires
-the request-abort dispatcher from upstream in `sglang_rollout.py`. Setting the
-attribute alone cannot change an older outer loop's server-wide abort behavior.
-That dispatcher and buffer lifecycle are outside this module's implementation.
+stream on cancellation. The outer `sglang_rollout.py` now dispatches this contract
+and distinguishes intentional rollout cancellation from external cancellation.
+Legacy server cancellation applies only while a server-mode generator is active.
+The separate `resume_mode = "token_prefix"` declaration accepts retained flat
+Samples; cancellation alone never authorizes replaying a custom tool episode.
+Completed groups arriving during abort remain buffered even when partial rollout
+is disabled; a safe zero-token continuation retains its prompt and group identity.
 
 The semantic source is [THUDM/slime PR #2272](https://github.com/THUDM/slime/pull/2272),
 head `4d39b5a606a410c80dd74475a2467b9a94a137fa`, merged as
