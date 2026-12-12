@@ -294,7 +294,9 @@ def test_sglang_response_rejects_invalid_or_inconsistent_completion_count(comple
 
 @pytest.mark.parametrize("include_ids,include_count", [(False, False), (False, True), (True, False), (True, True)])
 def test_sglang_response_keeps_legacy_optional_field_compatibility(include_ids, include_count):
-    data = {"meta_info": {"output_token_logprobs": [[-0.1, 101], [-0.2, 102]]}}
+    # Independent IDs/counts remain optional; a completed native request must
+    # still report its terminal state before its tokens can train the actor.
+    data = {"meta_info": {"output_token_logprobs": [[-0.1, 101], [-0.2, 102]], "finish_reason": {"type": "stop"}}}
     if include_ids:
         data["output_ids"] = [101, 102]
     if include_count:
@@ -326,7 +328,7 @@ def test_sglang_response_preserves_eos_and_stop_ids_without_retokenizing_text(fi
 def test_sglang_response_accepts_consistent_empty_output():
     turn = _turn_from_sglang_response(
         [1, 2],
-        {"output_ids": [], "meta_info": {"completion_tokens": 0, "output_token_logprobs": []}},
+        {"output_ids": [], "meta_info": {"completion_tokens": 0, "output_token_logprobs": [], "finish_reason": {"type": "stop"}}},
     )
     assert turn.output_ids == [] and turn.output_log_probs == []
 
@@ -355,7 +357,8 @@ def test_openai_rejects_inconsistent_upstream_ids_before_recording_a_trajectory(
                     json={"model": "m", "messages": [{"role": "user", "content": "public synthetic input"}]},
                 )
                 assert response.status == 500
-            assert await _drain(adapter, "sid-corrupt") == []
+            with pytest.raises(RuntimeError, match="interrupted"):
+                await _drain(adapter, "sid-corrupt")
 
     asyncio.run(run_case())
 
@@ -472,11 +475,12 @@ def test_seed_defaults_never_post_the_invalid_seed_key_to_sglang(adapter_class, 
                     json={"model": "m", "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]},
                 )
                 assert response.status == (500 if conflicting else 200)
-            samples = await _drain(adapter, "sid-seed-defaults")
             if conflicting:
                 assert sglang.requests == []
-                assert samples == []
+                with pytest.raises(RuntimeError, match="interrupted"):
+                    await _drain(adapter, "sid-seed-defaults")
             else:
+                samples = await _drain(adapter, "sid-seed-defaults")
                 assert len(sglang.requests) == 1
                 params = sglang.requests[0]["sampling_params"]
                 assert "seed" not in params and params["sampling_seed"] == 42

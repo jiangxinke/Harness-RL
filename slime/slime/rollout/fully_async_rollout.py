@@ -47,8 +47,18 @@ logger = logging.getLogger("slime.rollout.fully_async")
 _worker_lock = threading.Lock()
 
 
+def _validate_continuous_placement(args) -> None:
+    if getattr(args, "colocate", False):
+        raise ValueError(
+            "Continuous rollout cannot use --colocate: live episodes can remain active on shared GPUs "
+            "when the trainer offloads overlapping rollout engines or starts training, before the weight-update drain. "
+            "Use separate resident rollout GPUs; non-colocated offload flags and --release-train remain supported."
+        )
+
+
 def _get_global_worker(args, data_buffer) -> AsyncRolloutWorker:
     """Keep the legacy helper name while ownership follows the data source."""
+    _validate_continuous_placement(args)
     with _worker_lock:
         if not hasattr(data_buffer, "consumers"):
             data_buffer.consumers = {}
@@ -71,6 +81,7 @@ class AsyncRolloutWorker:
     from ``data_buffer`` and runs :func:`generate_and_rm_group` on each."""
 
     def __init__(self, args, data_buffer, concurrency: int = 10):
+        _validate_continuous_placement(args)
         self.args = args
         self.data_buffer = data_buffer
         self.concurrency = max(1, concurrency // getattr(args, "n_samples_per_prompt", 1))

@@ -40,6 +40,11 @@ class TurnRecord:
     # supervision without decoding/re-tokenizing a completed trajectory.
     output_token_metadata: dict[str, list[Any]] = dataclasses.field(default_factory=dict)
     ill_formed: bool = False
+    weight_versions: list[str | int] = dataclasses.field(default_factory=list)
+
+    def validate_finish(self) -> None:
+        if self.finish_reason not in ("stop", "length", "tool_calls"):
+            raise ValueError(f"turn has incomplete or unsupported finish_reason {self.finish_reason!r}")
 
 
 # ===========================================================================
@@ -275,6 +280,17 @@ class _SampleBuilder:
         train_metadata = {
             key: list(values[start : len(tokens)]) for key, values in self.token_metadata.items()
         }
+        weight_versions = []
+        seen_calls = set()
+        for call_id, version, trained in zip(
+            train_metadata.get("generation_call_id", []),
+            train_metadata.get("weight_version", []),
+            loss_mask[start:],
+            strict=False,
+        ):
+            if trained and call_id is not None and version is not None and call_id not in seen_calls:
+                weight_versions.append(version)
+                seen_calls.add(call_id)
         md = dict(extra_metadata or {})
         return Sample(
             index=base_sample.index,
@@ -290,6 +306,7 @@ class _SampleBuilder:
             status=Sample.Status.COMPLETED,
             metadata=md,
             train_metadata=train_metadata or None,
+            weight_versions=weight_versions,
         )
 
 
@@ -321,6 +338,11 @@ class TrajectoryManager:
         response_message: dict[str, Any] | None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
+        try:
+            turn.validate_finish()
+        except ValueError:
+            self.drop_session(sid)
+            raise
         if not prompt_messages:
             logger.warning("record_turn(sid=%s): empty prompt_messages; skipping", sid)
             return

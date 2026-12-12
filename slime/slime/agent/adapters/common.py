@@ -162,6 +162,7 @@ class BaseAdapter:
         self.store: dict[str, Any] = {}
         self.inflight: dict[str, set[asyncio.Task]] = {}
         self.closed: set[str] = set()
+        self._failed_sessions: set[str] = set()
         self.app = web.Application(client_max_size=64 * 1024 * 1024)
 
         # one manager shared across all sids; per-sid trees live inside it.
@@ -275,6 +276,9 @@ class BaseAdapter:
         """
         await self.shutdown_session(sid, wait_timeout=wait_timeout)
         session = self.store.pop(sid, None)
+        if sid in self._failed_sessions:
+            self.manager.drop_session(sid)
+            raise RuntimeError(f"session {sid!r} was interrupted; refusing to export a completed trajectory")
         max_sample_tokens = int(getattr(session, "max_context_tokens", 0) or 0) if session is not None else 0
         samples = self.manager.get_trajectory(
             sid,
@@ -358,6 +362,7 @@ class BaseAdapter:
             prompt_ids = _render_token_ids(translated, tok, tools=tools_schema, add_generation_prompt=True, template_kwargs=template_kwargs)
 
             turn = await call_sglang_generate(prompt_ids, s, body, adapter=self, session_id=sid)
+            turn.validate_finish()
 
             # Preserve every sampled ID/logprob in the trajectory, while
             # hiding terminal EOS framing from the client-facing message.
@@ -388,7 +393,11 @@ class BaseAdapter:
                 for key, values in annotations.items():
                     if not isinstance(values, list) or len(values) != len(turn.output_ids):
                         raise ValueError(f"turn annotation {key!r} must contain exactly {len(turn.output_ids)} values")
-                turn = dataclasses.replace(turn, output_token_metadata=annotations)
+                    if key in ("generation_call_id", "weight_version", "generation_finish_reason") and (
+                        values != turn.output_token_metadata.get(key)
+                    ):
+                        raise ValueError(f"turn annotation {key!r} would overwrite captured generation provenance")
+                turn = dataclasses.replace(turn, output_token_metadata={**turn.output_token_metadata, **annotations})
             reply = self._build_reply(parsed, turn.finish_reason, translated, tools_schema)
             turn = dataclasses.replace(turn, ill_formed=parsed.ill_formed)
 
@@ -410,6 +419,8 @@ class BaseAdapter:
                 )
                 if isinstance(e, asyncio.CancelledError):
                     raise
+                self._failed_sessions.add(sid)
+                self.closed.add(sid)
                 return web.Response(status=499, text="client disconnected")
 
             self._run_debug_callback(
@@ -428,6 +439,10 @@ class BaseAdapter:
                 metadata={"sid": sid},
             )
             return response
+        except (Exception, asyncio.CancelledError):
+            self._failed_sessions.add(sid)
+            self.closed.add(sid)
+            raise
         finally:
             self.inflight.get(sid, set()).discard(task)
 
@@ -547,7 +562,7 @@ async def call_sglang_generate(
                 )
                 raise RuntimeError(f"sglang upstream {r.status}: {text[:400]}")
             data = await r.json(content_type=None)
-        turn = _turn_from_sglang_response(prompt_ids, data)
+        turn = _turn_from_sglang_response(prompt_ids, data, rid=rid)
     except (asyncio.CancelledError, aiohttp.ClientError, asyncio.TimeoutError) as e:
         # free the sglang slot eagerly on client cancel/timeout, else the
         # orphaned generation keeps occupying KV until its own length cap
@@ -562,7 +577,7 @@ async def call_sglang_generate(
     return turn
 
 
-def _turn_from_sglang_response(prompt_ids: list[int], data: Any) -> TurnRecord:
+def _turn_from_sglang_response(prompt_ids: list[int], data: Any, *, rid: str | None = None) -> TurnRecord:
     """Validate one ``/generate`` response before it enters a trajectory.
 
     The adapter requests exact rollout log probabilities.  Treat a missing or
@@ -621,15 +636,33 @@ def _turn_from_sglang_response(prompt_ids: list[int], data: Any) -> TurnRecord:
                 f"{completion_tokens} completion_tokens vs {len(output_ids)} output_token_logprobs"
             )
 
-    finish_reason = meta.get("finish_reason") or {}
+    finish_reason = meta.get("finish_reason")
     if not isinstance(finish_reason, dict):
         raise RuntimeError("sglang meta_info.finish_reason must be an object")
-    finish = finish_reason.get("type", "stop") or "stop"
+    finish = finish_reason.get("type")
+    if finish not in ("stop", "length"):
+        raise RuntimeError(f"sglang response has incomplete or unsupported finish_reason {finish!r}")
+    response_rid = meta.get("id")
+    if response_rid is not None:
+        if not isinstance(response_rid, str) or not response_rid:
+            raise RuntimeError("sglang response id must be a nonempty string")
+        if rid is not None and response_rid != rid:
+            raise RuntimeError("sglang response id differs from the requested rid")
+    call_id = rid if rid is not None else response_rid
+    version = meta.get("weight_version")
+    if version is not None and (isinstance(version, bool) or not isinstance(version, (str, int)) or version == ""):
+        raise RuntimeError("sglang weight_version must be a nonempty string or integer")
     return TurnRecord(
         prompt_ids=list(prompt_ids),
         output_ids=output_ids,
-        finish_reason=str(finish),
+        finish_reason=finish,
         output_log_probs=output_log_probs,
+        output_token_metadata={
+            "generation_call_id": [call_id] * len(output_ids),
+            "weight_version": [version] * len(output_ids),
+            "generation_finish_reason": [finish] * len(output_ids),
+        },
+        weight_versions=[version] if version is not None else [],
     )
 
 
