@@ -75,12 +75,14 @@ CLAUSE 固定 bundle 的原生 prepare 会验证 4025/501/500 的划分和源 me
 公共 `benchmark_training.generate(..., evaluation=True)` 仍先做 train-only reconstruction（`359`），
 并在 `360` 拒绝非 train，不能直接拿此 hook 做 held-out test rollout；应走独立原生推理/离线评分路径。
 
-审计基线发现的限制；本侧任务不修改既有源码，公共 sampling guard 由主控另行修复验收：
+审计基线发现的限制及后续修复：
 
 - `benchmark_training.generate:334` 丢弃 sampling_params，未经过 `generate.generate:336` 新加的
   effective top-p 拒绝逻辑；`config.py:321` 的检查只匹配原 generate 点路径，benchmark 点/冒号路径均绕过。
   LoRA 的重算（`train_lora.py:580`）只有全词表温度 softmax，不具备 nucleus replay。
-  真实训练应显式保持 actor top_p=1；此处记录修复前的缺口，不代替主控对新 guard 的回归结论。
+  主控已先在主分支提交共享 `sampling.validate_builtin_sampling`，再由 DCC benchmark 入口在
+  worker/tool 执行前复用；配置检查同时覆盖 benchmark 的点与冒号路径。训练拒绝有效 args 或
+  单次调用 top_p!=1，eval 保留原行为。独立 LoRA 尚未接入此修复，不能把公共 guard 视为覆盖它。
 - `benchmark_training.py:374` 仍用 HF 目录作 model_version，`agent/trajectory.py:28` 的 TurnRecord
   无逐调用 weight-version 字段。LoRA 在 `train_lora.py:234` 事后把 sample.metadata.model_version 改为 adapter 名，
   并记录 batch policy version；这是依赖自有屏障的 episode/batch 标识，不是逐模型调用的版本证明。

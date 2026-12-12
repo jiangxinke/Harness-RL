@@ -39,6 +39,7 @@ from .generate import (
 )
 from .model_factory import EpisodeModelFactory, make_openai_model_builder
 from .rewards import EpisodeOutcome, RewardResult
+from .sampling import validate_builtin_sampling
 
 if TYPE_CHECKING:
     from slime.utils.types import Sample
@@ -331,6 +332,7 @@ def native_scope(app, user_id, abort=None):
 
 async def generate(args, base_sample, sampling_params, evaluation=False) -> list[Sample]:
     """Return actor trajectories from one isolated native benchmark episode."""
+    validate_builtin_sampling(args, sampling_params, evaluation=evaluation)
     del sampling_params
     async with worker_gate():
         return await _generate_episode(args, base_sample, evaluation)

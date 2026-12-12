@@ -318,7 +318,10 @@ class TrainingConfig:
                 raise ValueError("eval_min_p must be in [0, 1]")
         if self.eval_top_k is not None and (isinstance(self.eval_top_k, bool) or not isinstance(self.eval_top_k, int) or (self.eval_top_k != -1 and self.eval_top_k < 1)):
             raise ValueError("eval_top_k must be -1 or a positive integer")
-        if (self.custom_generate_function == "slime_plugins.stackplanner.generate.generate"
+        if (self.custom_generate_function.replace(":", ".") in {
+                "slime_plugins.stackplanner.generate.generate",
+                "slime_plugins.stackplanner.benchmark_training.generate",
+            }
                 and not self.train_only and self.top_p != 1.0):
             raise ValueError(
                 "The built-in StackPlanner rollout currently requires top_p=1.0; "
