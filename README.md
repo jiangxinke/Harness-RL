@@ -55,6 +55,11 @@ DeepSeek 官网 API 用于独立评测，Qwen 本地权重用于训练。
 
 ## Repository layout
 
+Rollout queue correctness and the distinction between batch prefetch, continuous
+in-flight episodes, and token-prefix partial rollout are documented in
+[Partial rollout](docs/partial_rollout.md). Scheduling applies equally to custom
+Harnesses; an unfinished episode is not a rewarded training group.
+
 ```text
 .
 ├── StackPlanner2-DCCv2/              # Native SP; independent Git checkout

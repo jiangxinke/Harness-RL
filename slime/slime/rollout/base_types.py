@@ -4,6 +4,17 @@ from typing import Any
 from slime.utils.types import Sample
 
 
+def iter_samples(value):
+    """Walk plain or segmented Harness outputs without inventing lineage."""
+    if isinstance(value, Sample):
+        yield value
+    elif isinstance(value, list):
+        for child in value:
+            yield from iter_samples(child)
+    else:
+        raise TypeError(f"Expected a Sample or nested list, got {type(value).__name__}")
+
+
 @dataclass
 class RolloutFnTrainOutput:
     samples: list[list[Sample]]

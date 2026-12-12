@@ -29,14 +29,20 @@ def train(args):
         ray.get(rollout_manager.check_weights.remote(action="compare"))
 
     # async train loop.
-    rollout_data_next_future = rollout_manager.generate.remote(args.start_rollout_id)
+    rollout_data_next_future = None
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
+        save_checkpoint = release_train or should_run_periodic_action(
+            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
+        )
+        save_dataset = save_checkpoint and args.rollout_global_dataset
         # Sync the last generation
-        if rollout_data_next_future is not None:
-            rollout_data_curr_ref = ray.get(rollout_data_next_future)
+        if rollout_data_next_future is None:
+            rollout_data_next_future = rollout_manager.generate.remote(rollout_id)
+        rollout_data_curr_ref = ray.get(rollout_data_next_future)
+        rollout_data_next_future = None
 
         # Start the next rollout early.
-        if rollout_id + 1 < args.num_rollout:
+        if rollout_id + 1 < args.num_rollout and not save_dataset:
             rollout_data_next_future = rollout_manager.generate.remote(rollout_id + 1)
 
         if release_train:
@@ -52,10 +58,8 @@ def train(args):
         else:
             ray.get(actor_model.async_train(rollout_id, rollout_data_curr_ref))
 
-        if release_train or should_run_periodic_action(
-            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
-        ):
-            force_sync = release_train or rollout_id == args.num_rollout - 1
+        if save_checkpoint:
+            force_sync = release_train or save_dataset or rollout_id == args.num_rollout - 1
             if actor_trains:
                 actor_model.save_model(rollout_id, force_sync=force_sync)
             if args.use_critic:
@@ -65,8 +69,8 @@ def train(args):
 
         if release_train or (rollout_id + 1) % args.update_weights_interval == 0:
             # sync generate before update weights to prevent update weight in the middle of generation
-            rollout_data_curr_ref = ray.get(x) if (x := rollout_data_next_future) is not None else None
-            rollout_data_next_future = None
+            if rollout_data_next_future is not None:
+                ray.get(rollout_data_next_future)
             actor_model.update_weights()
 
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):

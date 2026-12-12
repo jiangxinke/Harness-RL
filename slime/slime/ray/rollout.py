@@ -517,6 +517,7 @@ class RolloutManager:
                 logger.warning(f"CI Fault Injection failed: {e}")
 
     def dispose(self):
+        self.data_source.close()
         for monitor in self._health_monitors:
             monitor.stop()
         logging_utils.finish_tracking(self.args)
