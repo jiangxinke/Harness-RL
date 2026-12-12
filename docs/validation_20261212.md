@@ -113,9 +113,10 @@ weights. Those are observed response labels, not globally comparable policy
 steps. Neither checkpoint paths nor rollout IDs repair that missing provenance.
 The subsequent [publication-state change](publication_state.md) persists actual
 allocator/completed-publication state in native checkpoints, with CPU regression
-coverage. The DCC run below verifies a real saved publication state; actual cold
-GPU continuation of that state remains a separate check. This change does not
-retroactively repair the older frozen-run labels or provide a crash-safe journal.
+coverage. The DCC and joint runs below verify real saved publication states;
+actual cold GPU continuation of those states remains a separate check. This
+change does not retroactively repair the older frozen-run labels or provide a
+crash-safe journal.
 
 ## Native DCC NBA attempt
 
@@ -203,35 +204,132 @@ worker queue take methods were exercised on CPU without starting a worker thread
 That snapshot check is not a GPU training continuation. Full recovery remains
 separate from successful checkpoint/HF export and CPU decoding.
 
-## Main SP native optimization
+## Joint two-host continuous training and CPU artifact checks
+
+Frozen main `203102df307029e50313b5f1b471c47044415c02` completed the joint
+continuous-worker run at
+`gpu/multinode-continuous-203102df`. Its actual `launcher.exit` records
+`2026-12-12T13:32:21Z exit=0`, after native iteration-1 full-save and `hf-1`
+export completion. Actual placement and saved topology establish a two-host
+actor with world size12, TP2/DP6, plus four separate rollout GPUs:
+
+| Host | Actor GPUs | Rollout GPUs |
+| --- | --- | --- |
+| `100.64.173.39` | 8 | 0 |
+| `100.64.254.204` | 4 | 4, local GPU IDs 4–7 |
+
+Two successful optimizer calls do **not** mean two effective GRPO updates:
+
+| Native step | Gradient norm | Optimizer successful | Saved rollout reward evidence |
+| --- | --- | --- | --- |
+| 0 | 4.01344186536811 | 1 | Groups 0 and 1 have reward variance 0.75 and 0.4375; group5 is uniformly -1 |
+| 1 | 0 | 1 | Groups 4, 8 and 9 are all uniformly -1, with zero variance |
+
+Only step0 has a nonzero effective GRPO gradient. The uniform failed samples in
+step1 remain in the evidence; neither its optimizer-success flag nor possible
+Adam momentum/weight decay establishes a second reward-learning step. Both
+logged policy losses are 0, which alone does not determine the gradient norm.
+
+Independent head-side CPU inspection compares every element of two finite
+BF16 `[4096,4096]` tensors against original Qwen3-8B: layer-0
+`self_attn.q_proj.weight` has 271,359 changed elements and layer-35
+`self_attn.o_proj.weight` has 273,585, out of 16,777,216 each. Their delta L2
+norms are 0.0009483788432 and 0.0009491487252. These cumulative changes cover
+only the selected tensors and cannot attribute learning to step1.
+
+The saved source snapshot accounts for 48 consumed roots and 64 ready roots,
+with no buffered roots: exactly 112 unique IDs 0–111, eight per prompt group.
+Consumed group IDs are `[0,1,5]` and `[4,8,9]`; the eight persisted ready groups
+retain saved order `[6,7,2,12,13,3,11,10]`. Cursors are `sample_offset=14`,
+`sample_group_index=14`, `sample_index=112`, `epoch_id=0`, and consumer
+`next_group_id=14`. Each root has one observed segment and literal historical
+`weight_versions=["1"]`; no per-token version arrays are present. These labels
+are preserved, not retagged to a later publication.
+
+Actual native common-state/publication readers agree at saved iteration1:
+schema1, `next_publication_version=3`, `last_completed_publication=2`,
+`saved_model_version=null`, world12/TP2/DP6, `no_save_optim=false` and
+`no_save_rng=null` (unset). The final live publish cannot rewrite this disk
+snapshot. Two small head-resident optimizer control records decode to step2;
+scheduler `num_steps=48` is a sample counter, not 48 optimizer updates. An unset
+RNG flag alone does not establish RNG payload completeness.
+
+Real native source load/register/snapshot and queue-take methods restore all
+eight ready groups once, preserving identities, historical versions and cursors
+in a CPU memory copy. No worker thread, model, GPU, Ray runtime or endpoint was
+started. This is queue restoration evidence, not a training resume. Original
+run files and selected model shards were unchanged by inspection.
+
+Evidence is frozen separately in the private sidecar directories
+[`joint-head-artifact-evidence/REPORT.md`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/joint-head-artifact-evidence/REPORT.md),
+[`report.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/joint-head-artifact-evidence/report.json)
+and the multinode log audit
+[`final-summary.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/multinode-continuous-log-evidence/final-summary.json),
+[`report.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/multinode-continuous-log-evidence/report.json).
+Complete offline gathering of all rank files, cross-host DCP reference/union
+validation, full replication to both hosts and GPU cold recovery remain pending.
+Head-only missing peer files are not classified as corruption; large optimizer
+tensor values and RNG restoration have not been verified by this check.
+
+## Main SP native optimization and independent CPU acceptance
 
 Frozen main `203102df` ran the generic async entry with the existing optional SP
 hook, native local tools, real train-only GSM8K, a Central-only TP2/DP2 actor,
-two separate rollout GPUs and the frozen research-role endpoint. The corrected
+two separate rollout GPUs and the frozen specialist endpoint. The corrected
 v2 launch supplies the Tensorboard directory required by the native command;
-its model/data/sampling/budget match v1, which exited before optimization on
-that missing logging setting. V2 completed two updates, full/HF saving and
-exited0 at 13:25:20 UTC. Gradient norms are 3.3934012443 and 3.0784935126.
+its model/data/sampling/budget match v1, whose actual launcher records
+`2026-12-12T13:09:30Z exit=1` before optimization because the native
+TensorboardAdapter lacked `TENSORBOARD_DIR`. That failed attempt remains
+retained at `gpu/sp-local-python-203102d`. V2 completed two optimizer calls,
+full native iteration-1/HF saving and its actual launcher records
+`2026-12-12T13:25:20Z exit=0`. Both calls report successful updates and nonzero
+gradient norms 3.3934012442827486 and 3.0784935125518342. These are native logged
+values, not an independent gradient recomputation.
 
 Independent CPU comparison finds 288,684 and 290,619 changed elements in the
-same two complete projection tensors. All DCP references and HF headers pass
-validation on node-1, where actor rank0 saved them. Source evidence on node-0
-accounts for 16 consumed and eight saved ready roots with sample index24.
-Only necessary small metadata and two HF shards were copied for this inspection;
+same two complete finite BF16 projection tensors, comparing all 16,777,216
+elements per tensor. On node-1, where actor rank0 saved them, all 2,486 DCP
+storage references across eight files and the 38-shard HF headers pass
+validation. Saved common/iteration trackers agree at iteration1, world4/TP2/DP2;
+12 optimizer metadata entries and two RNG entries are present. Their presence
+does not validate optimizer tensor values or RNG equivalence.
+
+Source evidence on node-0 accounts for 16 consumed roots/32 segments and eight
+saved ready roots/20 segments, with no buffered roots or missing/duplicate root
+identities. Cursors are offset/group index3, sample index24, epoch0 and consumer
+next group3. A threadless native source/queue round trip preserves ready
+identities, per-session segments, historical versions and cursors; it is not GPU
+continuation. All 16 consumed roots carry `termination=completed` and none is
+marked removed/infrastructure failure in the saved PT files. Their whole-answer
+token-F1 rewards span 0.0266666667–0.2222222222, with no reward1 episode; a
+completed status and partial token overlap do not establish answer correctness
+or successful tool execution.
+
+Only necessary small metadata and two HF shards were copied for inspection;
 that partial evidence copy is not a recoverable full checkpoint or HF export.
-Artifacts are `gpu/sp-local-python-203102d-v2`; the separate report is under
-the private sidecar `sp-v2-artifact-prep` directory on the execution host.
+Original artifact observations/hashes remained unchanged. The independent CPU
+reader initialized no CUDA, Ray or process group. Its frozen acceptance report
+is [`READY.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/sp-v2-artifact-prep/verification-20261212T132950Z-800c732e/READY.json),
+with `driver-training-metrics.json`, `tensor-comparisons.json`,
+`source-conservation.json` and `peer-original-checkpoint-validation.json` in the
+same directory. Actual run artifacts remain at `gpu/sp-local-python-203102d-v2`.
 
 Coder startup/completion and token-F1 rewards do not independently establish a
 bash or Python call. The later [optional tool observer](stackplanner_tool_observer.md)
 uses native paired calls/returns for a new run; it does not retroactively add
 tool evidence to this frozen version or infer Python execution from text.
+The separate file-tool/observer run remains untested here. SP's failed v1 and
+the DCC zero-gradient, policy-failure and provider-error cases above are not
+excluded from this validation record.
 
 ## Remaining integration checks
 
-End-to-end training speed, independent live-tool evidence for main's SP training,
-DCC continuation and two training nodes remain separate acceptance checks.
-The existing two-node Ray cluster registration does not satisfy those checks.
+Joint two-host continuous training, native saving and the bounded CPU artifact
+checks above have completed. End-to-end training speed, independent live-tool
+evidence for main's SP training, DCC continuation, complete offline checkpoint
+gather/validation, full two-host replication and GPU cold recovery remain
+separate pending acceptance checks. Two-node Ray registration alone does not
+establish those remaining results.
 The available blobfuse2 mount passed bidirectional marker reads but failed an
 immediate two-rank CPU DCP load and coherent rename/delete probes; it is not
 accepted as checkpoint storage. An explicitly staged local-filesystem experiment
