@@ -52,6 +52,7 @@ class RayTrainGroup:
         self._with_opd_teacher = with_opd_teacher
         self._rollout_manager = None
         self._disk_weight_version = getattr(args, "update_weight_start_version", 0)
+        self._publication_state = None
         self._actor_handlers = []
 
     def _allocate_gpus_for_actor(self, pg, num_gpus_per_actor):
@@ -149,6 +150,8 @@ class RayTrainGroup:
 
     def save_model(self, rollout_id, force_sync=False):
         """Save actor model"""
+        if self.role == "actor":
+            self._refresh_publication_state()
         ret = ray.get([actor.save_model.remote(rollout_id, force_sync=force_sync) for actor in self._actor_handlers])
         if self._release_train_enabled():
             self.args.load = self.args.save
@@ -161,21 +164,60 @@ class RayTrainGroup:
     def update_weights(self):
         """Broadcast weights from rank 0 to all other ranks."""
         if not self._full_disk_weight_update_enabled():
-            return ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
+            try:
+                return ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
+            finally:
+                if getattr(self, "role", None) == "actor":
+                    self._refresh_publication_state()
 
         pause = getattr(self._rollout_manager, "pause_rollout_admission", None)
         was_paused = ray.get(pause.remote()) if pause is not None else True
+        observed = bool(self._actor_handlers) and all(
+            getattr(actor, "get_publication_state", None) is not None for actor in self._actor_handlers
+        )
         try:
-            weight_version = self._disk_weight_version + 1
+            versions = ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
+            if observed:
+                self._refresh_publication_state()
+                if all(version is None for version in versions):
+                    return
+                if any(type(version) is not int for version in versions) or len(set(versions)) != 1:
+                    raise ValueError(f"Actor publication exports disagree: {versions}")
+                weight_version = versions[0]
+            else:
+                weight_version = self._disk_weight_version + 1
             disk_weight_dir = Path(self.args.update_weight_disk_dir) / f"weight_v{weight_version:06d}"
-            ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
             self._disk_weight_version = weight_version
             if self._release_train_enabled():
                 self.release()
-            self._reload_rollout_weights_from_disk(disk_weight_dir, str(weight_version))
+            if self._reload_rollout_weights_from_disk(disk_weight_dir, str(weight_version)) is True and observed:
+                if self._actor_handlers:
+                    ray.get([actor.confirm_weight_publication.remote(weight_version) for actor in self._actor_handlers])
+                self._publication_state = {
+                    **self._publication_state,
+                    "last_completed_publication": weight_version,
+                    "saved_model_version": weight_version,
+                }
         finally:
-            if not was_paused:
-                ray.get(self._rollout_manager.resume_rollout_admission.remote(was_paused))
+            try:
+                if observed and self._actor_handlers:
+                    self._refresh_publication_state()
+            finally:
+                if not was_paused:
+                    ray.get(self._rollout_manager.resume_rollout_admission.remote(was_paused))
+
+    def _refresh_publication_state(self):
+        methods = [getattr(actor, "get_publication_state", None) for actor in self._actor_handlers]
+        if not methods or any(method is None for method in methods):
+            return
+        states = ray.get([method.remote() for method in methods])
+        if any(state != states[0] for state in states):
+            raise ValueError(f"Actor publication states disagree: {states}")
+        self._publication_state = states[0].copy() if states[0] is not None else None
+        if self._publication_state is not None:
+            version = self._publication_state["next_publication_version"]
+            if version is not None:
+                self._disk_weight_version = version - 1
 
     def onload(self):
         return ray.get([actor.wake_up.remote() for actor in self._actor_handlers])
@@ -196,6 +238,7 @@ class RayTrainGroup:
         if rollout_manager is not None:
             self._rollout_manager = rollout_manager
         self.args.update_weight_start_version = self._disk_weight_version
+        self.args._publication_state_override = getattr(self, "_publication_state", None)
         self._allocate_gpus_for_actor(self._pg, self._num_gpus_per_actor)
         start_rollout_ids = ray.get(
             [
@@ -208,6 +251,8 @@ class RayTrainGroup:
                 for actor in self._actor_handlers
             ]
         )
+        if self.role == "actor":
+            self._refresh_publication_state()
         if self._rollout_manager is not None:
             self.set_rollout_manager(self._rollout_manager)
         return start_rollout_ids
@@ -237,7 +282,7 @@ class RayTrainGroup:
         if not engines:
             if not self.args.update_weight_disk_keep_files:
                 shutil.rmtree(disk_weight_dir, ignore_errors=True)
-            return
+            return False
         if self.args.update_weight_local_checkpoint_dir:
             # each host pulls the published checkpoint onto local disk (e.g. NVMe) and
             # the engines reload from there; the pull is disk-only, so it runs before
@@ -272,3 +317,4 @@ class RayTrainGroup:
         if not self.args.update_weight_disk_keep_files:
             shutil.rmtree(disk_weight_dir, ignore_errors=True)
         ray.get([engine.continue_generation.remote() for engine in engines])
+        return True

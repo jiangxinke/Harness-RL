@@ -173,7 +173,24 @@ class MegatronTrainRayActor(TrainRayActor):
             model_name=type(self.hf_config).__name__.lower() if self.args.model_name is None else self.args.model_name,
             quantization_config=getattr(self.hf_config, "quantization_config", None),
         )
-        self.weight_updater.weight_version = getattr(self.args, "update_weight_start_version", 0)
+        publication = None if args.finetune else getattr(args, "_publication_state_override", None)
+        if publication is None and not args.finetune:
+            publication = getattr(args, "_restored_publication_state", None)
+        self._publication_state = {
+            "schema_version": 1,
+            "next_publication_version": None,
+            "last_completed_publication": None,
+            "saved_model_version": None,
+        }
+        if publication is not None and update_weight_mode == "full":
+            self._publication_state.update(publication)
+        elif dist.get_rank() == 0:
+            logger.warning("Publication history is unknown; retaining compatible local version allocation")
+        next_version = self._publication_state["next_publication_version"]
+        self.weight_updater.weight_version = (
+            next_version - 1 if next_version is not None else getattr(self.args, "update_weight_start_version", 0)
+        )
+        self._exported_publication_version = None
 
         # empty cache after initialization
         clear_memory()
@@ -380,6 +397,9 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.role == "critic":
             result = self.train_critic(rollout_id, rollout_data)
         else:
+            if getattr(self, "_publication_state", None) is not None:
+                self._publication_state["saved_model_version"] = None
+            self._exported_publication_version = None
             self.train_actor(rollout_id, rollout_data, external_data=external_data)
             result = None
 
@@ -558,6 +578,8 @@ class MegatronTrainRayActor(TrainRayActor):
 
             maybe_finalize_async_save(blocking=True)
 
+        if self.role == "actor" and getattr(self, "_publication_state", None) is not None:
+            self.args.publication_state = self._publication_state.copy()
         save(rollout_id, self.model, self.optimizer, self.opt_param_scheduler)
 
         if force_sync and self.args.async_save:
@@ -570,7 +592,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self.sleep()
 
     @timer
-    def update_weights(self) -> None:
+    def update_weights(self) -> int | None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
 
@@ -619,9 +641,25 @@ class MegatronTrainRayActor(TrainRayActor):
                 pause_admission = getattr(self.rollout_manager, "pause_rollout_admission", None)
                 if pause_admission is not None:
                     was_paused = ray.get(pause_admission.remote())
+            before_version = getattr(self.weight_updater, "weight_version", None)
+            publication = getattr(self, "_publication_state", None)
+            exported_version = None
+            self._exported_publication_version = None
             try:
                 self.weight_updater.update_weights()
+                if publication is not None and self.args.update_weight_mode == "full":
+                    version = self.weight_updater.weight_version
+                    if before_version is not None and version > before_version:
+                        if self.args.update_weight_transport == "disk":
+                            exported_version = self._exported_publication_version = version
+                        elif rollout_engines:
+                            publication["last_completed_publication"] = version
+                            publication["saved_model_version"] = version
             finally:
+                if publication is not None and self.args.update_weight_mode == "full":
+                    version = self.weight_updater.weight_version
+                    if before_version is not None and version > before_version:
+                        publication["next_publication_version"] = version + 1
                 if not was_paused:
                     ray.get(self.rollout_manager.resume_rollout_admission.remote(was_paused))
             print_memory("after update_weights")
@@ -641,6 +679,19 @@ class MegatronTrainRayActor(TrainRayActor):
             self.sleep()
         elif self.args.offload_train:
             destroy_process_groups()
+
+        return exported_version
+
+    def get_publication_state(self):
+        state = getattr(self, "_publication_state", None)
+        return state.copy() if state is not None else None
+
+    def confirm_weight_publication(self, version):
+        if version != self._exported_publication_version or version != self.weight_updater.weight_version:
+            raise ValueError("Cannot confirm a publication without the matching completed export")
+        self._publication_state["last_completed_publication"] = version
+        self._publication_state["saved_model_version"] = version
+        self._exported_publication_version = None
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:
         old_args = self.args.load, self.args.no_load_optim, self.args.no_load_rng, self.args.finetune
