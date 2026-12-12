@@ -479,6 +479,11 @@ Native rollout metrics retain reward ranges0–0.25 and0–0.0444444444, means
 0.0343915344 and0.0034188034, with infrastructure-failure/removed/truncated
 counters0 for both batches. These are native segment-level metrics, not an
 independent root-normalized accuracy estimate; no reward1 result is reported.
+Unfiltered root outcomes separately retain six reward0/two partial rewards in
+batch0 and seven reward0/one partial reward in batch1. Episode termination is
+six completed/two `loop_capped` in batch0 and four completed/four `loop_capped`
+in batch1. Saved segment `Sample.Status=completed` does not erase those six
+episode-level policy failures.
 
 Independent post-exit CPU inspection validates DCP references/bounds and HF
 headers, decodes optimizer controls at step2 and scheduler sample count16, and
@@ -502,7 +507,12 @@ exit code, so OS success and Python execution remain unknown. No pending,
 unmatched or conflicting calls are present in saved snapshots. Twenty-four
 episode snapshots link to actual consumed/ready roots through saved episode
 metadata; call/task-to-specific-session correspondence remains unknown.
+Of the50 paired returns,33 belong to the16 consumed roots(two errors/31unknown)
+and17 to the eight surplus ready roots(one error/16unknown). Surplus observations
+are not counted as additional training episodes.
 One caught read-before-write `PermissionError` is retained in the driver record.
+Native common-args warnings for ranks2/3 are retained; their exact argument
+differences were not inspected, and no corruption was inferred from the warning.
 Tool returns, completed episode flags and token-F1 rewards do not establish
 answer correctness, and snapshots do not cover attempts that never published.
 
@@ -510,6 +520,8 @@ The CPU audit initializes no GPU, Ray runtime, process group or endpoint.
 Evidence is
 [`sp-file-tool-v3-postrun-prep/verification-20261212T144136Z-0ff2c441/READY.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/sp-file-tool-v3-postrun-prep/verification-20261212T144136Z-0ff2c441/READY.json),
 with native, tensor, source and observer reports in the same directory.
+The final outcome/termination supplements and their hashes are listed in
+[`sp-file-tool-v3-postrun-prep/FINAL-MANIFEST.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/sp-file-tool-v3-postrun-prep/FINAL-MANIFEST.json).
 
 ## Current DCC full continuation and CPU acceptance
 
