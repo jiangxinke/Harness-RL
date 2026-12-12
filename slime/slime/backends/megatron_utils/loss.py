@@ -867,7 +867,8 @@ def vanilla_tis_function(
         "tis_clipfrac": tis_clipfrac.clone().detach(),
         "tis_abs": tis_abs.clone().detach(),
     }
-    pg_loss = pg_loss * tis_weights
+    if args.use_tis:
+        pg_loss = pg_loss * tis_weights
     return pg_loss, loss_masks, metrics
 
 
@@ -893,7 +894,8 @@ def icepop_function(
         "tis_clipfrac": ice_clipfrac.clone().detach(),
         "tis_abs": ice_abs.clone().detach(),
     }
-    pg_loss = pg_loss * ice_weight
+    if args.use_tis:
+        pg_loss = pg_loss * ice_weight
     return pg_loss, loss_masks, metrics
 
 
