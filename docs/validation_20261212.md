@@ -452,12 +452,56 @@ retains two rollout GPUs and the existing budgets, and targets all 27 segments
 exactly once without duplication or dropping. It still requires a new run;
 neither this candidate nor successful file-tool training is validated here.
 
+## Current DCC full continuation and CPU acceptance
+
+Frozen DCC code `4af1d8705f78d3dc571491a83e95221f74e3487e` completed
+`gpu/dcc-resume-current-4af1d87` with actual
+`2026-12-12T14:38:01Z exit=0`. It restores v4 native iteration1, matching
+`hf_step_1`, optimizer/RNG and saved source state, with checkpoint scheduler
+restoration and memory disabled. Actor4/TP2/DP2 and separate rollout2/TP2 retain
+the saved actor topology; actual placement is entirely on node0. This DCC run
+does not establish a second actual two-host actor experiment.
+
+The saved eight-root group has17 segments. The existing native schedule rejects
+DP2/cap4096 because17 singleton microbatches cannot align to18. Explicitly using
+cap16384 packs the exact same segments into10 microbatches/five per DP rank,
+without dropping, duplicating, resampling or changing rewards. Real training
+step2 reports gradient norm7.338525869994605, finite loss2.9802322387695312e-08,
+LR1e-6 and successful optimizer update. Native iteration2 and `hf_step_2` save
+successfully. This is packing correctness and a completed update, not a
+controlled throughput or peak-memory comparison.
+
+Independent CPU inspection decodes all four optimizer param-group step values3,
+scheduler sample count24 with saved constant horizon16, and two RNG objects
+containing all five expected state fields. Actual common/native publication
+readers agree on `next_publication_version=4`,
+`last_completed_publication=3`, `saved_model_version=null`. Full comparison of
+the two selected BF16 tensors against the exact v4 `hf_step_1` finds188,216 and
+195,104 changed elements, out of16,777,216 per tensor. This does not compare all
+optimizer values or prove bitwise RNG equivalence.
+
+Saved roots16–23/all17 segments are consumed once with unchanged token,
+logprob, loss-mask and historical-version fingerprints. The16 original consumed
+roots +8 additionally consumed roots +8 new ready roots account for32 unique
+allocated IDs; the new ready group has19 segments. The consumed group has seven
+reward0/one reward1; new background ready episodes have six reward0/two reward1.
+Neither population is filtered. New native results are eight completed episodes
+without recorded removed/infrastructure failures. No provider-error event or
+fail-marker was observed, so this run does not positively exercise the new
+provider-error branch; its dedicated CPU regression remains separate evidence.
+
+The CPU audit initializes no CUDA, Ray or process group and copies no checkpoint.
+Its frozen report is
+[`dcc-resume-current-postrun-cpu/results/20261212T143833Z/report.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/dcc-resume-current-postrun-cpu/results/20261212T143833Z/report.json),
+SHA256 `325495084baf87cfe9cf483424889f14bd005c2ed4ca99ba7fa238798171738d`.
+
 ## Remaining integration checks
 
 Joint two-host continuous training, full offline gathering/replication, actual
 GPU cold continuation and the bounded CPU checks above have completed.
-End-to-end training speed, successful SP file-tool training and current-DCC
-continuation remain separate pending acceptance checks. Paired tool returns
+Current-DCC full continuation and its bounded CPU acceptance have also completed.
+End-to-end training speed and successful SP file-tool training remain separate
+pending acceptance checks. Paired tool returns
 alone do not establish OS/Python success or successful model optimization.
 The available blobfuse2 mount passed bidirectional marker reads but failed an
 immediate two-rank CPU DCP load and coherent rename/delete probes; it is not
