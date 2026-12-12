@@ -62,6 +62,51 @@ endpoint log is in the sibling `partial-endpoint-2ab0a64` directory. Data and
 runtime artifacts are not committed. See [the measurement protocol](partial_benchmark.md)
 for portable commands and interpretation.
 
+## Real streaming token-prefix interruption and continuation
+
+One authorized client probe used the existing original-model endpoint-v2 at
+`http://100.64.173.39:31422`. Native client code was pinned at
+`9d76660f48843b6a46323602412eac83851e8e7a`; the endpoint's frozen serving code
+was `2ab0a647e1fa02a5688b073d310f42d44efbd4e7`. The client reused real
+`GenerateState`, `generate_and_rm`, `generate_streaming` and Sample metadata
+handling, with the local Qwen3-8B tokenizer and one genuine GSM8K train prompt.
+It exited 0 with `LIVE_PREFIX_RESUME_PASSED` in 19.249 seconds.
+
+The probe issued exactly two sequential client `POST /generate` requests and
+zero admin-abort requests, without retries or replacement roots:
+
+| Phase | Input tokens | Requested new-token budget | Observed result |
+| --- | ---: | ---: | --- |
+| Initial request | 38 | 128 | Accepted 8 response tokens, then request-task cancellation retained an ABORTED prefix |
+| Same-root continuation | 46, exactly 38+8 | 120, exactly 128-8 | Added 91 tokens and reached COMPLETED at 99 total response tokens |
+
+Both HTTP streams closed. The retained token, finite logprob and text prefix
+remained aligned; native partial-rollout masking set its eight loss-mask entries
+to zero and the 91 new entries to one. The same Sample object and single root
+identity continued, and terminal re-entry issued no third request. The original
+sampling parameters and total response budget of 128 were preserved.
+
+Actual observed version spans were `[0,8): "default"` and
+`[8,99): "default"`. These are per-call server labels mapped to response-token
+ranges, not optimizer publication versions or a native per-token version array.
+This tool-free probe has one root, no reward evaluation and no optimizer call;
+it provides no weight-change, cross-version publication or recovery evidence.
+Client stream closure does not establish immediate backend KV release or
+isolation of unrelated real requests. Backend work generated but not received
+before disconnect cleanup is not bounded by the retained 99-token count.
+
+The earlier 45 streaming CPU tests passed in 5.72 seconds using synthetic SSE
+fixtures. They are separate from this actual endpoint interruption/continuation
+and do not supply its model-output evidence. Live counts, hashes, masks and
+versions are recorded in
+[`live-result.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/streaming-prefix-real-prep/live-result.json)
+and [`live-probe.log`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/streaming-prefix-real-prep/live-probe.log).
+The two private Sample snapshots are mode0600. A separate
+[`LIVE-MANIFEST.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/streaming-prefix-real-prep/LIVE-MANIFEST.json)
+seals those four live artifacts and records both code SHAs; the original
+preparation manifest and original run roots remain unchanged. Raw prompt,
+response and token values were not printed.
+
 ## Real optimization and checkpoint checks
 
 A separate native GRPO baseline ran frozen commit `2ab0a64` on node-0 GPU 0–3,
@@ -321,6 +366,36 @@ tool evidence to this frozen version or infer Python execution from text.
 The separate file-tool/observer run remains untested here. SP's failed v1 and
 the DCC zero-gradient, policy-failure and provider-error cases above are not
 excluded from this validation record.
+
+## Main SP file-tool attempt: observed returns before failure
+
+Frozen main `9d76660f48843b6a46323602412eac83851e8e7a` ran the separate
+`gpu/sp-file-tool-9d76660` attempt. Its actual launcher records
+`2026-12-12T13:54:04Z exit=1`. Main's failure diagnosis identifies 27 singleton
+segments in the first batch, while the DP2 schedule requires 28. It failed
+before the first optimizer call: zero optimizer updates and no successful
+training claim. The original failed run is retained unchanged.
+
+The post-exit [final observer report](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/sp-file-tool-observation-evidence/final-report.json)
+contains eight snapshots/eight episode hashes, nine task hashes and 22 paired
+native requests/returns: 11 `bash`, nine `read_file` and two `write_file` calls.
+All 22 have `native_status=unknown` and `exit_code=null`; actual tool returns do
+not establish OS success or Python execution. Saved snapshots have no pending
+requests, unmatched returns or hash/count conflicts. This does not account for
+unfinished prefetch episodes that never published a snapshot. Observer files
+were stable across post-exit scans and remained unchanged after both hosts had
+no RolloutManager process; directory/file permissions were 0700/0600.
+
+Episode/task/call hash consistency was checked within these observations.
+Session hashes are not emitted, and correspondence to consumed/ready training
+roots was not verified. The source cursor may already have advanced; there is
+no recovery or replay guarantee for this failed run. No tool arguments,
+commands or outputs were inspected to infer status.
+
+A configuration-only v2 candidate changes the actor to two GPUs, TP2/DP1,
+retains two rollout GPUs and the existing budgets, and targets all 27 segments
+exactly once without duplication or dropping. It still requires a new run;
+neither this candidate nor successful file-tool training is validated here.
 
 ## Remaining integration checks
 
