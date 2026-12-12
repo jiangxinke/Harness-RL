@@ -373,7 +373,7 @@ async def _generate_episode(args, base_sample, evaluation):
             episode_id=episode_id,
             policy_roles=set(SP_SUBAGENT_REGISTRY_NAMES),
             adapter=service.adapter,
-            model_version=str(args.hf_checkpoint),
+            checkpoint_identity=str(args.hf_checkpoint),
             actor_model_builder=make_openai_model_builder(base_url=f"http://{config.adapter_host}:{service.app_handle.port}/v1", model=config.actor_model_name, model_kwargs=_model_kwargs(config, evaluation=evaluation)),
             frozen_model_builder=make_openai_model_builder(
                 base_url=getattr(args, "stackplanner_frozen_base_url", None) or config.frozen_base_url,

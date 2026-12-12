@@ -31,7 +31,7 @@ def annotate_episode_samples(
     role: str,
     session_id: str,
     mode: str,
-    model_version: str,
+    model_version: str | None,
     trainable: bool,
     reward: float,
     reward_components: dict[str, float] | None = None,
@@ -39,6 +39,7 @@ def annotate_episode_samples(
     task_id: str | None = None,
     parent_action_id: str | None = None,
     termination: str = "completed",
+    checkpoint_identity: str | None = None,
 ) -> list[Any]:
     for segment_index, sample in enumerate(samples):
         sample.rollout_id = rollout_id
@@ -62,6 +63,8 @@ def annotate_episode_samples(
                 "reward_components": dict(reward_components or {}),
             }
         )
+        if checkpoint_identity is not None:
+            metadata["checkpoint_identity"] = checkpoint_identity
         sample.metadata = metadata
         if not trainable:
             sample.loss_mask = [0] * int(getattr(sample, "response_length", 0) or 0)

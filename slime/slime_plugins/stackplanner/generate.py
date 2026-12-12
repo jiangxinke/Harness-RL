@@ -380,7 +380,7 @@ async def generate(
             adapter=service.adapter,
             actor_model_builder=actor_builder,
             frozen_model_builder=frozen_builder,
-            model_version=str(args.hf_checkpoint),
+            checkpoint_identity=str(args.hf_checkpoint),
         )
         runtime_config = {
             "configurable": {

@@ -125,6 +125,28 @@ def test_syntax_backend_is_explicit_and_never_sent_as_a_provider_parameter():
     )
 
 
+def test_checkpoint_identity_is_not_a_behavior_policy_version():
+    adapter = FakeAdapter()
+    factory = EpisodeModelFactory(
+        config=TrainingConfig(),
+        episode_id="episode-1",
+        policy_roles={"researcher"},
+        adapter=adapter,
+        actor_model_builder=lambda **kwargs: SimpleNamespace(**kwargs),
+        frozen_model_builder=lambda **kwargs: SimpleNamespace(**kwargs),
+        checkpoint_identity="/models/Qwen3-8B",
+    )
+    _call(factory, "central")
+    samples = asyncio.run(
+        factory.finish(
+            base_sample=FakeSample(), rollout_id=1, group_index=0, reward=1.0
+        )
+    )
+    assert len(samples) == 1
+    assert samples[0].metadata["model_version"] is None
+    assert samples[0].metadata["checkpoint_identity"] == "/models/Qwen3-8B"
+
+
 def test_openai_builder_rejects_missing_endpoint_when_route_is_used():
     builder = make_openai_model_builder(base_url="", model="missing-frozen")
 
