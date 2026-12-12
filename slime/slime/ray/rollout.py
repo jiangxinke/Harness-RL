@@ -881,6 +881,7 @@ class RolloutManager:
             total_lengths,
             global_batch_size=self.args.global_batch_size,
             rollout_indices=data["rollout_ids"],
+            loss_masks=data["loss_masks"],
             sample_group_keys=(
                 [item.get("microbatch_group") if isinstance(item, dict) else None for item in data["metadata"]]
                 if "metadata" in data

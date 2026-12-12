@@ -193,6 +193,14 @@ matching model/datasource save boundary completes. Weight updates pause and drai
 episodes, preserve completed groups, and then restore admission. Save/update barriers can therefore
 wait for long-tail episodes; the wrapper adds no throughput or live-process recovery guarantee.
 
+Samples explicitly marked `remove_sample=True` are terminal, including failed episodes whose
+sandboxes have closed. They keep their group position and zero loss mask; the scheduler does not
+resume their tools. Before publishing training tensors, the manager checks each planned global
+step for at least one valid loss token across all DP ranks. An empty step raises after any configured
+raw rollout dump is saved. The in-memory source cursor may already have advanced; this failure does
+not roll back tools or commit a new checkpoint. Nonempty steps with equal rewards retain the
+configured algorithm's behavior; the check does not add zero-advantage filtering or resampling.
+
 ## Partial rollout and restart contracts
 
 `--partial-rollout` and `--mask-offpolicy-in-partial-rollout` retain their native meaning. Native
