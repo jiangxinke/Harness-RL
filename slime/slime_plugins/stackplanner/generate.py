@@ -11,11 +11,15 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import json
 import logging
 import os
 import secrets
+import tempfile
 import threading
 from collections.abc import Mapping
+from contextlib import aclosing
+from pathlib import Path
 from typing import Any
 
 from .config import TrainingConfig
@@ -67,6 +71,58 @@ def _runtime_id(kind: str, episode_id: str) -> str:
 
     digest = hashlib.sha256(episode_id.encode("utf-8")).hexdigest()[:32]
     return f"{kind}-{digest}"
+
+
+def _save_tool_observation(directory: str, observer: Any) -> None:
+    temporary = None
+    try:
+        snapshot = observer.snapshot()
+        encoded = json.dumps(snapshot, sort_keys=True) + "\n"
+        root = Path(directory)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=root, suffix=".tmp", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(encoded)
+        target = root / f"{snapshot['episode_hash']}-{secrets.token_hex(8)}.json"
+        os.replace(temporary, target)
+    except Exception:
+        logger.warning("StackPlanner tool observation snapshot could not be written")
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+async def _invoke_episode(graph: Any, inputs: Any, *, invoke_config: dict, context: dict, episode_id: str) -> Any:
+    directory = os.environ.get("SP_TRAINING_TOOL_OBSERVATION_DIR")
+    if not directory:
+        return await graph.ainvoke(inputs, config=invoke_config, context=context)
+    from .tool_observer import ToolObserver
+
+    observer = ToolObserver(episode_id)
+    observing = True
+    final_state = None
+    try:
+        stream = graph.astream(inputs, config=invoke_config, context=context, stream_mode=["values", "custom"])
+        async with aclosing(stream):
+            async for mode, payload in stream:
+                if mode == "values":
+                    final_state = payload
+                elif mode == "custom" and observing:
+                    try:
+                        observer.observe(payload)
+                    except Exception:
+                        observing = False
+                        logger.warning("StackPlanner tool observation event could not be processed")
+        if final_state is None:
+            raise RuntimeError("Native episode stream returned no values state")
+        return final_state
+    finally:
+        _save_tool_observation(directory, observer)
 
 
 def _prompt_text(sample: Any, *, training_prefix: str = "") -> str:
@@ -392,7 +448,8 @@ async def generate(
         }
         graph = make_sp_agent(runtime_config, app_config=app_config)
         state = await asyncio.wait_for(
-            graph.ainvoke(
+            _invoke_episode(
+                graph,
                 {
                     "messages": [
                         HumanMessage(
@@ -401,7 +458,7 @@ async def generate(
                         )
                     ]
                 },
-                config={
+                invoke_config={
                     "configurable": {
                         "thread_id": thread_id,
                     },
@@ -415,6 +472,7 @@ async def generate(
                     "thread_id": thread_id,
                     "run_id": run_id,
                 },
+                episode_id=episode_id,
             ),
             timeout=config.episode_timeout_seconds,
         )
