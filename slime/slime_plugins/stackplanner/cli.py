@@ -8,9 +8,12 @@ import dataclasses
 import datetime as dt
 import hashlib
 import importlib.util
+import importlib.metadata
+import ipaddress
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -19,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -175,7 +179,14 @@ def build_parser() -> argparse.ArgumentParser:
     add("services", "--sglang-router-port", type=int)
     add("services", "--sglang-engine-port-base", type=int)
     add("services", "--ray-address")
+    add("services", "--cluster-preflight", action=argparse.BooleanOptionalAction)
+    add("services", "--preflight-timeout-seconds", type=int)
     add("hardware", "--num-nodes", type=int)
+    add("hardware", "--actor-node-ips", nargs="+")
+    add("hardware", "--rollout-node-ips", nargs="+")
+    add("hardware", "--rollout-num-nodes", type=int)
+    add("hardware", "--rollout-gpus-per-node", type=int)
+    add("hardware", "--rollout-tensor-parallel-size", type=int)
     add("hardware", "--gpus-per-node", type=int)
     add("hardware", "--tensor-parallel-size", type=int)
     add("hardware", "--pipeline-parallel-size", type=int)
@@ -223,6 +234,8 @@ def resolve_config(argv: Sequence[str] | None = None) -> tuple[TrainingConfig, l
     # are appended and passed to slime, enabling its full native CLI surface.
     explicit_extra = explicit.pop("extra_slime_args", None)
     merged = {**base, **explicit}
+    if "ray_address" not in explicit and merged.get("ray_address", "auto") == "auto" and os.environ.get("RAY_ADDRESS"):
+        merged["ray_address"] = os.environ["RAY_ADDRESS"]
     extra = list(merged.get("extra_slime_args", []))
     if explicit_extra is not None:
         extra = list(explicit_extra)
@@ -439,9 +452,9 @@ def _gpu_check(config: TrainingConfig) -> CheckResult:
         output = subprocess.run(command, check=True, capture_output=True, text=True, timeout=10).stdout
         rows = [line.strip() for line in output.splitlines() if line.strip()]
         local_required = config.gpus_per_node
-        valid = [row for row in rows if int(row.rsplit(",", 1)[1].strip()) >= 40000]
-        ok = len(valid) >= local_required
-        detail = f"visible={len(rows)}, NVIDIA>=40GiB={len(valid)}, required_on_this_node={local_required}"
+        memory_mib = [int(row.rsplit(",", 1)[1].strip()) for row in rows]
+        ok = len(rows) >= local_required
+        detail = f"visible={len(rows)}, memory_mib={memory_mib}, required_on_this_node={local_required}"
         if config.num_nodes > 1:
             detail += f"; remaining {config.num_nodes - 1} node(s) must be registered with Ray"
         return CheckResult("GPU topology", ok, detail)
@@ -467,13 +480,394 @@ def _topology_check(config: TrainingConfig) -> CheckResult:
     divisible = model_parallel > 0 and total % model_parallel == 0
     expected_dp = total // model_parallel if divisible else None
     sizes_valid = all(1 <= size <= total for size in (model_parallel, config.data_parallel_size, config.expert_parallel_size))
-    rollout_tp_valid = config.gpus_per_node % config.tensor_parallel_size == 0
-    detail = f"total={total}, TPxPPxCP={model_parallel}, configured_DP={config.data_parallel_size}, expected_DP={expected_dp}, EP={config.expert_parallel_size}"
+    rollout_tp_valid = config.effective_rollout_gpus_per_node % config.effective_rollout_tp == 0
+    expert_valid = (total % (config.tensor_parallel_size * config.pipeline_parallel_size * config.expert_parallel_size) == 0)
+    batch_valid = (config.rollout_batch_size * config.samples_per_prompt) % config.data_parallel_size == 0
+    detail = f"total={total}, TPxPPxCP={model_parallel}, configured_DP={config.data_parallel_size}, expected_DP={expected_dp}, EP={config.expert_parallel_size}; rollout={config.effective_rollout_nodes}x{config.effective_rollout_gpus_per_node}, rollout_TP={config.effective_rollout_tp}; batch_divisible_by_DP={batch_valid}"
     return CheckResult(
         "parallel topology",
-        sizes_valid and divisible and config.data_parallel_size == expected_dp and rollout_tp_valid,
+        sizes_valid and divisible and config.data_parallel_size == expected_dp and rollout_tp_valid and expert_valid and batch_valid,
         detail,
     )
+
+
+def _is_routable(host: str) -> bool:
+    try:
+        address = ipaddress.ip_address(socket.gethostbyname(host))
+        return not (address.is_loopback or address.is_unspecified or address.is_multicast)
+    except (OSError, ValueError):
+        return False
+
+
+def _endpoint_check(config: TrainingConfig) -> CheckResult:
+    if config.train_only:
+        return CheckResult("adapter endpoint", True, "training replay does not start an adapter")
+    multiple_hosts = config.num_nodes > 1 or config.effective_rollout_nodes > 1 or not config.colocate
+    if config.adapter_host in {"0.0.0.0", "::", ""}:
+        return CheckResult("adapter endpoint", False, "adapter_host is also advertised as a URL and cannot be a wildcard")
+    if multiple_hosts and not _is_routable(config.adapter_host):
+        return CheckResult("adapter endpoint", False, "adapter_host must resolve to a routable address on the first rollout node; wildcard and loopback URLs cannot be advertised")
+    if config.sglang_router_host != "auto" and multiple_hosts and not _is_routable(config.sglang_router_host):
+        return CheckResult("adapter endpoint", False, "use sglang_router_host=auto for slime's managed router, or a routable existing router")
+    if multiple_hosts:
+        endpoints = [config.frozen_base_url] if config.mode is TrainingMode.CENTRAL_ONLY else []
+        try:
+            endpoints.append(_search_r1_identity(config)["endpoint"])
+        except (OSError, RuntimeError, ValueError) as exc:
+            return CheckResult("adapter endpoint", False, str(exc))
+        if any(not _is_routable(urllib.parse.urlparse(endpoint).hostname or "") for endpoint in endpoints):
+            return CheckResult("adapter endpoint", False, "frozen and Search-R1 endpoints must be routable from the rollout manager")
+    if not 0 <= config.adapter_port <= 65535 or not 1 <= config.sglang_router_port <= 65535:
+        return CheckResult("adapter endpoint", False, "adapter/router port is outside the valid range")
+    return CheckResult("adapter endpoint", True, f"adapter={config.adapter_host}:{config.adapter_port}; bind checked on rollout host at launch; router={config.sglang_router_host}:{config.sglang_router_port}")
+
+
+def _select_cluster_nodes(config: TrainingConfig, nodes: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    live = sorted((node for node in nodes if node.get("Alive")), key=lambda node: node["NodeManagerAddress"])
+
+    def select(requested: list[str], count: int, gpus: int, excluded: set[str]) -> list[dict[str, Any]]:
+        candidates = [node for node in live if node["NodeID"] not in excluded
+                      and node.get("Resources", {}).get("GPU", 0) >= gpus
+                      and node.get("Resources", {}).get("CPU", 0) >= gpus + 1]
+        if requested:
+            addresses = [socket.gethostbyname(host) for host in requested]
+            if len(set(addresses)) != len(addresses):
+                raise PreflightError("node names resolve to duplicate IPs")
+            by_ip = {node["NodeManagerAddress"]: node for node in candidates}
+            if any(address not in by_ip for address in addresses):
+                raise PreflightError(f"requested nodes {requested} are dead, overlap roles, or lack {gpus} GPUs and {gpus + 1} CPUs each")
+            return [by_ip[address] for address in addresses]
+        if len(candidates) < count:
+            raise PreflightError(f"need {count} distinct nodes with {gpus} GPUs and {gpus + 1} CPUs each; found {len(candidates)}")
+        return candidates[:count]
+
+    if config.rollout_only:
+        requested = config.rollout_node_ips or (config.actor_node_ips if config.colocate else [])
+        return {"actor": [], "rollout": select(requested,
+                config.effective_rollout_nodes, config.effective_rollout_gpus_per_node, set())}
+    rollout_addresses = {socket.gethostbyname(host) for host in config.rollout_node_ips} if not config.colocate and not config.train_only else set()
+    excluded = {node["NodeID"] for node in live if node["NodeManagerAddress"] in rollout_addresses}
+    actor = select(config.actor_node_ips, config.num_nodes, config.gpus_per_node, excluded)
+    rollout = actor if config.colocate or config.train_only else select(
+        config.rollout_node_ips, config.effective_rollout_nodes, config.effective_rollout_gpus_per_node,
+        {node["NodeID"] for node in actor},
+    )
+    return {"actor": actor, "rollout": rollout}
+
+
+def _file_manifest(path: Path, *, code: bool = False) -> dict[str, Any]:
+    if path.is_file():
+        return {".": {"size": path.stat().st_size, "sha256": _sha256(path)}}
+    if not path.is_dir():
+        raise PreflightError(f"not staged: {path}")
+    manifest = {}
+    for candidate in sorted(path.rglob("*.py" if code else "*")):
+        if not candidate.is_file() or ".git" in candidate.parts or "__pycache__" in candidate.parts:
+            continue
+        record: dict[str, Any] = {"size": candidate.stat().st_size}
+        if code or candidate.suffix in {".json", ".yaml", ".jinja", ".txt"} or candidate.name == ".metadata":
+            record["sha256"] = _sha256(candidate)
+        manifest[str(candidate.relative_to(path))] = record
+    if not manifest:
+        raise PreflightError(f"empty staged directory: {path}")
+    return manifest
+
+
+def _visibility_spec(config: TrainingConfig) -> dict[str, Any]:
+    paths = {
+        str(_path(config.slime_path) / "slime"): True,
+        str(_path(config.slime_path) / "slime_plugins"): True,
+        str(_path(config.megatron_path) / "megatron"): True,
+        str(_path(config.stackplanner_path) / "backend/packages/harness"): True,
+        str(_path(config.deer_flow_config_path)): False,
+        str(_path(config.data_path)): False,
+        str(_path(config.hf_checkpoint)): False,
+        str(_path(config.reference_checkpoint)): False,
+        str(_path(config.tokenizer or config.hf_checkpoint)): False,
+    }
+    for value in (config.resume_from, config.replay_path, config.capability_layer_map,
+                  config.capability_probe_manifest, config.capability_taxonomy_path):
+        if value:
+            paths[str(_path(value))] = False
+    resolved = config.run_dir / "resolved_config.yaml"
+    if resolved.exists():
+        paths[str(resolved)] = False
+    manifests = {path: {"code": code, "files": _file_manifest(Path(path), code=code)} for path, code in paths.items()}
+    for value in (config.hf_checkpoint, config.reference_checkpoint, config.resume_from):
+        if value:
+            files = manifests[str(_path(value))]["files"]
+            if not any(Path(name).suffix in {".safetensors", ".bin", ".pt", ".distcp"} and item["size"] > 0 for name, item in files.items()):
+                raise PreflightError(f"checkpoint has no nonempty weight shards: {_path(value)}")
+    try:
+        versions = {name: importlib.metadata.version(name) for name in ("ray", "torch", "sglang", "transformer-engine")}
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise PreflightError(f"training environment is incomplete: {exc}") from exc
+    return {"paths": manifests, "versions": versions, "python": sys.version_info[:2], "executable": sys.executable}
+
+
+def _node_visibility(spec: dict[str, Any]) -> dict[str, Any]:
+    errors = []
+    if list(sys.version_info[:2]) != list(spec["python"]) or sys.executable != spec["executable"]:
+        errors.append("Python version/executable differs from driver")
+    for name, expected in spec["versions"].items():
+        try:
+            if importlib.metadata.version(name) != expected:
+                errors.append(f"package version differs: {name}")
+        except importlib.metadata.PackageNotFoundError:
+            errors.append(f"package missing: {name}")
+    for path, expected in spec["paths"].items():
+        try:
+            if _file_manifest(Path(path), code=expected["code"]) != expected["files"]:
+                errors.append(f"staged contents differ: {path}")
+        except (OSError, RuntimeError) as exc:
+            errors.append(str(exc))
+    interfaces = {name for _, name in socket.if_nameindex()}
+    for variable in ("NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME"):
+        value = os.environ.get(variable, "")
+        if not value:
+            continue
+        patterns = value.lstrip("^=").split(",")
+        matches = {name for name in interfaces if any(name == pattern if value.startswith("=") or variable.startswith("GLOO")
+                                                     else name.startswith(pattern) for pattern in patterns)}
+        usable = interfaces - matches if value.startswith("^") else matches
+        if spec.get("multiple_hosts"):
+            usable.discard("lo")
+        if not usable:
+            errors.append(f"{variable} selects no usable network interfaces on this node")
+    if spec.get("imports"):
+        for module in ("torch", "ray", "sglang", "transformer_engine.pytorch", "megatron.training", "deerflow"):
+            try:
+                __import__(module)
+            except Exception as exc:
+                errors.append(f"import {module}: {type(exc).__name__}: {exc}")
+    marker = Path(spec["output_marker"])
+    try:
+        if marker.read_text() != spec["output_token"]:
+            errors.append(f"shared output marker differs: {marker}")
+        if not os.access(marker.parent, os.W_OK | os.X_OK):
+            errors.append(f"output directory is not writable: {marker.parent}")
+    except OSError:
+        errors.append(f"output is not shared with driver: {marker.parent}")
+    if spec.get("adapter"):
+        host, port = spec["adapter"]
+        check = _port_check("adapter", host, port or 0)
+        if not check.ok:
+            errors.append(check.detail)
+        else:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.bind((host, port))
+            except OSError as exc:
+                errors.append(f"adapter cannot bind on rollout manager: {exc}")
+    for endpoint in spec.get("endpoints", []):
+        parsed = urllib.parse.urlparse(endpoint)
+        try:
+            with socket.create_connection((parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)), timeout=5):
+                pass
+        except OSError as exc:
+            errors.append(f"endpoint is unreachable from rollout manager: {parsed.hostname}: {exc}")
+    memory_mib = []
+    if spec.get("required_gpus"):
+        try:
+            output = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], text=True, timeout=10)
+            memory_mib = [int(line.strip()) for line in output.splitlines() if line.strip()]
+            if len(memory_mib) < spec["required_gpus"]:
+                errors.append(f"fewer than the required GPUs on this node: visible={len(memory_mib)}, required={spec['required_gpus']}")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            errors.append(f"GPU inventory failed: {exc}")
+    return {"errors": errors, "gpu_memory_mib": memory_mib}
+
+
+def _worker_environment(environment: dict[str, str]) -> dict[str, str]:
+    names = {"PATH", "HOME", "USER", "LANG", "TMPDIR", "LD_LIBRARY_PATH", "CUDA_HOME", "CPATH", "CPLUS_INCLUDE_PATH", "CUDA_DEVICE_MAX_CONNECTIONS"}
+    inherited = {name: value for name, value in os.environ.items()
+                 if name in names or name.startswith(("NCCL_", "GLOO_", "UCX_", "SP_"))}
+    return inherited | environment
+
+
+def _run_node_probe(command: list[str], *, expected_python: tuple[int, int], **kwargs: Any) -> str:
+    if sys.executable != command[0] or tuple(sys.version_info[:2]) != tuple(expected_python):
+        return json.dumps({"errors": [f"Ray worker Python differs from driver: {sys.executable}; stage/use the same environment when starting Ray"]})
+    return subprocess.check_output(command, **kwargs)
+
+
+def _cluster_preflight(config: TrainingConfig, environment: dict[str, str]) -> dict[str, list[dict[str, Any]]]:
+    try:
+        import ray
+        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+    except ImportError as exc:
+        raise PreflightError(f"Ray is missing from the training environment: {exc}") from exc
+
+    if not _topology_check(config).ok or not _endpoint_check(config).ok:
+        raise PreflightError("invalid parallel topology or unroutable adapter/router endpoint")
+    worker_env = _worker_environment(environment)
+    try:
+        if not ray.is_initialized():
+            ray.init(address=config.ray_address, runtime_env={"env_vars": worker_env})
+    except Exception as exc:
+        raise PreflightError(f"cannot attach to existing Ray cluster {config.ray_address!r}: {exc}") from exc
+    layout = _select_cluster_nodes(config, ray.nodes())
+    required_gpus = 0 if config.rollout_only else config.num_nodes * config.gpus_per_node
+    if config.rollout_only or (not config.colocate and not config.train_only):
+        required_gpus += config.effective_rollout_nodes * config.effective_rollout_gpus_per_node
+    if ray.available_resources().get("GPU", 0) < required_gpus:
+        raise PreflightError(f"existing Ray cluster has fewer than {required_gpus} free GPUs")
+    spec = _visibility_spec(config)
+    output_parent = config.run_dir.parent
+    while not output_parent.exists():
+        output_parent = output_parent.parent
+    script = "import json,sys; from slime_plugins.stackplanner.cli import _node_visibility; print(json.dumps(_node_visibility(json.loads(sys.stdin.read()))))"
+    probe = ray.remote(_run_node_probe)
+    with tempfile.NamedTemporaryFile(mode="w+", prefix=".sp-preflight-", dir=output_parent) as marker:
+        token = os.urandom(24).hex()
+        marker.write(token)
+        marker.flush()
+        spec.update(output_marker=marker.name, output_token=token, imports=True,
+                    multiple_hosts=len({node["NodeID"] for node in layout["actor"] + layout["rollout"]}) > 1)
+        selected = {node["NodeID"]: node for node in layout["actor"] + layout["rollout"]}
+        refs = []
+        for node in selected.values():
+            node_spec = dict(spec)
+            node_spec["required_gpus"] = config.gpus_per_node if node in layout["actor"] else config.effective_rollout_gpus_per_node
+            if node["NodeID"] == layout["rollout"][0]["NodeID"] and not config.train_only:
+                node_spec["adapter"] = (config.adapter_host, config.adapter_port)
+                node_spec["endpoints"] = [_search_r1_identity(config)["endpoint"]]
+                if config.mode is TrainingMode.CENTRAL_ONLY:
+                    node_spec["endpoints"].append(config.frozen_base_url)
+                if config.sglang_router_host not in {"auto", "localhost", "127.0.0.1"}:
+                    node_spec["endpoints"].append(f"http://{config.sglang_router_host}:{config.sglang_router_port}")
+            refs.append(probe.options(
+                num_cpus=0.1, num_gpus=0,
+                scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node["NodeID"], soft=False),
+            ).remote([sys.executable, "-c", script], input=json.dumps(node_spec), env=worker_env,
+                     expected_python=sys.version_info[:2], text=True, stderr=subprocess.STDOUT,
+                     timeout=config.preflight_timeout_seconds))
+        try:
+            results = ray.get(refs, timeout=config.preflight_timeout_seconds + 10)
+            failures = []
+            for node, result in zip(selected.values(), results, strict=True):
+                report = json.loads(result.splitlines()[-1])
+                node["gpu_memory_mib"] = report.get("gpu_memory_mib", [])
+                errors = report["errors"]
+                failures.extend(f"{node['NodeManagerAddress']}: {error}" for error in errors)
+            if failures:
+                raise PreflightError("; ".join(failures))
+        except Exception as exc:
+            for ref in refs:
+                ray.cancel(ref)
+            raise PreflightError(f"cluster visibility failed; stage code/environment/models/data at identical absolute paths and mount shared output: {exc}") from exc
+    return layout
+
+
+def _install_cluster_placement(config: TrainingConfig, layout: dict[str, list[dict[str, Any]]]) -> None:
+    import ray
+    from ray.util.placement_group import placement_group
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
+    from slime.ray import placement_group as native
+
+    def create(num_gpus: int):
+        roles = [(layout["actor"], config.gpus_per_node)]
+        if config.rollout_only:
+            roles = [(layout["rollout"], config.effective_rollout_gpus_per_node)]
+        elif not config.colocate and not config.train_only:
+            roles.append((layout["rollout"], config.effective_rollout_gpus_per_node))
+        bundles = []
+        for nodes, count in roles:
+            for node in nodes:
+                resource = f"node:{node['NodeManagerAddress']}"
+                if resource not in node["Resources"]:
+                    raise PreflightError(f"Ray node affinity resource missing: {resource}")
+                bundles.extend({"GPU": 1, "CPU": 1, resource: 0.001} for _ in range(count))
+        if len(bundles) != num_gpus:
+            raise PreflightError(f"trainer GPU layout changed: expected {len(bundles)}, received {num_gpus}")
+        pg = placement_group(bundles, strategy="PACK")
+        ray.get(pg.ready(), timeout=config.preflight_timeout_seconds)
+        actors = [native.InfoActor.options(scheduling_strategy=PlacementGroupSchedulingStrategy(
+            placement_group=pg, placement_group_bundle_index=index,
+        )).remote() for index in range(num_gpus)]
+        try:
+            locations = ray.get([actor.get_ip_and_gpu_id.remote() for actor in actors], timeout=config.preflight_timeout_seconds)
+        finally:
+            for actor in actors:
+                ray.kill(actor)
+        order = []
+        offset = 0
+        for nodes, count in roles:
+            for node in nodes:
+                indices = list(range(offset, offset + count))
+                if any(locations[index][0] != node["NodeManagerAddress"] for index in indices):
+                    raise PreflightError("Ray placed a GPU bundle outside its configured node")
+                order.extend(sorted(indices, key=lambda index: locations[index][1]))
+                offset += count
+        return pg, order, [locations[index][1] for index in order]
+
+    native._create_placement_group = create
+    original_create_manager = native.create_rollout_manager
+
+    def create_manager(args: Any, pg: Any):
+        from slime.ray import rollout
+
+        manager = rollout.RolloutManager
+
+        class PinnedManager:
+            @staticmethod
+            def options(**kwargs: Any):
+                return manager.options(**kwargs, scheduling_strategy=NodeAffinitySchedulingStrategy(
+                    node_id=layout["rollout"][0]["NodeID"], soft=False,
+                ))
+
+        rollout.RolloutManager = PinnedManager
+        try:
+            return original_create_manager(args, pg)
+        finally:
+            rollout.RolloutManager = manager
+
+    native.create_rollout_manager = create_manager
+
+
+def _run_trainer(entry: str, arguments: list[str]) -> int:
+    config = TrainingConfig.load(os.environ["SP_TRAINING_RESOLVED_CONFIG"])
+    expected = _path(config.slime_path) / ("train_async.py" if config.fully_async else "train.py")
+    if Path(entry).resolve() != expected.resolve():
+        raise PreflightError("trainer entry does not match resolved configuration")
+    environment = {name: value for name, value in os.environ.items()
+                   if name.startswith("SP_") or name in {"PYTHONPATH", "LIBRARY_PATH", "RAY_ADDRESS", "DEER_FLOW_CONFIG_PATH", "TENSORBOARD_DIR"}}
+    layout = _cluster_preflight(config, environment)
+    _install_cluster_placement(config, layout)
+    from slime.utils import arguments as native_arguments
+
+    parse_args = native_arguments.parse_args
+
+    def checked_parse_args(*args: Any, **kwargs: Any):
+        resolved = parse_args(*args, **kwargs)
+        _validate_trainer_args(config, resolved)
+        return resolved
+
+    native_arguments.parse_args = checked_parse_args
+    sys.argv = [entry, *arguments]
+    runpy.run_path(entry, run_name="__main__")
+    return 0
+
+
+def _validate_trainer_args(config: TrainingConfig, args: Any) -> None:
+    expected = {
+        "tensor_model_parallel_size": config.tensor_parallel_size,
+        "pipeline_model_parallel_size": config.pipeline_parallel_size,
+        "context_parallel_size": config.context_parallel_size,
+        "expert_model_parallel_size": config.expert_parallel_size,
+        "rollout_num_gpus": config.effective_rollout_nodes * config.effective_rollout_gpus_per_node,
+        "rollout_num_gpus_per_engine": config.effective_rollout_tp,
+        "num_gpus_per_node": config.effective_rollout_gpus_per_node,
+        "global_batch_size": config.rollout_batch_size * config.samples_per_prompt,
+    }
+    if not config.rollout_only:
+        expected.update(actor_num_nodes=config.num_nodes, actor_num_gpus_per_node=config.gpus_per_node,
+                        data_parallel_size=config.data_parallel_size, colocate=config.colocate)
+    for name, value in expected.items():
+        if getattr(args, name, None) != value:
+            raise PreflightError(f"effective trainer {name}={getattr(args, name, None)!r}; preflight checked {value!r}")
+    if args.global_batch_size % (config.data_parallel_size * args.micro_batch_size):
+        raise PreflightError("global batch size must be divisible by DP * micro_batch_size")
 
 
 def _routing_checks(config: TrainingConfig, router: RoleRouter) -> list[CheckResult]:
@@ -498,6 +892,15 @@ def _routing_checks(config: TrainingConfig, router: RoleRouter) -> list[CheckRes
     return checks
 
 
+def _requires_cluster_launcher(config: TrainingConfig) -> bool:
+    return (
+        config.cluster_preflight
+        or config.num_nodes > 1
+        or bool(config.actor_node_ips or config.rollout_node_ips)
+        or (not config.train_only and (config.effective_rollout_nodes > 1 or not config.colocate))
+    )
+
+
 def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
     slime = _path(config.slime_path)
     entry = slime / ("train_async.py" if config.fully_async else "train.py")
@@ -510,21 +913,31 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
     # Group-relative estimators apply reference KL in the policy loss;
     # PPO consumes its KL coefficient when shaping token rewards.
     uses_kl_loss = config.algorithm in {"grpo", "gspo", "cispo"}
+    launcher = ["-m", "slime_plugins.stackplanner.cli", "--run-trainer"] if _requires_cluster_launcher(config) else []
     args = [
         sys.executable,
+        *launcher,
         str(entry),
         "--actor-num-nodes",
         str(config.num_nodes),
         "--actor-num-gpus-per-node",
         str(config.gpus_per_node),
         "--num-gpus-per-node",
-        str(config.gpus_per_node),
+        str(config.effective_rollout_gpus_per_node),
+        "--rollout-num-gpus",
+        str(config.effective_rollout_nodes * config.effective_rollout_gpus_per_node),
         "--rollout-num-gpus-per-engine",
-        str(config.tensor_parallel_size),
+        str(config.effective_rollout_tp),
+        "--sglang-router-port",
+        str(config.sglang_router_port),
         "--sglang-engine-port-base",
         str(config.sglang_engine_port_base),
         "--hf-checkpoint",
         str(_path(config.hf_checkpoint)),
+        "--tokenizer-model",
+        str(_path(config.tokenizer or config.hf_checkpoint)),
+        "--tokenizer-type",
+        "HuggingFaceTokenizer",
         "--ref-load",
         str(_path(config.reference_checkpoint)),
         "--load",
@@ -595,6 +1008,8 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
     ]
     if uses_kl_loss and config.kl_coefficient != 0:
         args.extend(("--use-kl-loss", "--kl-loss-coef", str(config.kl_coefficient)))
+    if config.sglang_router_host not in {"auto", "127.0.0.1", "localhost"}:
+        args.extend(("--sglang-router-ip", config.sglang_router_host))
     if config.eval_interval > 0:
         args.extend(("--eval-interval", str(config.eval_interval)))
     if config.ole_enabled:
@@ -656,9 +1071,8 @@ def build_plan(config: TrainingConfig) -> LaunchPlan:
         _model_check("actor checkpoint", config.hf_checkpoint),
         _model_check("reference checkpoint", config.reference_checkpoint, require_hf_config=False),
         _tokenizer_check(config),
-        _port_check("adapter port", config.adapter_host, config.adapter_port),
-        _port_check("SGLang/router port", config.sglang_router_host, config.sglang_router_port),
-        _gpu_check(config),
+        _endpoint_check(config),
+        CheckResult("GPU topology", True, "per-node live inventory runs with the cluster launcher or --cluster-preflight"),
         _topology_check(config),
         _output_check(config),
     ]
@@ -712,6 +1126,20 @@ def build_plan(config: TrainingConfig) -> LaunchPlan:
             )
         ),
     }
+    env["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
+    if config.cluster_preflight:
+        try:
+            layout = _cluster_preflight(config, env)
+            checks.append(CheckResult("Ray cluster visibility", True, json.dumps(layout)))
+        except (OSError, RuntimeError, ValueError) as exc:
+            checks.append(CheckResult("Ray cluster visibility", False, str(exc)))
+    else:
+        detail = (
+            "deferred to trainer launch; --cluster-preflight probes existing cluster using CPU tasks"
+            if _requires_cluster_launcher(config)
+            else "not requested; native single-node launch (use --cluster-preflight for live checks)"
+        )
+        checks.append(CheckResult("Ray cluster visibility", True, detail))
     return LaunchPlan(config, roles, tuple(router.table()), build_slime_command(config), env, tuple(checks))
 
 
@@ -981,6 +1409,11 @@ def execute(plan: LaunchPlan) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     try:
+        arguments = list(sys.argv[1:] if argv is None else argv)
+        if arguments and arguments[0] == "--run-trainer":
+            if len(arguments) < 2:
+                raise ValueError("--run-trainer requires an entry path")
+            return _run_trainer(arguments[1], arguments[2:])
         config, _forwarded, print_command = resolve_config(argv)
         plan = build_plan(config)
         _print_plan(plan)

@@ -89,6 +89,13 @@ class TrainingConfig:
     # engine blocks. The router has its own separately configured port.
     sglang_engine_port_base: int = 15000
     ray_address: str = "auto"
+    cluster_preflight: bool = False
+    preflight_timeout_seconds: int = 120
+    actor_node_ips: list[str] = dataclasses.field(default_factory=list)
+    rollout_node_ips: list[str] = dataclasses.field(default_factory=list)
+    rollout_num_nodes: int | None = None
+    rollout_gpus_per_node: int | None = None
+    rollout_tensor_parallel_size: int | None = None
     num_nodes: int = 1
     gpus_per_node: int = 8
     tensor_parallel_size: int = 1
@@ -195,8 +202,54 @@ class TrainingConfig:
                 raise ValueError("OLE owns the rollout and postprocess hooks and requires the checkpointed global data source")
         if self.base_checkpoint_sha256 and not re.fullmatch(r"[0-9a-f]{64}", self.base_checkpoint_sha256):
             raise ValueError("base_checkpoint_sha256 must be a lowercase SHA-256 digest")
-        if self.num_nodes < 1 or self.gpus_per_node < 1:
-            raise ValueError("num_nodes and gpus_per_node must be positive")
+        for name in (
+            "num_nodes", "gpus_per_node", "tensor_parallel_size", "pipeline_parallel_size",
+            "context_parallel_size", "data_parallel_size", "expert_parallel_size",
+            "preflight_timeout_seconds", "rollout_num_nodes", "rollout_gpus_per_node",
+            "rollout_tensor_parallel_size",
+        ):
+            value = getattr(self, name)
+            if value is None and name.startswith("rollout_"):
+                continue
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if not isinstance(self.ray_address, str) or not self.ray_address.strip() or self.ray_address in {"local", "None"}:
+            raise ValueError("ray_address must identify an existing cluster (auto or host:port)")
+        if not isinstance(self.cluster_preflight, bool):
+            raise ValueError("cluster_preflight must be a boolean")
+        for name in ("colocate", "fully_async", "offload"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a boolean")
+        for name, count in (("actor_node_ips", self.num_nodes), ("rollout_node_ips", self.effective_rollout_nodes)):
+            nodes = getattr(self, name)
+            if not isinstance(nodes, list) or any(not isinstance(node, str) or not node.strip() for node in nodes):
+                raise ValueError(f"{name} must be a list of node IPs or hostnames")
+            if nodes and (len(nodes) != count or len(set(nodes)) != count):
+                raise ValueError(f"{name} must contain exactly {count} distinct nodes")
+        if self.colocate and (
+            self.effective_rollout_nodes != self.num_nodes
+            or self.effective_rollout_gpus_per_node != self.gpus_per_node
+            or (self.rollout_node_ips and self.rollout_node_ips != self.actor_node_ips)
+        ):
+            raise ValueError("colocate requires identical actor and rollout nodes and GPU counts")
+        if self.fully_async and self.colocate:
+            raise ValueError("fully_async requires colocate=false")
+        reserved = {
+            "--actor-num-nodes", "--actor-num-gpus-per-node", "--num-gpus-per-node",
+            "--rollout-num-gpus", "--rollout-num-gpus-per-engine", "--colocate",
+            "--tensor-model-parallel-size", "--pipeline-model-parallel-size",
+            "--context-parallel-size", "--expert-model-parallel-size", "--expert-tensor-parallel-size",
+            "--sglang-router-ip", "--sglang-router-port", "--sglang-engine-port-base",
+            "--sglang-pp-size", "--sglang-dp-size", "--sglang-enable-dp-attention",
+            "--sglang-config", "--rollout-external-engine-addrs", "--train-backend",
+            "--megatron-config-path", "--critic-megatron-config-path",
+            "--debug-rollout-only", "--debug-train-only", "--load-debug-rollout-data",
+            "--tokenizer-model", "--tokenizer-type", "--global-batch-size", "--num-steps-per-rollout",
+            "--hf-checkpoint", "--ref-load", "--load", "--save", "--save-hf", "--prompt-data",
+        }
+        options = [arg.split("=", 1)[0].replace("_", "-") for arg in self.extra_slime_args if arg.startswith("--")]
+        if any(any(managed.startswith(option) for managed in reserved) for option in options):
+            raise ValueError("extra_slime_args cannot override managed topology, placement, router, model/data/output paths, tokenizer, or batch options")
         engine_port_limit = self.sglang_engine_port_base + 1024
         if self.sglang_engine_port_base < 1024 or engine_port_limit > 65536:
             raise ValueError("sglang_engine_port_base must reserve a complete 1024-port block within 1024..65535")
@@ -265,6 +318,18 @@ class TrainingConfig:
         raw["experiment"] = self.experiment.value
         raw["decoupling_scope"] = self.decoupling_scope.value
         return raw
+
+    @property
+    def effective_rollout_nodes(self) -> int:
+        return self.rollout_num_nodes if self.rollout_num_nodes is not None else (self.num_nodes if self.colocate else 1)
+
+    @property
+    def effective_rollout_gpus_per_node(self) -> int:
+        return self.rollout_gpus_per_node if self.rollout_gpus_per_node is not None else self.gpus_per_node
+
+    @property
+    def effective_rollout_tp(self) -> int:
+        return self.rollout_tensor_parallel_size if self.rollout_tensor_parallel_size is not None else self.tensor_parallel_size
 
     @property
     def run_dir(self) -> Path:
