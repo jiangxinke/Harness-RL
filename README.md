@@ -26,6 +26,10 @@ and weight synchronization.
 
 ## Repository layout
 
+The [generic training entry](docs/generic_training.md) forwards native arguments
+to the existing slime trainers through `train_harness.py`. Harnesses use the same
+optional generation and reward hooks; selecting StackPlanner is explicit.
+
 Rollout queue correctness and the distinction between batch prefetch, continuous
 in-flight episodes, and token-prefix partial rollout are documented in
 [Partial rollout](docs/partial_rollout.md). Scheduling applies equally to custom
