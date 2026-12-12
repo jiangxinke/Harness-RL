@@ -569,6 +569,8 @@ records explicitly marked calls/results. It counts the actual tokenizer chat
 template, exposed tool schemas and generation prefix, reserving the configured
 reply budget plus 2,048 tokens. Oversized results use native lossless
 externalization and real line reads; unread previews never satisfy source gates.
+Token counts use the actual `input_ids` sequence, including Transformers 5
+`BatchEncoding` returns; mapping fields and batch dimensions are not tokens.
 The private tokenizer path stays outside model/graph state. Native summarization
 still manages subsequent model/tool history, so configure its response reserve
 to match the run. Prefetch also stays below the native summarizer's actual

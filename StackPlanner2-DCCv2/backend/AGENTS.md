@@ -1167,8 +1167,12 @@ Only the final policy/skill-filtered native read/RAG tools may execute; use the
 same runtime tool interceptors and per-run budget. Append host-marked real
 AI/Tool message pairs and capture them before streaming, so transport failure
 cannot erase actual reads. Count the local tokenizer's full chat/tool template
-and reply prefix, with explicit reply reserve plus 2,048 tokens. Keep tokenizer
-paths outside serialized graph/model state. Native externalization preserves
+and reply prefix, with explicit reply reserve plus 2,048 tokens. Normalize tokenizer
+returns to one `input_ids` sequence: Transformers 5 may return a
+`BatchEncoding`, whose length counts fields. Accept flat or singleton-batched
+IDs and reject multiple sequences rather than undercounting. The optional
+`SP_TEST_QWEN_TOKENIZER` regression uses an existing local tokenizer offline.
+Keep tokenizer paths outside serialized graph/model state. Native externalization preserves
 raw results, and only actual visible full reads can establish source coverage.
 An innermost model wrapper marks host pairs visible only after their complete
 original content survives native summarization and input trimming; source access

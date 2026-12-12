@@ -1,6 +1,7 @@
 """Host prefetch exposes actual public source tools within an exact token cap."""
 
 import json
+import os
 
 import pytest
 from langchain_core.messages import HumanMessage
@@ -48,6 +49,64 @@ def test_token_counter_includes_real_chat_template_tools_and_generation_prefix(m
     assert captured["tools"][0]["function"]["name"] == "read_file"
     assert captured["add_generation_prompt"] is True
     assert captured["enable_thinking"] is False
+
+
+@pytest.mark.parametrize("shape", ["list", "batched_list", "encoding", "batched_encoding", "multiple_sequences"])
+def test_token_counter_counts_one_input_sequence_instead_of_encoding_fields(monkeypatch, shape):
+    from transformers import BatchEncoding
+
+    from deerflow.sp import source_prefetch
+
+    ids = list(range(17))
+    result = ids
+    if shape == "batched_list":
+        result = [ids]
+    elif shape == "encoding":
+        result = BatchEncoding({"input_ids": ids, "attention_mask": [1] * len(ids)})
+    elif shape == "batched_encoding":
+        result = BatchEncoding({"input_ids": [ids], "attention_mask": [[1] * len(ids)]})
+    elif shape == "multiple_sequences":
+        result = BatchEncoding({"input_ids": [ids, ids], "attention_mask": [[1] * len(ids)] * 2})
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return result
+
+    monkeypatch.setattr(source_prefetch, "_cached_tokenizer", lambda _: Tokenizer())
+    if shape == "multiple_sequences":
+        with pytest.raises(ValueError, match="one.*sequence"):
+            source_prefetch.count_source_prompt_tokens([HumanMessage(content="Audit original public evidence")], [], _settings(), False)
+    else:
+        assert source_prefetch.count_source_prompt_tokens([HumanMessage(content="Audit original public evidence")], [], _settings(), False) == len(ids)
+
+
+@pytest.mark.skipif(not os.environ.get("SP_TEST_QWEN_TOKENIZER"), reason="Set SP_TEST_QWEN_TOKENIZER to an existing local Qwen tokenizer")
+def test_token_counter_matches_actual_local_qwen_input_ids_with_multiple_tools():
+    from langchain_core.messages import convert_to_openai_messages
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+    from transformers import AutoTokenizer
+
+    from deerflow.sp.source_prefetch import count_source_prompt_tokens
+
+    @tool("read_file")
+    def read_file(path: str, start_line: int, end_line: int) -> str:
+        """Read the specified original public file lines."""
+        return ""
+
+    @tool("grep")
+    def grep(path: str, pattern: str) -> str:
+        """Search the specified original public file."""
+        return ""
+
+    path = os.environ["SP_TEST_QWEN_TOKENIZER"]
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    messages = [HumanMessage(content="Read the complete original evidence, then perform the requested audit.")]
+    tools = [read_file, grep]
+    ids = tokenizer.apply_chat_template(convert_to_openai_messages(messages), tools=[convert_to_openai_tool(tool) for tool in tools], tokenize=True, add_generation_prompt=True, enable_thinking=False, return_dict=False)
+    assert len(ids) > 2
+    settings = SourcePrefetchSettings(tokenizer=path, context_tokens=32768, response_tokens=2048)
+    assert count_source_prompt_tokens(messages, tools, settings, False) == len(ids)
+    assert count_source_prompt_tokens(messages, [read_file], settings, False) < len(ids)
 
 
 @pytest.mark.asyncio

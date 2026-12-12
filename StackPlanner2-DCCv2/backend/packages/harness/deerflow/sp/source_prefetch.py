@@ -67,7 +67,13 @@ def count_source_prompt_tokens(messages: list, tools: list, settings: SourcePref
     kwargs = {"enable_thinking": thinking_enabled} if thinking_enabled is not None else {}
     with _TOKENIZER_LOCK:
         tokenizer = _cached_tokenizer(settings.tokenizer)
-        return len(tokenizer.apply_chat_template(converted, tools=schemas, tokenize=True, add_generation_prompt=True, **kwargs))
+        encoded = tokenizer.apply_chat_template(converted, tools=schemas, tokenize=True, add_generation_prompt=True, **kwargs)
+        token_ids = encoded["input_ids"] if isinstance(encoded, Mapping) else encoded
+        if token_ids and isinstance(token_ids[0], list | tuple):
+            if len(token_ids) != 1:
+                raise ValueError("Source prompt token counting requires exactly one input sequence")
+            token_ids = token_ids[0]
+        return len(token_ids)
 
 
 def mark_prefetch_model_visibility(messages: list, captured: list[dict]) -> None:
