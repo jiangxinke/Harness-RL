@@ -14,27 +14,26 @@ Concurrency is sourced from ``args.sglang_server_concurrency`` and scaled by
 the number of sglang engines to match the per-sample semaphore cap in
 :mod:`slime.rollout.sglang_rollout`.
 
-The worker is intentionally oblivious to slime's higher-level pause /
-weight-update signalling (e.g. ``GenerateState.aborted``). Each in-flight
-generation short-circuits on those signals on its own and surfaces
-:data:`Sample.Status.ABORTED`; the only piece the worker owns is
-**redirecting ABORTED groups back to ``data_buffer``** instead of shipping
-them to training, so the next rollout (with refreshed weights) can pick
-them up.
+The data source owns the worker and snapshots its completed queue after
+pausing admission and draining live episodes. This retains tool state until
+completion instead of reconstructing side-effecting Harness sessions.
+Incomplete custom outputs require an explicit resume contract; request
+cancellation alone never authorizes restarting an episode.
 """
 
 from __future__ import annotations
 
 import asyncio
-import atexit
 import logging
 import queue
 import threading
 import time
 
 from slime.rollout.sglang_rollout import GenerateState, generate_and_rm_group
+from slime.rollout.base_types import iter_samples
 from slime.utils.async_utils import run
 from slime.utils.http_utils import get_rollout_num_engines
+from slime.utils.misc import load_function
 from slime.utils.types import Sample
 
 __all__ = [
@@ -45,32 +44,26 @@ __all__ = [
 logger = logging.getLogger("slime.rollout.fully_async")
 
 
-# Global worker, shared across rollout calls so the queue stays warm.
-_global_worker: AsyncRolloutWorker | None = None
 _worker_lock = threading.Lock()
 
 
 def _get_global_worker(args, data_buffer) -> AsyncRolloutWorker:
-    global _global_worker
+    """Keep the legacy helper name while ownership follows the data source."""
     with _worker_lock:
-        if _global_worker is None or not _global_worker.worker_thread.is_alive():
+        if not hasattr(data_buffer, "consumers"):
+            data_buffer.consumers = {}
+        worker = data_buffer.consumers.get("fully_async")
+        if worker is None:
             logger.info("starting fully-async rollout worker")
-            _global_worker = AsyncRolloutWorker(
+            worker = AsyncRolloutWorker(
                 args, data_buffer, concurrency=args.sglang_server_concurrency * get_rollout_num_engines(args)
             )
-            _global_worker.start()
-        return _global_worker
-
-
-def _stop_global_worker() -> None:
-    global _global_worker
-    with _worker_lock:
-        if _global_worker is not None:
-            _global_worker.stop()
-            _global_worker = None
-
-
-atexit.register(_stop_global_worker)
+            if hasattr(data_buffer, "register_consumer"):
+                data_buffer.register_consumer("fully_async", worker)
+            else:
+                data_buffer.consumers["fully_async"] = worker
+            worker.start()
+        return worker
 
 
 class AsyncRolloutWorker:
@@ -80,8 +73,15 @@ class AsyncRolloutWorker:
     def __init__(self, args, data_buffer, concurrency: int = 10):
         self.args = args
         self.data_buffer = data_buffer
-        self.concurrency = concurrency
+        self.concurrency = max(1, concurrency // getattr(args, "n_samples_per_prompt", 1))
+        self.concurrency *= getattr(args, "fully_async_group_prefetch_factor", 1)
         self.running = True
+        self.paused = False
+        self.condition = threading.Condition()
+        self.active = 0
+        self.admission_paused = False
+        self.error: Exception | None = None
+        self.next_group_id = 0
         self.output_queue: queue.Queue[tuple[int, list[Sample]]] = queue.Queue()
         self.poll_interval = 0.05
         self.worker_thread: threading.Thread | None = None
@@ -90,19 +90,58 @@ class AsyncRolloutWorker:
     # -- public --------------------------------------------------------------
 
     def start(self) -> None:
-        if self.worker_thread is None or not self.worker_thread.is_alive():
+        if self.worker_thread is None:
             self.worker_thread = threading.Thread(target=self._thread_main, name="fully-async-rollout", daemon=True)
             self.worker_thread.start()
 
-    def stop(self) -> None:
+    def pause(self, *, drain=True):
+        with self.condition:
+            previous = self.paused
+            self.paused = True
+            if self.worker_thread is None:
+                self.admission_paused = True
+            while self.running and self.error is None and (not self.admission_paused or (drain and self.active)):
+                self.condition.wait()
+            if self.error is not None:
+                raise self.error
+            return previous
+
+    def resume(self):
+        with self.condition:
+            self.paused = False
+
+    def state_dict(self):
+        with self.condition:
+            if not self.admission_paused or self.active:
+                raise RuntimeError("Pause and drain generation before saving worker state")
+            with self.output_queue.mutex:
+                return {"ready": list(self.output_queue.queue), "next_group_id": self.next_group_id}
+
+    def load_state_dict(self, state):
+        if self.worker_thread is not None:
+            raise RuntimeError("Restore worker state before starting generation")
+        ready = state["ready"]
+        if self.queue_size():
+            raise RuntimeError("Restore worker state only into an empty worker")
+        for result in ready:
+            self.output_queue.put_nowait(result)
+        self.next_group_id = max(state.get("next_group_id", 0), max((gid + 1 for gid, _ in ready), default=0))
+
+    def close(self):
         self.running = False
-        if self.worker_thread and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=5)
+        if self.worker_thread is not None:
+            self.worker_thread.join(timeout=35)
+            if self.worker_thread.is_alive():
+                raise TimeoutError("Live rollout episodes did not drain within 35 seconds")
+
+    stop = close
 
     def get_completed_groups(self, limit: int | None = None) -> list[tuple[int, list[Sample]]]:
         """Consume at most limit groups, preserving surplus groups in FIFO order."""
         if limit is not None and limit < 0:
             raise ValueError("Completed-group limit must be non-negative")
+        if self.error is not None:
+            raise self.error
         completed: list[tuple[int, list[Sample]]] = []
         while limit is None or len(completed) < limit:
             try:
@@ -117,33 +156,39 @@ class AsyncRolloutWorker:
     # -- internals -----------------------------------------------------------
 
     def _thread_main(self) -> None:
-        asyncio.run(self._loop())
+        try:
+            asyncio.run(self._loop())
+        except Exception as error:
+            self.error = error
+        finally:
+            with self.condition:
+                self.running = False
+                self.condition.notify_all()
 
     async def _loop(self) -> None:
         active_tasks: set[asyncio.Task] = set()
         max_concurrent = self.concurrency
-        gid_counter = 0
-
-        while self.running:
+        while self.running or active_tasks:
             try:
                 # Reap done tasks
                 if active_tasks:
                     done = {t for t in active_tasks if t.done()}
                     for t in done:
-                        try:
-                            t.result()  # results already handled in callback
-                        except Exception as e:  # noqa: BLE001
-                            logger.warning("fully-async task crashed: %r", e)
+                        t.result()  # Results are published by the done callback.
                     active_tasks -= done
+                    if done:
+                        await asyncio.sleep(0)
 
                 # Top up.
-                while len(active_tasks) + self.output_queue.qsize() < max_concurrent and self.running:
+                while (
+                    len(active_tasks) + self.output_queue.qsize() < max_concurrent and self.running and not self.paused
+                ):
                     groups = self.data_buffer.get_samples(1)
                     if not groups:
                         break
                     for group in groups:
-                        gid = gid_counter
-                        gid_counter += 1
+                        gid = self.next_group_id
+                        self.next_group_id += 1
                         task = asyncio.create_task(
                             generate_and_rm_group(
                                 self.args,
@@ -155,42 +200,46 @@ class AsyncRolloutWorker:
                         task.add_done_callback(self._make_done_cb(gid))
                         active_tasks.add(task)
 
+                with self.condition:
+                    self.active = len(active_tasks)
+                    self.admission_paused = self.paused
+                    self.condition.notify_all()
+                if self.error is not None:
+                    raise self.error
                 await asyncio.sleep(self.poll_interval)
-            except Exception as e:  # noqa: BLE001
-                logger.exception("fully-async loop iteration error: %s", e)
-                await asyncio.sleep(self.poll_interval)
-
-        if active_tasks:
-            logger.info(
-                "fully-async: waiting for %d in-flight tasks to drain",
-                len(active_tasks),
-            )
-            try:
-                await asyncio.wait(active_tasks, timeout=30)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as error:
+                self.error = error
+                raise
 
     def _make_done_cb(self, gid: int):
         def _cb(done_task: asyncio.Task) -> None:
             try:
                 result = done_task.result()
-            except Exception:  # noqa: BLE001
-                logger.exception("fully-async: process task raised")
-                return
-            if not isinstance(result, list):
-                logger.warning(
-                    "fully-async: generate_and_rm_group returned %r, expected list[Sample]; dropping",
-                    type(result).__name__,
-                )
-                return
-            # Aborted group → requeue, don't ship to training.
-            if any(getattr(s, "status", None) == Sample.Status.ABORTED for s in result):
-                try:
+                if not isinstance(result, list) or not result:
+                    raise TypeError("Generation must return a non-empty group of Samples")
+                samples = list(iter_samples(result))
+                if not samples:
+                    raise ValueError("Generation returned an empty segmented group")
+                if any(s.status in (Sample.Status.ABORTED, Sample.Status.PENDING) for s in samples):
+                    # Tokens cannot reconstruct a closed sandbox or undo tools.
+                    if any(isinstance(sample, list) for sample in result):
+                        raise RuntimeError("Segmented Harness output needs a live-session resume contract")
+                    for sample in result:
+                        path = getattr(sample, "generate_function_path", None) or getattr(
+                            self.args, "custom_generate_function_path", None
+                        )
+                        if path and getattr(load_function(path), "resume_mode", None) not in (
+                            "token_prefix",
+                            "turn_boundary",
+                        ):
+                            raise RuntimeError("Custom Harness must declare a safe resume_mode for interrupted output")
                     self.data_buffer.add_samples([result])
-                except Exception:  # noqa: BLE001
-                    logger.exception("fully-async: failed to requeue aborted group")
-                return
-            self.output_queue.put_nowait((gid, result))
+                    return
+                self.output_queue.put_nowait((gid, result))
+            except asyncio.CancelledError:
+                self.error = RuntimeError("Live rollout was cancelled before it could be checkpointed")
+            except Exception as error:
+                self.error = error
 
         return _cb
 
@@ -213,6 +262,10 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> list[li
     LOG_EVERY = 30.0
 
     while len(collected) < target:
+        if worker.error is not None:
+            raise worker.error
+        if not worker.running:
+            raise RuntimeError("Fully-async worker stopped before completing the rollout batch")
         # Pull whatever's done.
         drained = 0
         for gid, group in worker.get_completed_groups(limit=target - len(collected)):
@@ -236,7 +289,7 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> list[li
 
     # Order by sample.index for determinism (slime convention).
     def _key(group: list[Sample]) -> int:
-        for s in group:
+        for s in iter_samples(group):
             idx = getattr(s, "index", None)
             if idx is not None:
                 return int(idx)

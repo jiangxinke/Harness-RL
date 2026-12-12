@@ -33,21 +33,40 @@ now preserve the existing buffered Sample trees alongside their dataset cursor,
 including IDs, prefixes, masks, logprobs, policy versions and tool metadata.
 The upstream consumer snapshot interface pauses and drains registered background
 consumers before taking the cursor/ready-queue snapshot, then restores admission
-to its previous state. Restored consumer queues remain available until their
-owner registers again. This interface is separate from persisting live sockets
-or sandbox processes; the legacy continuous worker must opt into it before its
-background work is checkpoint-safe. HF model export alone is not full resume.
+to its previous state. The continuous worker now registers with its data source,
+so these snapshots include its FIFO ready queue and next group ID. Restoration
+happens before the worker starts. Each data source owns its worker; an errored
+worker is surfaced rather than silently replaced. Disposal drains live work and
+reports a timeout if episodes cannot finish. No live sockets or sandbox processes
+are serialized. HF model export alone is not full resume; driver-held prefetched
+training batches require an additional checkpoint boundary in `train_async.py`.
+
+The group pool uses `max(1, sample_concurrency // n_samples_per_prompt)`, multiplied
+by `--fully-async-group-prefetch-factor` (default `1`), following pinned upstream.
+The existing per-sample semaphore remains the request limit. Active plus queued
+groups share one bounded pool. Increasing the prefetch factor is explicit and may
+increase policy lag and retained memory; choose it using real measurements.
+
+Complete nested Harness outputs use their leaf Sample identities for ordering.
+Incomplete nested outputs fail with a resume-contract error rather than restarting
+a closed sandbox and replaying tools. Flat native requests retain their prefix;
+custom generators returning interrupted flat Samples must explicitly declare
+`resume_mode = "token_prefix"` or `"turn_boundary"` and honor that contract.
+`abort_mode = "request"` alone only declares cancellation, not resumability.
+The preferred path for a stateful Harness remains keeping its live episode in
+flight while shorter complete groups reach training.
 
 Do not enable token-prefix or episode replay for a custom Harness unless its
 resume contract preserves state and side effects. Continuous-worker weight
-updates, checkpoint persistence, cancellation and nested custom outputs require
-separate validation; queue retention alone does not establish those guarantees.
+updates and live GPU cancellation require separate validation; queue retention
+alone does not establish those guarantees.
 
 ## Verification
 
 ```bash
 PYTHONPATH=slime python -m pytest slime/tests/test_rollout_queue_retention.py -q
 PYTHONPATH=slime python -m pytest slime/tests/test_partial_rollout_state.py -q
+PYTHONPATH=slime python -m pytest slime/tests/test_fully_async_lifecycle.py -q
 ```
 
 The CPU regressions exercise real scheduling/buffering with deterministic fake
@@ -67,3 +86,8 @@ The continuation token budget and data-source `state_dict`/`load_state_dict`
 consumer snapshot interface are adapted from the same upstream revision's
 `slime/rollout/sglang_rollout.py` and `slime/data/data_source.py`, preserving the
 local `slime.rollout.data_source` import path and global-dataset compatibility.
+Worker ownership, pause/drain and group-pool sizing reuse that revision's
+`slime/rollout/fully_async_rollout.py`. Local adaptations preserve the monotonic
+queue group ID on restore, keep the combined active/ready bound, fail explicitly
+on background errors and require declared resume capability instead of replaying
+segmented Harness inputs. No distributed transport service is introduced.
