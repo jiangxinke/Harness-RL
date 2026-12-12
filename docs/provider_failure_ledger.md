@@ -49,10 +49,14 @@ cross-run recovery inference. Pending, unobserved, and untyped failures do not
 trigger this filter. A terminal service error is evidence of a failed provider
 call, not proof that every subsequent policy mistake was caused by it.
 
-This slice changes main only. DCC integration must forward the proxy's child
-callbacks to the real provider and allow the dedicated fail exception to escape
-both its outer exception handler and its policy-exception cleanup handler.
-It must retain DCC's native delivery validation. No frozen checkout was changed.
+The DCC integration retains the observer installed directly on the real provider
+and allows the dedicated fail exception to escape both its outer exception
+handler and its policy-exception cleanup handler. It preserves native delivery
+validation and the proxy's existing callback boundary. Forwarding all proxy
+callbacks to the provider would make the native token collector count one
+response twice; the observer already works without that forwarding. Its parent
+run ID remains unknown when native ancestry is unavailable. No frozen checkout
+was changed. See DCC's `docs/dcc_provider_callbacks.md` for its separate tests.
 
 CPU verification, without an endpoint or GPU:
 
