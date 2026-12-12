@@ -113,8 +113,9 @@ weights. Those are observed response labels, not globally comparable policy
 steps. Neither checkpoint paths nor rollout IDs repair that missing provenance.
 The subsequent [publication-state change](publication_state.md) persists actual
 allocator/completed-publication state in native checkpoints, with CPU regression
-coverage. It has not yet been rerun on GPUs; it does not retroactively repair
-these frozen-run labels or provide a crash-safe publication journal.
+coverage. The DCC run below verifies a real saved publication state; actual cold
+GPU continuation of that state remains a separate check. This change does not
+retroactively repair the older frozen-run labels or provide a crash-safe journal.
 
 ## Native DCC NBA attempt
 
@@ -186,8 +187,45 @@ Artifacts are under
 `/home/aiscuser/zzx/SP/sprl-1212-runs/gpu/dcc-nba-51ea93a-v4`.
 The reused CPU tensor checker writes `zero-update-verification.json`; its result
 is `selected_tensors_entirely_unchanged=false`, with 591,101 changed elements.
-Complete-checkpoint/source verification and a real continuation are separate
-checks; a successful HF export alone does not establish recovery.
+The saved common checkpoint has publication schema1, next version3, last
+completed version2 and no published tag for the newly trained saved model. The
+actual native reader returns the same state. It was saved before the final live
+publication, whose log cannot rewrite the saved snapshot. All 2,486 DCP storage
+references across eight files pass bounds/coverage checks. Two optimizer control
+objects contain step2 and both RNG objects decode with required fields; large
+optimizer tensors were not compared numerically.
+
+Source inspection accounts for 16 consumed roots/32 segments and eight saved
+ready roots/17 segments, without duplicate or missing roots. The latter comprise
+seven two-segment episodes and one three-segment episode; segment rows are not
+extra independently sampled episodes. Real source load/register/snapshot and
+worker queue take methods were exercised on CPU without starting a worker thread.
+That snapshot check is not a GPU training continuation. Full recovery remains
+separate from successful checkpoint/HF export and CPU decoding.
+
+## Main SP native optimization
+
+Frozen main `203102df` ran the generic async entry with the existing optional SP
+hook, native local tools, real train-only GSM8K, a Central-only TP2/DP2 actor,
+two separate rollout GPUs and the frozen research-role endpoint. The corrected
+v2 launch supplies the Tensorboard directory required by the native command;
+its model/data/sampling/budget match v1, which exited before optimization on
+that missing logging setting. V2 completed two updates, full/HF saving and
+exited0 at 13:25:20 UTC. Gradient norms are 3.3934012443 and 3.0784935126.
+
+Independent CPU comparison finds 288,684 and 290,619 changed elements in the
+same two complete projection tensors. All DCP references and HF headers pass
+validation on node-1, where actor rank0 saved them. Source evidence on node-0
+accounts for 16 consumed and eight saved ready roots with sample index24.
+Only necessary small metadata and two HF shards were copied for this inspection;
+that partial evidence copy is not a recoverable full checkpoint or HF export.
+Artifacts are `gpu/sp-local-python-203102d-v2`; the separate report is under
+the private sidecar `sp-v2-artifact-prep` directory on the execution host.
+
+Coder startup/completion and token-F1 rewards do not independently establish a
+bash or Python call. The later [optional tool observer](stackplanner_tool_observer.md)
+uses native paired calls/returns for a new run; it does not retroactively add
+tool evidence to this frozen version or infer Python execution from text.
 
 ## Remaining integration checks
 
