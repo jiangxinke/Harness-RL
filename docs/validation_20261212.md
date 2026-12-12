@@ -311,10 +311,65 @@ Evidence is frozen separately in the private sidecar directories
 and the multinode log audit
 [`final-summary.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/multinode-continuous-log-evidence/final-summary.json),
 [`report.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/multinode-continuous-log-evidence/report.json).
-Complete offline gathering of all rank files, cross-host DCP reference/union
-validation, full replication to both hosts and GPU cold recovery remain pending.
-Head-only missing peer files are not classified as corruption; large optimizer
-tensor values and RNG restoration have not been verified by this check.
+The subsequent offline gathering, full two-host replication and GPU cold
+continuation are documented below. This initial head-only check did not verify
+large optimizer tensor values or RNG restoration, and did not classify missing
+peer files as corruption.
+
+## Joint two-host cold continuation
+
+The offline completed-run gather produced 118 files/131,103,504,967 bytes and
+validated 2,510 DCP storage references across 24 files, plus the 399-tensor,
+38-shard HF export. Both hosts received complete independent local copies and
+passed whole-file SHA checks and native CPU input acceptance. Their complete
+parsed recovery manifests are equal; JSON formatting differs, so each original
+raw manifest digest remains bound to its own host report, while the launch gate
+compares the canonical complete JSON content. This is explicit offline recovery,
+not shared or crash-safe storage.
+
+The continuation retained world12/TP2/DP6, the same observed 8+4 actor placement,
+four separate rollout GPUs, sampling and saved ready queue. It used the generic
+async entry with `--start-rollout-id 2 --num-rollout 4 --save-interval 2`, loading
+native iteration1 and matching `hf-1`, with optimizer/RNG loading enabled.
+`--use-checkpoint-opt-param-scheduler` restores the saved constant schedule:
+without it, the real native CPU scheduler rejects the saved48/new96 sample
+horizons. Both hosts reproduced that failure and passed complete scheduler-state
+loading before GPU launch; no finetuning or load-skip fallback was used.
+
+Actual artifacts are `gpu/multinode-continuous-203102df-resume`; the launcher
+records `2026-12-12T14:27:10Z exit=0`, after full native iteration3 and `hf-3`
+saving. Steps2/3 report gradient norms 1.4555085025749988 and
+2.1964081443164605, finite policy losses, LR1e-6 and successful optimizer calls.
+The two restored batches each contain groups with nonzero reward variance.
+Queue reads consumed8→5→2 ready groups immediately; token/s derived from that
+cached consumption time is not fresh-generation throughput or an end-to-end
+speedup measurement.
+
+Independent post-exit CPU inspection compares every element of the same two
+finite BF16 projection tensors against the exact restored-input `hf-1`, finding
+338,979 and 352,476 changed elements. Delta L2 norms are 0.0016821102343 and
+0.0016848713137. Both decoded optimizer control records have step4; scheduler
+`num_steps=96` retains the saved constant LR/WD configuration. Actual iteration3
+common/publication readers agree on `next_publication_version=5`,
+`last_completed_publication=4`, `saved_model_version=null`; the later live
+publish does not rewrite this saved state.
+
+Source inspection accounts for48 original consumed roots +48 resumed consumed
+roots +64 final ready roots =160 unique allocated IDs, without missing,
+duplicated or buffered roots. The original ready order
+`[6,7,2,12,13,3,11,10]` supplies FIFO groups `[6,7,2]` then `[12,13,3]`;
+native PT dumps sort each selected batch by sample index. Final ready order is
+`[11,10,17,18,19,14,16,15]`: the unconsumed historical suffix remains first.
+Historical112 roots retain literal version1;48 new roots carry observed version3.
+Payload/token/logprob/version hashes are preserved for restored samples.
+
+The bounded audit starts no worker thread, GPU, Ray runtime or process group.
+Selected-tensor changes and small optimizer control records do not establish
+whole-model optimizer numerical equivalence or bitwise RNG replay against an
+uninterrupted control. Evidence is
+[`joint-resume-postrun-prep/postrun-report.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/joint-resume-postrun-prep/postrun-report.json)
+and the two-host acceptance under
+[`multinode-continuous-resume-v2-prep/acceptance/two-host-accepted.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/multinode-continuous-resume-v2-prep/acceptance/two-host-accepted.json).
 
 ## Main SP native optimization and independent CPU acceptance
 
@@ -363,7 +418,7 @@ Coder startup/completion and token-F1 rewards do not independently establish a
 bash or Python call. The later [optional tool observer](stackplanner_tool_observer.md)
 uses native paired calls/returns for a new run; it does not retroactively add
 tool evidence to this frozen version or infer Python execution from text.
-The separate file-tool/observer run remains untested here. SP's failed v1 and
+The separate file-tool/observer attempt is documented below. SP's failed v1 and
 the DCC zero-gradient, policy-failure and provider-error cases above are not
 excluded from this validation record.
 
@@ -399,12 +454,11 @@ neither this candidate nor successful file-tool training is validated here.
 
 ## Remaining integration checks
 
-Joint two-host continuous training, native saving and the bounded CPU artifact
-checks above have completed. End-to-end training speed, independent live-tool
-evidence for main's SP training, DCC continuation, complete offline checkpoint
-gather/validation, full two-host replication and GPU cold recovery remain
-separate pending acceptance checks. Two-node Ray registration alone does not
-establish those remaining results.
+Joint two-host continuous training, full offline gathering/replication, actual
+GPU cold continuation and the bounded CPU checks above have completed.
+End-to-end training speed, successful SP file-tool training and current-DCC
+continuation remain separate pending acceptance checks. Paired tool returns
+alone do not establish OS/Python success or successful model optimization.
 The available blobfuse2 mount passed bidirectional marker reads but failed an
 immediate two-rank CPU DCP load and coherent rename/delete probes; it is not
 accepted as checkpoint storage. An explicitly staged local-filesystem experiment
