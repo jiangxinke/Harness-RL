@@ -81,7 +81,13 @@ def task_from_sample(sample):
     validated = prepare_training_rows([task], bundle=bundle)[0]["metadata"]
     keys = ("source_task_sha256", "protocol", "protocol_sha256", "document_sha256") if task.benchmark == "clause" else ("source_task_sha256", "protocol", "reward_protocol", "dcc_bundle", "dataset_plugin")
     for key in keys:
-        if metadata.get(key) != validated[key]:
+        recorded, expected = metadata.get(key), validated[key]
+        if key == "dcc_bundle":
+            # Nodes may expose the same bundle through different symlink roots.
+            # Only the path is normalized; every other identity field stays strict.
+            recorded = {**recorded, "path": str(Path(recorded["path"]).expanduser().resolve())}
+            expected = {**expected, "path": str(Path(expected["path"]).expanduser().resolve())}
+        if recorded != expected:
             raise ValueError(f"sample {key} does not match private task/protocol")
     return task
 
@@ -220,7 +226,7 @@ def training_bundle_scope(task, metadata, reward_config):
         return
     reference = metadata["dcc_bundle"]["path"]
     configured = reward_config.get("bundle")
-    if not configured or Path(configured).expanduser().resolve() != Path(reference):
+    if not configured or Path(configured).expanduser().resolve() != Path(reference).expanduser().resolve():
         raise ValueError("reward bundle must match the verified training sample")
     previous = os.environ.get("DCC_BUNDLE")
     os.environ["DCC_BUNDLE"] = reference

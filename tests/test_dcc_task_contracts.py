@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
+import shutil
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 
@@ -91,6 +94,91 @@ def test_native_service_free_conversion_and_local_reward(service_free_bundle):
     assert not result.infrastructure_failure, result.detail
     assert result.value == 1
     assert result.components["accuracy"] == 1
+
+
+def test_native_task_reconstruction_accepts_bundle_symlink_alias(service_free_bundle, tmp_path):
+    bundle, tasks, _nba = service_free_bundle
+    row = deepcopy(benchmark_data.prepare_training_rows(tasks, bundle=bundle)[0])
+    alias = tmp_path / "sidecar"
+    alias.symlink_to(bundle.parent, target_is_directory=True)
+    row["metadata"]["dcc_bundle"]["path"] = str(alias / "train")
+    assert benchmark_data.task_from_sample(row) == tasks[0]
+
+
+@pytest.mark.parametrize("configured_alias", [False, True])
+def test_native_bundle_alias_scope_preserves_local_reward_and_environment(
+    service_free_bundle, tmp_path, monkeypatch, configured_alias
+):
+    bundle, tasks, nba = service_free_bundle
+    row = deepcopy(benchmark_data.prepare_training_rows(tasks, bundle=bundle)[0])
+    alias = tmp_path / "sidecar"
+    alias.symlink_to(bundle.parent, target_is_directory=True)
+    reference = str(alias / "train")
+    row["metadata"]["dcc_bundle"]["path"] = reference
+    configuration = {"bundle": reference if configured_alias else str(bundle)}
+    monkeypatch.setenv("DCC_BUNDLE", "previous-episode-bundle")
+    with benchmark_data.training_bundle_scope(tasks[0], row["metadata"], configuration):
+        assert os.environ["DCC_BUNDLE"] == reference
+        answer = "Answer: True. Illegal Operation: A. Problematic Team: B." if nba else "Reversal"
+        result = benchmark_data.dcc_reward(
+            EpisodeOutcome("synthetic-alias-fixture", "", answer, verifier={"benchmark_task": tasks[0]}),
+            configuration,
+        )
+        assert not result.infrastructure_failure, result.detail
+        assert result.value == 1
+    assert os.environ["DCC_BUNDLE"] == "previous-episode-bundle"
+    with pytest.raises(RuntimeError, match="episode cancelled"):
+        with benchmark_data.training_bundle_scope(tasks[0], row["metadata"], configuration):
+            raise RuntimeError("episode cancelled")
+    assert os.environ["DCC_BUNDLE"] == "previous-episode-bundle"
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["public_sha256", "gold_sha256", "tasks_sha256", "split_definition_sha256", "extra", "missing"],
+)
+def test_bundle_alias_keeps_every_other_identity_field_strict(service_free_bundle, tmp_path, field):
+    bundle, tasks, _nba = service_free_bundle
+    row = deepcopy(benchmark_data.prepare_training_rows(tasks, bundle=bundle)[0])
+    alias = tmp_path / "sidecar"
+    alias.symlink_to(bundle.parent, target_is_directory=True)
+    identity = row["metadata"]["dcc_bundle"]
+    identity["path"] = str(alias / "train")
+    if field == "missing":
+        del identity["public_sha256"]
+    else:
+        identity[field] = "tampered"
+    with pytest.raises(ValueError, match="sample dcc_bundle"):
+        benchmark_data.task_from_sample(row)
+
+
+@pytest.mark.parametrize("other", ["test", "identical-copy"])
+def test_bundle_alias_does_not_authorize_another_real_bundle(service_free_bundle, tmp_path, other):
+    bundle, tasks, _nba = service_free_bundle
+    row = deepcopy(benchmark_data.prepare_training_rows(tasks, bundle=bundle)[0])
+    alias = tmp_path / "sidecar"
+    alias.symlink_to(bundle.parent, target_is_directory=True)
+    row["metadata"]["dcc_bundle"]["path"] = str(alias / "train")
+    if other == "test":
+        configured = bundle.parent / "test"
+    else:
+        copied = tmp_path / "same-bytes-other-bundle"
+        shutil.copytree(bundle.parent, copied)
+        configured = copied / "train"
+        assert (configured / "manifest.json").read_bytes() == (bundle / "manifest.json").read_bytes()
+    with pytest.raises(ValueError, match="reward bundle must match"):
+        with benchmark_data.training_bundle_scope(tasks[0], row["metadata"], {"bundle": str(configured)}):
+            pytest.fail("a different real bundle entered the episode scope")
+
+
+def test_native_task_reconstruction_rejects_alias_to_test_partition(service_free_bundle, tmp_path):
+    bundle, tasks, _nba = service_free_bundle
+    row = deepcopy(benchmark_data.prepare_training_rows(tasks, bundle=bundle)[0])
+    alias = tmp_path / "train"
+    alias.symlink_to(bundle.parent / "test", target_is_directory=True)
+    row["metadata"]["dcc_bundle"]["path"] = str(alias)
+    with pytest.raises(ValueError, match="exported train partition"):
+        benchmark_data.task_from_sample(row)
 
 
 @pytest.mark.parametrize("changed_file", ["private/gold.jsonl", "evidence"])
