@@ -4,6 +4,7 @@
 import argparse
 import importlib.util
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -48,7 +49,7 @@ def main(argv=None):
     )
     parser.add_argument("--harness-help", action="help", help="Show wrapper options and exit.")
     parser.add_argument("--harness-trainer", choices=TRAINERS, default="sync", help="Existing trainer to execute.")
-    parser.add_argument("--harness-print-command", action="store_true", help="Print the command and exit.")
+    parser.add_argument("--harness-print-command", action="store_true", help="Preview option names with values hidden and exit.")
     parser.add_argument("--harness-preflight", action="store_true", help="Check native module discovery and exit.")
     argv = list(sys.argv[1:] if argv is None else argv)
     boundary = argv.index("--") if "--" in argv else len(argv)
@@ -63,7 +64,16 @@ def main(argv=None):
         os.pathsep + environment["PYTHONPATH"] if environment.get("PYTHONPATH") else ""
     )
     if options.harness_print_command:
-        print(shlex.join(["env", f"PYTHONPATH={environment['PYTHONPATH']}", *command]))
+        # Native plugins accept arbitrary credentials, paths and JSON. Do not
+        # rely on a list of known secret flags or print the inherited environment.
+        preview = ["python", f"slime/{entry.name}"]
+        for arg in native:
+            name, separator, _ = arg.partition("=")
+            if re.fullmatch(r"--[A-Za-z][A-Za-z0-9_-]*", name):
+                preview.append(name + ("=<redacted>" if separator else ""))
+            else:
+                preview.append("<redacted>")
+        print(shlex.join(preview))
     if options.harness_preflight:
         return preflight()
     if options.harness_print_command:

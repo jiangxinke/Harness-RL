@@ -101,19 +101,26 @@ class RolloutDataSource(DataSource):
             self.dataset = None
 
     def get_samples(self, num_samples):
-        # TODO further improve code
+        if num_samples < 0:
+            raise ValueError("Cannot request a negative number of prompt groups")
         if self.dataset is not None:
-            if self.sample_offset + num_samples <= len(self.dataset):
-                prompt_samples = self.dataset.samples[self.sample_offset : self.sample_offset + num_samples]
-                self.sample_offset += num_samples
-            else:
-                prompt_samples = self.dataset.samples[self.sample_offset :]
-                num_samples -= len(prompt_samples)
-                self.epoch_id += 1
-                if self.args.rollout_shuffle:
-                    self.dataset.shuffle(self.epoch_id)
-                prompt_samples += self.dataset.samples[:num_samples]
-                self.sample_offset = num_samples
+            size = len(self.dataset)
+            if num_samples and not size:
+                raise ValueError("Cannot sample from an empty prompt dataset")
+            if not 0 <= self.sample_offset <= size:
+                raise ValueError("Checkpoint prompt offset is outside the current dataset")
+            prompt_samples = []
+            # Rotate only on the next read so exact boundaries retain the same
+            # checkpoint cursor as successive single-group calls.
+            while len(prompt_samples) < num_samples:
+                if self.sample_offset == size:
+                    self.epoch_id += 1
+                    if self.args.rollout_shuffle:
+                        self.dataset.shuffle(self.epoch_id)
+                    self.sample_offset = 0
+                end = min(size, self.sample_offset + num_samples - len(prompt_samples))
+                prompt_samples.extend(self.dataset.samples[self.sample_offset : end])
+                self.sample_offset = end
         else:
             prompt_samples = [Sample() for _ in range(num_samples)]
 
@@ -205,6 +212,8 @@ class RolloutDataSourceWithBuffer(RolloutDataSource):
         Return num_samples samples
         """
 
+        if num_samples < 0:
+            raise ValueError("Cannot request a negative number of prompt groups")
         samples = self._get_samples_from_buffer(num_samples)
         num_samples -= len(samples)
 

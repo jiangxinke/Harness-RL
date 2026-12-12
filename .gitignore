@@ -17,3 +17,14 @@ __pycache__/
 /wandb/
 *.log
 *.pid
+
+# Keep local training metadata private even with a custom run directory.
+resolved_config.yaml
+environment.json
+command.txt
+completion_audit.json
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template

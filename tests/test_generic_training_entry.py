@@ -25,7 +25,7 @@ def launcher():
 
 
 @pytest.mark.parametrize("trainer,filename", [("sync", "train.py"), ("async", "train_async.py")])
-def test_preview_preserves_native_hooks_and_shell_sensitive_values(launcher, monkeypatch, capsys, trainer, filename):
+def test_preview_omits_environment_and_arbitrary_hook_values(launcher, monkeypatch, capsys, trainer, filename):
     monkeypatch.setenv("PYTHONPATH", "/existing path:/another")
     native = [
         "--rollout-batch-size",
@@ -50,14 +50,22 @@ def test_preview_preserves_native_hooks_and_shell_sensitive_values(launcher, mon
 
     assert launcher.main(["--harness-trainer", trainer, "--harness-print-command", "--", *native]) == 0
 
-    command = shlex.split(capsys.readouterr().out)
-    assert command == [
-        "env",
-        f"PYTHONPATH={ROOT / 'slime'}:/existing path:/another",
-        sys.executable,
-        str(ROOT / "slime" / filename),
-        *native,
+    preview = shlex.split(capsys.readouterr().out)
+    assert preview[:2] == ["python", f"slime/{filename}"]
+    assert preview[2:] == [item if item.startswith("--") else "<redacted>" for item in native]
+
+
+def test_preview_redacts_inline_options_and_preserves_dispatch(launcher, monkeypatch, capsys):
+    native = ["--plugin-key=private", "--config", '{"secret":"private"}', "--actor-num-nodes", "123"]
+    calls = []
+    monkeypatch.setattr(launcher.os, "execve", lambda *args: calls.append(args))
+    launcher.main(["--harness-print-command", "--", *native])
+    assert shlex.split(capsys.readouterr().out)[2:] == [
+        "--plugin-key=<redacted>", "--config", "<redacted>", "--actor-num-nodes", "<redacted>"
     ]
+    assert not calls
+    launcher.main(["--", *native])
+    assert calls[0][1][2:] == native
 
 
 def test_dispatch_executes_only_existing_entry_and_preserves_environment(launcher, monkeypatch):
@@ -128,7 +136,7 @@ def test_preflight_success_is_module_discovery_only(launcher, monkeypatch, capsy
     assert launcher.main(["--harness-preflight", "--harness-print-command"]) == 0
 
     output = capsys.readouterr().out
-    assert str(ROOT / "slime/train.py") in output
+    assert "python slime/train.py" in output
     assert "GPU/ABI compatibility, hooks, files, and Ray connectivity are unchecked" in output
 
 
