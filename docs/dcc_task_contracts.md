@@ -205,3 +205,65 @@ langchain_core/langchain_openai/langgraph/openai/pydantic/yaml；动态工具分
 `tests/conftest.py` 对父进程的 sys.path 注入不会自动传到转换 CLI 子进程，三条绝对 PYTHONPATH 必须导出。
 现有 data 测试的 `lexical_resource` 只替换 TextMetrics，不能据其通过声称真实 NLTK/ROUGE/BERT 资源可用；
 FinMR/NBA 提取相关已有 fake HTTP 测试也不是外部服务验收。
+
+## 后续：独立 LoRA 的零方差采样与 actor guard
+
+本段记录前述基线审计后的修复。`experiments/dcc_20261104/train_lora.py` 仍使用自己的
+优化、发布和恢复循环；上述逐调用 weight-version 证明及其他公共修复的边界继续适用。
+
+默认每个预算 step 只收集一轮 8 题 × 8 条 trajectory。组内优势全零时，原始 rollout 仍落盘，
+metrics/status 标明 `zero_variance=true`、`skipped_update=true`；跳过 `optimizer.step()`，
+即使 AdamW 已有动量也不会用零梯度再改参数。空优化批次的 KL 和 logprob difference 为 null。
+原来的有界重采样改为显式 `--resample-zero-variance`，
+并以正整数 `--max-rollout-attempts` 限制每个 step 的总轮数（含第一轮，默认上限 8）。
+仅设置上限不会启用重采样；启用后达到上限仍无方差，会保留全部原始轮次并停止诊断，沿用旧实验的耗尽行为。
+基础 reward、标签、优势公式、每题分组、混训配额和固定评测划分保持原定义。
+
+`--steps` 是总 rollout-round 预算位置：默认零方差轮次也消费一个 step，最多收集
+`64 × steps` 条完整 episode；显式重采样时上界为 `64 × steps × max_rollout_attempts`。
+基础设施失败的既有有限重试独立记录，未完成请求的 token 消耗不计入这些完整 episode 计数。
+问题采样与 cosine LR 仍使用该轮次位置；不会为了补齐成功更新数无限取新题。
+metrics 的 `step/completed_rounds` 和 recovery 的 `step` 表示已消费预算位置，
+`completed_updates` 表示实际执行 `optimizer.step()` 的次数；仍须结合有限梯度和 adapter delta 判断更新是否有效。
+`rollout_attempts/sampled_episodes/sampled_episodes_total` 显示本 step 的轮数、完整 episode 数和累计数。
+终态为 `sample_budget_exhausted`；`TRAINING_COMPLETE` 内容改为实际 optimizer 调用次数，允许为 0。
+依赖旧 `step` 或该文件判断“学了多少步”的外部分析应改读 `completed_updates`。
+
+每轮（包括 skip）checkpoint 保存已消费 sampler 状态、实际更新数、累计 episode 数和
+`zero_variance_sampling` 策略。恢复校验禁止静默切换该策略；没有策略字段的历史 checkpoint
+按原先的“启用、最多八轮”处理，需要显式 opt-in 才能恢复。历史 checkpoint 未记载的累计 episode 数保持 null。
+恢复时 `--steps` 仍是总预算终点，例如恢复 `step002` 并指定 `--steps 3`，只再消费一轮。
+
+旧实验迁移命令如下；`TORCHRUN_ARGS` 复用已有节点/rank 配置，数据、endpoint、协议和 run ID 使用原值：
+
+```bash
+torchrun "${TORCHRUN_ARGS[@]}" experiments/dcc_20261104/train_lora.py \
+  --config "$LORA_CONFIG" --server "$ACTOR_SERVER" --steps "$ROUND_BUDGET" \
+  --resample-zero-variance --max-rollout-attempts 8
+# 恢复旧 checkpoint 时，在同一命令中再加 --resume "$OLD_RECOVERY"。
+```
+
+省略这两个重采样参数即为新的默认策略；从旧策略改用默认策略应开独立新 trial。
+actor 的 `top_p` 现在复用共享 `slime_plugins.stackplanner.sampling.validate_builtin_sampling`：
+主配置和每个 row-specific 配置都在加载 ML 模型前校验，worker 在 adapter 创建前复查，
+并向 benchmark hook 传递有效 `rollout_top_p`。训练 `top_p != 1` 被拒绝；
+frozen/eval 的既有采样设置保持原语义。这里只补全 nucleus replay 缺失时的拒绝路径。
+
+验证：此前四组独立测试基线 **36 passed，0.57s**；新增
+`tests/test_dcc_lora_sampling_policy.py` **29 例**与四组基线合跑 **65 passed，5.41s**。
+新增测试执行真实 `main()` 的预算/采样/持久化/优化循环，用真实 CPU tensors、AdamW 和 PPO loss，
+在模型、分布式通信与 serving 边界使用明确的 fixtures；这不是原生 Harness 或 GPU/服务集成验收。
+覆盖同步与整批预取、全零批次恢复、已有动量时跳过更新、零/非零批次的实际更新计数、
+显式重采样成功/耗尽、旧 checkpoint 策略迁移、row-specific/worker guard，以及 stdlib 隔离进程中
+在任何 ML/agent runtime 导入前拒绝不支持的 actor top-p。
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 /tmp/sprl-1212-cpu/bin/python -m pytest -p no:cacheprovider \
+  tests/test_dcc_lora_sampling_policy.py \
+  experiments/dcc_20261104/test_mixing.py \
+  experiments/dcc_20261104/test_classification_advantages.py \
+  experiments/dcc_20261104/test_coverage_sampling.py \
+  experiments/dcc_20261104/test_training_async.py -q
+```
+
+沿用上文三条绝对 PYTHONPATH；未启动 GPU、Ray、模型服务或外部评分，未新增依赖。

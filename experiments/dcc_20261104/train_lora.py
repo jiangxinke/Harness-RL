@@ -87,6 +87,61 @@ def group_advantages(rewards):
     return result
 
 
+def positive_int(value):
+    result = int(value)
+    if result < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return result
+
+
+def zero_variance_sampling_policy(resample=False, max_attempts=8):
+    if not isinstance(resample, bool):
+        raise ValueError("resample_zero_variance must be a boolean")
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+        raise ValueError("max_rollout_attempts must be a positive integer")
+    return {"resample_zero_variance": resample, "max_rollout_attempts": max_attempts if resample else 1}
+
+
+def validate_resume_sampling_policy(policy, recovery):
+    # Historical runs always tried up to eight rounds. Keeping that sampling
+    # distribution on resume now requires the same explicit opt-in as a new run.
+    saved = recovery.get("zero_variance_sampling", zero_variance_sampling_policy(True, 8))
+    if policy != saved:
+        raise ValueError("cannot resume with a different zero-variance sampling policy; start an explicit new trial")
+
+
+def validate_actor_sampling(config):
+    from slime_plugins.stackplanner.sampling import validate_builtin_sampling
+
+    top_p = config.get("top_p", 1.0) if isinstance(config, dict) else config.top_p
+    validate_builtin_sampling(SimpleNamespace(rollout_top_p=top_p), {})
+
+
+class ZeroVarianceExhausted(RuntimeError):
+    pass
+
+
+def collect_with_sampling_policy(collect, policy, on_zero_variance=None):
+    """Consume one round by default; distribution-changing retries are explicit."""
+    sampled_episodes = 0
+    for attempt in range(policy["max_rollout_attempts"]):
+        batch = collect(attempt)
+        sampled_episodes += len(batch["episodes"])
+        zero_variance = not any(abs(value) > 1e-8 for value in batch["advantages"])
+        batch.update(zero_variance=zero_variance, skipped_update=zero_variance,
+                     rollout_attempts=attempt + 1, sampled_episodes=sampled_episodes)
+        if not zero_variance:
+            return batch
+        retry = policy["resample_zero_variance"] and attempt + 1 < policy["max_rollout_attempts"]
+        if on_zero_variance is not None:
+            on_zero_variance(batch, retry)
+        if not policy["resample_zero_variance"]:
+            return batch
+    raise ZeroVarianceExhausted(
+        f"{policy['max_rollout_attempts']} rounds without reward variance; diagnosis required, no update counted"
+    )
+
+
 def validate_resume_protocol(config, recovery):
     for key, default in (("question_sampling", "random"), ("advantage_protocol", "scalar-zscore-v1")):
         if config.get(key, default) != recovery.get(key, default):
@@ -180,15 +235,19 @@ def episode(job):
 
 def _episode(job):
     row, index, step, server, adapter_name, model = job
-    from slime.utils.types import Sample
-    from slime_plugins.stackplanner.benchmark_training import generate
     from slime_plugins.stackplanner.generate import (
         _adapter_service,
         _load_training_config,
     )
 
+    config = _load_training_config()
+    validate_actor_sampling(config)
+    from slime.utils.types import Sample
+    from slime_plugins.stackplanner.benchmark_training import generate
+
     args = SimpleNamespace(
         hf_checkpoint=model,
+        rollout_top_p=config.top_p,
         sglang_router_ip=server.split(":")[0],
         sglang_router_port=int(server.split(":")[1]),
         sglang_tool_call_parser="qwen25",
@@ -198,7 +257,7 @@ def _episode(job):
         # on that entry too; they use the base model without the actor adapter.
         stackplanner_frozen_base_url=f"http://{server}/v1",
     )
-    service = _adapter_service(args, _load_training_config())
+    service = _adapter_service(args, config)
     service.adapter.generation_kwargs = args.generation_kwargs
     base = Sample(
         prompt=row["prompt"],
@@ -353,12 +412,17 @@ def validate_rollout_environment(config):
         rows = [json.loads(line) for line in handle if line.strip()]
     if not rows:
         raise ValueError("training data must not be empty")
+    configurations = {None: config}
+    for path in {row.get("_training_config") for row in rows}:
+        if path not in configurations:
+            configurations[path] = json.loads(Path(path).read_text())
+        validate_actor_sampling(configurations[path])
     if config.get("advantage_protocol") == "classification-components-v1":
         from slime_plugins.stackplanner.classification_rewards import (
             classification_partial_weight,
         )
 
-        checked, configurations = set(), {}
+        checked = set()
         for row in rows:
             path = row.get("_training_config")
             dataset = row.get("metadata", {}).get("benchmark_task", {}).get("metadata", {}).get("dcc", {}).get("dataset")
@@ -388,7 +452,63 @@ def validate_rollout_environment(config):
         client.session.close()
 
 
-def main():
+def parse_arguments(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--server", required=True)
+    parser.add_argument("--endpoints", type=Path, help="private JSON list of {server, host} replicas")
+    parser.add_argument(
+        "--serving-node", help="SSH host when inference runs on a different node"
+    )
+    parser.add_argument(
+        "--local-root",
+        type=Path,
+        default=Path(tempfile.gettempdir()) / "stackplanner-lora",
+    )
+    parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--moe-expert-group-size", type=int, default=1)
+    parser.add_argument("--steps", type=positive_int, default=50,
+                        help="Rollout-round budget; a skipped zero-variance round still consumes one step")
+    parser.add_argument("--resample-zero-variance", action="store_true",
+                        help="Opt in to drawing another complete round after zero within-question variance")
+    parser.add_argument("--max-rollout-attempts", type=positive_int, default=8,
+                        help="Positive round limit per step, including the first; used only with --resample-zero-variance")
+    parser.add_argument("--fully-async", action=argparse.BooleanOptionalAction, default=None,
+                        help="Overlap the next complete rollout batch with the current update")
+    parser.add_argument("--cosine-lr", action="store_true")
+    parser.add_argument("--warmup-steps", type=int, default=5)
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--long-smoke", action="store_true")
+    parser.add_argument("--tiny-smoke", action="store_true")
+    parser.add_argument("--acceptance-file", type=Path)
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_arguments(argv)
+    from serving import load_endpoints, route_row
+
+    endpoints = load_endpoints(args.endpoints, args.server, args.serving_node)
+    cfg = json.loads(Path(args.config).read_text())
+    validate_actor_sampling(cfg)
+    sampling_policy = zero_variance_sampling_policy(args.resample_zero_variance, args.max_rollout_attempts)
+    # Workers load this same schema. Detect incompatible runtime fields before
+    # allocating GPUs or loading eight copies of the base model.
+    from slime_plugins.stackplanner.config import TrainingConfig
+
+    TrainingConfig.from_mapping(cfg)
+    validate_native_optimizer_config(cfg)
+    if cfg["samples_per_prompt"] != 8 or cfg["rollout_batch_size"] != 8:
+        raise ValueError("native FSDP trainer requires 8 questions x 8 trajectories")
+    if cfg.get("advantage_protocol") == "classification-components-v1" and cfg["reward_function"] not in CLASSIFICATION_REWARD_FUNCTIONS:
+        raise ValueError("classification advantages require the bounded classification reward")
+    recovery_info = json.loads((args.resume / "recovery.json").read_text()) if args.resume else {}
+    if args.resume:
+        validate_resume_protocol(cfg, recovery_info)
+        validate_resume_sampling_policy(sampling_policy, recovery_info)
+    fully_async = resolve_async_mode(cfg, args.fully_async)
+    validate_rollout_environment(cfg)
+
     from functools import partial
 
     import torch
@@ -406,48 +526,6 @@ def main():
     from transformers import AutoModelForCausalLM
     from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeDecoderLayer
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--server", required=True)
-    parser.add_argument("--endpoints", type=Path, help="private JSON list of {server, host} replicas")
-    parser.add_argument(
-        "--serving-node", help="SSH host when inference runs on a different node"
-    )
-    parser.add_argument(
-        "--local-root",
-        type=Path,
-        default=Path(tempfile.gettempdir()) / "stackplanner-lora",
-    )
-    parser.add_argument("--workers", type=int, default=16)
-    parser.add_argument("--moe-expert-group-size", type=int, default=1)
-    parser.add_argument("--steps", type=int, default=50)
-    parser.add_argument("--fully-async", action=argparse.BooleanOptionalAction, default=None,
-                        help="Overlap the next complete rollout batch with the current update")
-    parser.add_argument("--cosine-lr", action="store_true")
-    parser.add_argument("--warmup-steps", type=int, default=5)
-    parser.add_argument("--resume", type=Path)
-    parser.add_argument("--long-smoke", action="store_true")
-    parser.add_argument("--tiny-smoke", action="store_true")
-    parser.add_argument("--acceptance-file", type=Path)
-    args = parser.parse_args()
-    from serving import load_endpoints, route_row
-
-    endpoints = load_endpoints(args.endpoints, args.server, args.serving_node)
-    cfg = json.loads(Path(args.config).read_text())
-    # Workers load this same schema. Detect incompatible runtime fields before
-    # allocating GPUs or loading eight copies of the base model.
-    from slime_plugins.stackplanner.config import TrainingConfig
-
-    TrainingConfig.from_mapping(cfg)
-    validate_native_optimizer_config(cfg)
-    if cfg["samples_per_prompt"] != 8 or cfg["rollout_batch_size"] != 8:
-        raise ValueError("native FSDP trainer requires 8 questions x 8 trajectories")
-    if cfg.get("advantage_protocol") == "classification-components-v1" and cfg["reward_function"] not in CLASSIFICATION_REWARD_FUNCTIONS:
-        raise ValueError("classification advantages require the bounded classification reward")
-    if args.resume:
-        validate_resume_protocol(cfg, json.loads((args.resume / "recovery.json").read_text()))
-    fully_async = resolve_async_mode(cfg, args.fully_async)
-    validate_rollout_environment(cfg)
     root = Path(cfg["output_root"]) / cfg["run_id"]
     root.mkdir(parents=True, exist_ok=True)
     os.environ["SP_TRAINING_LOCAL_ROOT"] = str(args.local_root)
@@ -524,9 +602,9 @@ def main():
         set_peft_model_state_dict(
             model, load_file(str(args.resume / "adapter_model.safetensors"))
         )
-        start_step = int(
-            json.loads((args.resume / "recovery.json").read_text())["step"]
-        )
+        start_step = int(recovery_info["step"])
+    completed_updates = int(recovery_info.get("completed_updates", start_step))
+    sampled_episodes = recovery_info.get("sampled_episodes", None if args.resume else 0)
     optimizer = torch.optim.AdamW(trainable, lr=cfg["learning_rate"], weight_decay=0)
     if args.resume:
         optimizer.load_state_dict(
@@ -780,7 +858,7 @@ def main():
             }))
             temporary.replace(status_path)
 
-        for rollout_attempt in range(8):
+        def collect_attempt(rollout_attempt):
             from mixing import dataset_metrics, sample_questions
 
             selected = question_sampler.sample(step) if coverage_sampling else sample_questions(rows, rng, step)
@@ -807,7 +885,8 @@ def main():
             def record_result(value, episodes=episodes, step=step, rollout_attempt=rollout_attempt):
                 episodes[value["index"]] = value
                 collected = sum(x is not None for x in episodes)
-                report_progress(phase="rollout", completed_updates=step,
+                report_progress(phase="rollout", completed_updates=completed_updates,
+                         completed_rounds=step, batch_step=step,
                          collected=collected,
                          rollout_attempt=rollout_attempt + 1,
                          latest_reward=value["reward"],
@@ -843,6 +922,7 @@ def main():
             # ones. Keep each sample's advantage and full-episode
             # denominator attached; the objective is unchanged.
             ordered_segments = sorted(active_segments, key=lambda item: len(item[0]["tokens"]))
+            zero_variance = not ordered_segments
             unscheduled_token_slots = sum(
                 max(len(item[0]["tokens"]) for item in active_segments[offset:offset + world])
                 for offset in range(0, len(active_segments), world)
@@ -861,6 +941,10 @@ def main():
                     "clip_epsilon": cfg.get("clip_epsilon", 0.2),
                     "advantage_components": advantage_components,
                     "questions": selected,
+                    "zero_variance": zero_variance,
+                    "skipped_update": zero_variance,
+                    "zero_variance_sampling": sampling_policy,
+                    "rollout_attempt": rollout_attempt + 1,
                 },
                 staged_rollout,
             )
@@ -875,27 +959,12 @@ def main():
                 # The complete native batch above is durable before refusing
                 # an update. Do not retry until a more convenient batch passes.
                 status_path.write_text(json.dumps({
-                    "phase": "needs_diagnosis", ("batch_step" if background else "completed_updates"): step,
+                    "phase": "needs_diagnosis", "batch_step": step,
+                    **({} if background else {"completed_updates": completed_updates, "completed_rounds": step}),
                     "reason": "rollout quality gate", "issues": issues,
                     "rollout_file": rollout_file, "datasets": dataset_metrics(episodes),
                 }))
                 raise RuntimeError("rollout quality gate: " + "; ".join(issues))
-            if not any(abs(value) > 1e-8 for value in advantages):
-                status_path.write_text(
-                    json.dumps(
-                        {
-                            "phase": "needs_diagnosis" if rollout_attempt == 7 else "resampling",
-                            "rollout_attempt": rollout_attempt + 1,
-                            ("batch_step" if background else "completed_updates"): step,
-                            "reason": "no within-question reward variance",
-                            "rewards": rewards,
-                        }
-                    )
-                )
-                print(json.dumps({"phase": "zero_variance_round", "step": step, "attempt": rollout_attempt + 1, "reward_mean": statistics.mean(rewards)}), flush=True)
-                if rollout_attempt == 7:
-                    raise RuntimeError("eight rounds without reward variance; diagnosis required, no update counted")
-                continue
             return {
                 "episodes": episodes, "advantages": advantages, "segments": ordered_segments,
                 "advantage_components": advantage_components,
@@ -906,14 +975,30 @@ def main():
                 "coverage": question_sampler.statistics() if coverage_sampling else {},
                 "policy_name": name,
                 "policy_version": policy_version, "batch_step": step,
+                "rollout_file": rollout_file,
             }
+
+        def record_zero_variance(batch, retry):
+            report_progress(
+                phase="resampling" if retry else "needs_diagnosis" if sampling_policy["resample_zero_variance"] else "skipped_update",
+                completed_updates=completed_updates, completed_rounds=step, batch_step=step,
+                reason="zero_variance", zero_variance=True, skipped_update=True,
+                rollout_attempts=batch["rollout_attempts"], sampled_episodes=batch["sampled_episodes"],
+                zero_variance_sampling=sampling_policy, rollout_file=batch["rollout_file"],
+            )
+            print(json.dumps({"phase": "zero_variance_round", "step": step,
+                              "attempt": batch["rollout_attempts"], "skipped_update": True,
+                              "resampling": retry, "reward_mean": statistics.mean(batch["rewards"])}), flush=True)
+
+        return collect_with_sampling_policy(collect_attempt, sampling_policy, record_zero_variance)
 
     previous_name = None
     publication_id = uuid4().hex[:12]
     prefetch = RolloutPrefetch(fully_async) if rank == 0 else None
     if rank == 0:
         print(json.dumps({"phase": "execution_mode", "fully_async": fully_async,
-                          "prefetch_batches": int(fully_async), "max_policy_lag": int(fully_async)}), flush=True)
+                          "prefetch_batches": int(fully_async), "max_policy_lag": int(fully_async),
+                          "zero_variance_sampling": sampling_policy}), flush=True)
     try:
         for step in range(start_step, args.steps):
             begun = time.monotonic()
@@ -951,9 +1036,11 @@ def main():
                     )
                     publication = [None]
                 except Exception as exc:  # noqa: BLE001 -- broadcast publication failure to all ranks.
-                    if "eight rounds without reward variance" in str(exc) or "rollout quality gate:" in str(exc):
+                    if isinstance(exc, ZeroVarianceExhausted) or "rollout quality gate:" in str(exc):
                         (root / "status.json").write_text(json.dumps({
-                            "phase": "needs_diagnosis", "completed_updates": step,
+                            "phase": "needs_diagnosis", "completed_updates": completed_updates,
+                            "completed_rounds": step, "zero_variance": isinstance(exc, ZeroVarianceExhausted),
+                            "skipped_update": True,
                             "reason": str(exc),
                         }))
                     print(json.dumps({"phase": "rollout_preparation_error", "error": str(exc)[:1000]}), flush=True)
@@ -979,15 +1066,22 @@ def main():
                     rewards, rollout_seconds = batch["rewards"], batch["rollout_seconds"]
                     sampler_state = batch["sampler_state"]
                     payload[0] = batch["segments"]
-                    payload[1] = {key: batch.get(key) for key in ("batch_step", "policy_name", "policy_version")}
+                    payload[1] = {key: batch.get(key) for key in (
+                        "batch_step", "policy_name", "policy_version", "zero_variance", "skipped_update", "sampled_episodes",
+                    )}
                 except Exception as exc:  # noqa: BLE001 -- broadcast failure before all ranks unwind.
                     payload[0] = {"error": type(exc).__name__}
             dist.broadcast_object_list(payload, src=0, group=control_group)
             if isinstance(payload[0], dict) and "error" in payload[0]:
                 raise RuntimeError("rollout collection failed: " + payload[0]["error"])
             segments = payload[0]
+            skipped_update = payload[1]["skipped_update"]
+            if sampled_episodes is not None:
+                sampled_episodes += payload[1]["sampled_episodes"]
             if rank == 0:
-                progress(phase="backward", completed_updates=step, segments=len(segments))
+                progress(phase="skipped_update" if skipped_update else "backward",
+                         completed_updates=completed_updates, completed_rounds=step,
+                         zero_variance=payload[1]["zero_variance"], skipped_update=skipped_update, segments=len(segments))
             backward_begun = time.monotonic()
             if rank == 0 and fully_async and step + 1 < args.steps:
                 prefetch.submit(step + 1, step, collect_rollout,
@@ -1017,7 +1111,7 @@ def main():
                 values, ppo_values = forward_loss(
                     sample, advantage if active else 0.0, denominator, scale=world / 64,
                     diagnostic_context={
-                        **payload[1], "completed_updates": step, "rank": rank,
+                        **payload[1], "completed_updates": completed_updates, "rank": rank,
                         "scheduled_segment_index": index * world + rank if active else None,
                         "rank_segment_index": index, "padding": not active,
                     },
@@ -1046,7 +1140,9 @@ def main():
                 offset += parameter.numel()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0))
             before = [p.detach().clone() for p in trainable]
-            optimizer.step()
+            if not skipped_update:
+                optimizer.step()
+                completed_updates += 1
             delta = (
                 sum(
                     float((p.detach() - old).square().sum())
@@ -1064,6 +1160,14 @@ def main():
             if rank == 0:
                 metrics = {
                     "step": step + 1,
+                    "completed_rounds": step + 1,
+                    "completed_updates": completed_updates,
+                    "zero_variance": batch["zero_variance"],
+                    "skipped_update": skipped_update,
+                    "rollout_attempts": batch["rollout_attempts"],
+                    "sampled_episodes": batch["sampled_episodes"],
+                    "sampled_episodes_total": sampled_episodes,
+                    "zero_variance_sampling": sampling_policy,
                     "reward_mean": statistics.mean(rewards),
                     "reward_std": statistics.pstdev(rewards),
                     "reward_min": min(rewards),
@@ -1072,9 +1176,9 @@ def main():
                     "nonzero_advantage_rate": sum(abs(x) > 1e-8 for x in advantages)
                     / 64,
                     "loss": float(stats[0]) / world,
-                    "kl": float(stats[1] / stats[3]),
+                    "kl": float(stats[1] / stats[3]) if stats[3] else None,
                     "kl_estimator": "old-to-new-k3",
-                    "logprob_difference": float(stats[2] / stats[3]),
+                    "logprob_difference": float(stats[2] / stats[3]) if stats[3] else None,
                     "ppo_diagnostics": summarize_ppo_diagnostics(stats[4:], cfg.get("clip_epsilon", 0.2)),
                     "grad_norm": grad_norm,
                     "adapter_delta_l2": delta,
@@ -1127,6 +1231,9 @@ def main():
                 torch.save(optimizer.state_dict(), staged_recovery / "optimizer.pt")
                 (staged_recovery / "recovery.json").write_text(
                     json.dumps({"step": step + 1, "seed": cfg["seed"],
+                                "completed_updates": completed_updates,
+                                "sampled_episodes": sampled_episodes,
+                                "zero_variance_sampling": sampling_policy,
                                 "question_sampling": cfg.get("question_sampling", "random"),
                                 "advantage_protocol": cfg.get("advantage_protocol", "scalar-zscore-v1"),
                                 "reward_function": cfg["reward_function"],
@@ -1142,19 +1249,26 @@ def main():
                 (root / "status.json").write_text(
                     json.dumps(
                         {
-                            "phase": "training",
-                            "completed_updates": step + 1,
+                            "phase": "skipped_update" if skipped_update else "training",
+                            "completed_updates": completed_updates,
+                            "completed_rounds": step + 1,
                             "recovery": str(recovery),
                             "metrics": metrics,
                         },
                         indent=2,
                     )
                 )
-                progress(phase="checkpoint_saved", completed_updates=step + 1)
+                progress(phase="checkpoint_saved", completed_updates=completed_updates,
+                         completed_rounds=step + 1, zero_variance=batch["zero_variance"], skipped_update=skipped_update,
+                         recovery=str(recovery))
             dist.barrier(group=control_group)
         if rank == 0:
             save_adapter(model, root / "final-adapter", adapter_parameters)
-            (root / "TRAINING_COMPLETE").write_text(str(args.steps) + "\n")
+            (root / "TRAINING_COMPLETE").write_text(str(completed_updates) + "\n")
+            progress(phase="sample_budget_exhausted", completed_updates=completed_updates,
+                     completed_rounds=max(start_step, args.steps), sampled_episodes=sampled_episodes,
+                     zero_variance=bool(args.steps > start_step and skipped_update),
+                     skipped_update=bool(args.steps > start_step and skipped_update))
     finally:
         # Stop the collector before closing its process pool: retries may still
         # need to submit work while an exceptional exit drains the pending batch.
