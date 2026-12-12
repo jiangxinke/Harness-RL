@@ -25,6 +25,7 @@ from pydantic import PrivateAttr
 
 from .generate import (
     EpisodeDeadlineExceeded,
+    FrozenProviderInfrastructureError,
     _abort_factory,
     _aborted_sample,
     _adapter_service,
@@ -459,6 +460,10 @@ async def _generate_episode(args, base_sample, evaluation):
         await _abort_factory(factory, episode_id=episode_id)
         _persist_failure(output, "cancelled", "CancelledError")
         raise
+    except FrozenProviderInfrastructureError as exc:
+        _persist_failure(output, "infrastructure_error", type(exc).__name__,
+                         diagnostics={"provider_errors": exc.provider_errors})
+        raise
     except Exception as exc:
         termination = _exception_policy_termination(exc)
         if factory is not None and termination:
@@ -468,6 +473,10 @@ async def _generate_episode(args, base_sample, evaluation):
             except asyncio.CancelledError:
                 await _abort_factory(factory, episode_id=episode_id)
                 _persist_failure(output, "cancelled", "CancelledError")
+                raise
+            except FrozenProviderInfrastructureError as failure:
+                _persist_failure(output, "infrastructure_error", type(failure).__name__,
+                                 diagnostics={"provider_errors": failure.provider_errors})
                 raise
             except Exception:
                 pass
