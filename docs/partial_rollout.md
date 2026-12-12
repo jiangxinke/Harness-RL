@@ -61,6 +61,27 @@ resume contract preserves state and side effects. Continuous-worker weight
 updates and live GPU cancellation require separate validation; queue retention
 alone does not establish those guarantees.
 
+## Weight publication boundary
+
+The existing Megatron actor now pauses admission and drains live complete groups
+before its weight updater publishes a new policy. The manager hooks reuse pinned
+upstream `pause_rollout_admission` / `resume_rollout_admission`, with `drain=True`
+for the local worker. Its existing engine pause/flush/continue and distributed
+barriers remain responsible for the transfer. Queued groups retain their historical
+versions; they are not relabeled or discarded. Already-paused consumers remain
+paused, including nested publication scopes. For full HF updates through disk,
+the actor-group scope covers both checkpoint export and the subsequent engine
+reload; resuming immediately after export would be too early.
+
+This conservative boundary waits for the longest live episode on update steps.
+It preserves warm-queue overlap between updates and avoids silently generating
+one group across a publication boundary. It does not claim an uninterrupted GPU
+request can safely span arbitrary weight replacement. CPU tests exercise real
+worker threads and synthetic policy changes/tool effects, plus production actor
+and disk-coordinator methods with RPC doubles. Real GPU/Ray/NCCL validation remains
+separate. Existing training/rollout logprob and explicit TIS settings still govern
+off-policy learning from queued older-policy groups.
+
 ## Verification
 
 ```bash

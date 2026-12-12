@@ -598,6 +598,24 @@ class RolloutManager:
     def load(self, rollout_id=None):
         self.data_source.load(rollout_id)
 
+    def pause_rollout_admission(self):
+        worker = getattr(self.data_source, "consumers", {}).get("fully_async")
+        if worker is None:
+            return True
+        was_paused = worker.paused
+        try:
+            return worker.pause(drain=True)
+        except BaseException:
+            if not was_paused:
+                worker.resume()
+            raise
+
+    def resume_rollout_admission(self, was_paused):
+        if not was_paused:
+            worker = getattr(self.data_source, "consumers", {}).get("fully_async")
+            if worker is not None:
+                worker.resume()
+
     def offload(self):
         self.health_monitoring_pause()
         for srv in self.servers.values():

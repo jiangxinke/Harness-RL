@@ -614,7 +614,16 @@ class MegatronTrainRayActor(TrainRayActor):
 
         with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
             print_memory("before update_weights")
-            self.weight_updater.update_weights()
+            was_paused = True
+            if dist.get_rank() == 0:
+                pause_admission = getattr(self.rollout_manager, "pause_rollout_admission", None)
+                if pause_admission is not None:
+                    was_paused = ray.get(pause_admission.remote())
+            try:
+                self.weight_updater.update_weights()
+            finally:
+                if not was_paused:
+                    ray.get(self.rollout_manager.resume_rollout_admission.remote(was_paused))
             print_memory("after update_weights")
 
             if getattr(self.args, "keep_old_actor", False):

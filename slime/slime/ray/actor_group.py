@@ -163,13 +163,19 @@ class RayTrainGroup:
         if not self._full_disk_weight_update_enabled():
             return ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
 
-        weight_version = self._disk_weight_version + 1
-        disk_weight_dir = Path(self.args.update_weight_disk_dir) / f"weight_v{weight_version:06d}"
-        ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
-        self._disk_weight_version = weight_version
-        if self._release_train_enabled():
-            self.release()
-        self._reload_rollout_weights_from_disk(disk_weight_dir, str(weight_version))
+        pause = getattr(self._rollout_manager, "pause_rollout_admission", None)
+        was_paused = ray.get(pause.remote()) if pause is not None else True
+        try:
+            weight_version = self._disk_weight_version + 1
+            disk_weight_dir = Path(self.args.update_weight_disk_dir) / f"weight_v{weight_version:06d}"
+            ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
+            self._disk_weight_version = weight_version
+            if self._release_train_enabled():
+                self.release()
+            self._reload_rollout_weights_from_disk(disk_weight_dir, str(weight_version))
+        finally:
+            if not was_paused:
+                ray.get(self._rollout_manager.resume_rollout_admission.remote(was_paused))
 
     def onload(self):
         return ray.get([actor.wake_up.remote() for actor in self._actor_handlers])
