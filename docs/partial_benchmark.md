@@ -3,8 +3,8 @@
 `scripts/benchmark_partial_rollout.py` measures rollout scheduling against an
 **already running, explicitly selected SGLang HTTP endpoint**. It starts no
 SGLang server, Ray cluster, model engine or optimizer. Run it only when the coordinator
-allocates the endpoint. This change has only CPU fixture results; no live endpoint
-measurements have been collected.
+allocates the endpoint. [Qwen3-8B validation](validation_20261212.md) records a real
+fixed-workload measurement and its limits; this protocol also has CPU fixtures.
 
 Native logging already covers rollout duration, response tokens and prefix-cache
 statistics. The additional report supplies finite-dataset identity conservation,

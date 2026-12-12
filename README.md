@@ -64,6 +64,11 @@ in-flight episodes, and token-prefix partial rollout are documented in
 [Partial rollout](docs/partial_rollout.md). Scheduling applies equally to custom
 Harnesses; an unfinished episode is not a rewarded training group.
 
+[Measured Qwen3-8B results](docs/validation_20261212.md) report real rollout
+comparisons, optimizer updates and the remaining integration checks.
+[Multi-node training](docs/multinode_training.md) covers existing Ray clusters,
+node placement and visibility requirements.
+
 ```text
 .
 ├── StackPlanner2-DCCv2/              # Native SP; independent Git checkout
