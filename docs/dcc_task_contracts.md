@@ -1,8 +1,8 @@
-# DCC 任务训练契约审计（2026-12-12）
+# DCC 任务训练契约与边界
 
-范围是 DCC 合并中的工作树；只审查真实入口，新增独立 CPU 契约测试。
-没有启动 GPU、Ray、模型服务、RAGFlow 或外部评分，也没有把 fixture 的正确答案当作真实任务训练结果。
-下述行号对应审计时源码；公共合并及后续修复可能移动行号。
+本文说明 DCC 原生数据、奖励、分组、训练及恢复的契约。
+源码行号用于定位接口，后续修改可能移动行号。合成 fixture 仅用于检查接口行为，
+不能作为真实任务训练、模型质量或部署成功的证据。
 
 ## 数据到奖励
 
@@ -75,140 +75,75 @@ CLAUSE 固定 bundle 的原生 prepare 会验证 4025/501/500 的划分和源 me
 公共 `benchmark_training.generate(..., evaluation=True)` 仍先做 train-only reconstruction（`359`），
 并在 `360` 拒绝非 train，不能直接拿此 hook 做 held-out test rollout；应走独立原生推理/离线评分路径。
 
-审计基线发现的限制及后续修复：
+采样与版本边界：
 
-- `benchmark_training.generate:334` 丢弃 sampling_params，未经过 `generate.generate:336` 新加的
-  effective top-p 拒绝逻辑；`config.py:321` 的检查只匹配原 generate 点路径，benchmark 点/冒号路径均绕过。
-  LoRA 的重算（`train_lora.py:580`）只有全词表温度 softmax，不具备 nucleus replay。
-  主控已先在主分支提交共享 `sampling.validate_builtin_sampling`，再由 DCC benchmark 入口在
-  worker/tool 执行前复用；配置检查同时覆盖 benchmark 的点与冒号路径。训练拒绝有效 args 或
-  单次调用 top_p!=1，eval 保留原行为。独立 LoRA 尚未接入此修复，不能把公共 guard 视为覆盖它。
-- `benchmark_training.py:374` 仍用 HF 目录作 model_version，`agent/trajectory.py:28` 的 TurnRecord
-  无逐调用 weight-version 字段。LoRA 在 `train_lora.py:234` 事后把 sample.metadata.model_version 改为 adapter 名，
-  并记录 batch policy version；这是依赖自有屏障的 episode/batch 标识，不是逐模型调用的版本证明。
-- `train_lora.py:783,883` 固定对零方差 round 重采样，最多八轮，无显式 opt-in。
-  这是旧实验现存行为，与本轮任务要求“改变采样分布的策略只显式可选”有差距，需独立修复/对照。
+- benchmark 入口在 worker/tool 执行前复用共享
+  `sampling.validate_builtin_sampling`；配置检查覆盖点与冒号两种入口写法。
+  没有 nucleus replay 时，训练拒绝有效配置或单次调用的 `top_p != 1`；
+  eval 保留原定义。独立 LoRA 也接入相同 guard，详见下文。
+- HF 目录和 adapter 名只能表示 checkpoint 或 episode/batch 身份，不能证明每次模型调用
+  的真实行为策略版本。逐调用版本、跨重启策略滞后和未中断轨迹等价性必须另行核验。
+- 独立 LoRA 的零方差重采样是显式、有界的可选策略，默认不启用。
+  它不经过公共 continuous-worker 或公共 source checkpoint。
 
 ## 最短真实 Qwen 训练切片
 
-优先 NBA inline + 公共 trainer：没有 RAGFlow 或 judge；现成 `clause_central.yaml` 可复用 Qwen3-8B 架构，
-显式覆盖 NBA 数据与 `dcc_reward`。本机已只读确认
-`/home/aiscuser/data/eg/models/Qwen3-8B` 有 config/tokenizer 和五个 safetensors 分片，
-config 为 36 层、hidden=4096、FFN=12288、Qwen3 dense。
-该工作树没有 `data/`、`models/`、`third_party/` 或 `.benchmark-data`；没有在本侧任务验证 Megatron 转换权重、
-GPU训练环境、可用分配、Ray/SGLang/frozen 服务或跨节点共享路径。
-不能因模型目录存在就声称可立即训练。
+准备原生 NBA 数据时，先核对公开来源 pin、完整源文件与许可，再复用
+`StackPlanner2-DCCv2/dcc_harness/preprocessing/rulearena.py` 和固定 split exporter。
+由原生 exporter 生成私有 train/test bundle，再用
+`scripts/prepare_benchmark_training.py` 导出仅 train 的 JSONL。
+保持完整规则、场景族隔离、标签及 protocol，不把 gold 或 test 写入模型可见输入。
+公开来源与划分定义位于 `StackPlanner2-DCCv2/configs/dcc/`。
 
-本地 NBA 数据候选与缺失证据（2026-12-12，只读检查）：
+可复现训练需要以下输入与服务：
 
-| 候选 | 检查结果 |
-| --- | --- |
-| `/home/aiscuser/zzx/SP/{harness/Harness-RL,potential/Harness-RL,sprl-1212-worktrees/DCC}/StackPlanner2-DCCv2/.benchmark-data/rulearena-nba-v1/bundle/public/tasks.jsonl` | 三处均不存在；Release 尚无本机已安装证据。 |
-| 上述三个根目录下 `StackPlanner2-DCCv2/.benchmark-data/rulearena-nba-80-20-v1/{train,test}/public/tasks.jsonl` | 六个 manifest 均不存在；不能复用手册所述的已导出 173/43 划分。 |
-| 上述三个根目录下 `dcc-data/nba_train.jsonl`、`data/nba_train.jsonl`、根 `.benchmark-data` | 均不存在。 |
-| `/home/aiscuser/data/eg` | `public` 仅见 `squad-v1.1-20261204`；相关 authoring/preparations manifests 的文件名属于 SQuAD 工作流，没有 NBA bundle 的路径证据。未读取这些私有 manifests 内容。 |
-| DCC 与 `potential/Harness-RL` 的 `StackPlanner2-DCCv2/configs/dcc/{releases,sources,splits}/rulearena-nba*.json` | 存在，分别是包 pin、上游文件 pin、固定划分定义；这些描述不是数据 bundle。 |
+- 可用 Qwen 模型及匹配 tokenizer，由配置指定模型路径。
+- 完整且互相隔离的原生 train/test bundle、训练 JSONL 与匹配的 reward 配置。
+- 原生 StackPlanner runtime 及相应轻量/训练依赖；使用项目提供的安装说明，
+  不以 stub 替代真实 Harness 导入或外部评分。
+- 由调度者提供可访问的 actor/rollout 资源和服务地址。冻结角色需要独立、可用的模型服务；
+  其权重、身份和请求路径必须与可训练 actor 隔离。
+- 有界的 episode、工具、上下文和响应预算。规则读取及交付仍需通过原生完整验收，
+  不以截断必需来源、放松奖励或跳过完整覆盖来规避预算问题。
 
-搜索覆盖 `/home/aiscuser/data/eg` 和 `/home/aiscuser/zzx/SP`，使用 `rg --files --hidden --no-ignore --follow`，
-排除 `.git/node_modules/.venv/__pycache__`；没有找到 `rulearena-nba-v1.tar.gz`、NBA `tasks.jsonl`、
-`nba_train.jsonl` 或源文件 `comp_0/1/2.json`、`reference_rules.txt`、`auto_test.py`。
-未打开 gold、未打印私有样本、未下载数据。
-`docs/NBA_training.md:169` 的“服务器已安装”是既有文档记录，未提供可在本机核实的绝对安装路径；
-其 `$DCC_WORK_ROOT` 仍为占位符。因此本侧结论是上述搜索范围内缺少数据，不能断言所有挂载或远端均无数据。
-
-准备数据复用现有 CLI，输出到新私有目录（以下命令未执行）：
+先准备配置并验证，再使用已有训练入口：
 
 ```bash
-export DCC_ROOT=/absolute/path/to/Harness-RL
-export DCC_DATA_ROOT=/absolute/private/new-dcc-data
-export PYTHONPATH="$DCC_ROOT/slime:$DCC_ROOT/StackPlanner2-DCCv2:$DCC_ROOT/StackPlanner2-DCCv2/backend/packages/harness"
-python "$DCC_ROOT/StackPlanner2-DCCv2/scripts/dcc_preprocess.py" download \
-  --release rulearena-nba-v1 --output "$DCC_DATA_ROOT/nba-release"
-python "$DCC_ROOT/StackPlanner2-DCCv2/scripts/dcc_split.py" export \
-  --bundle "$DCC_DATA_ROOT/nba-release/bundle" \
-  --definition "$DCC_ROOT/StackPlanner2-DCCv2/configs/dcc/splits/rulearena-nba-80-20-v1.json" \
-  --output "$DCC_DATA_ROOT/nba-split"
-python "$DCC_ROOT/scripts/prepare_benchmark_training.py" \
-  --tasks "$DCC_DATA_ROOT/nba-split/train/public/tasks.jsonl" \
-  --bundle "$DCC_DATA_ROOT/nba-split/train" --output "$DCC_DATA_ROOT/nba_train.jsonl"
+python train_stackplanner.py --config "$TRAINING_CONFIG"
 ```
 
-下载复用已 pin 的 195463-byte Release 描述与 SHA-256（`configs/dcc/releases/rulearena-nba-v1.json`）；
-已有归档可用 `--archive` 离线安装。下载权限和网络未验证。无需下载整个 NBA 源仓库，也无需执行原 auto_test.py。
-在 repo 根目录，使用已验收 GPU 环境、转换 checkpoint 和实际服务地址，最小真实更新命令可由
-`docs/NBA_training.md:194` 的 TRAIN_ARGS 原样构造，并指定：
+`TRAINING_CONFIG` 使用本地私有配置；模型、数据、runtime、输出目录、服务地址和
+资源拓扑均由该配置及调度环境提供，不能从本说明推断具体机器或部署已经就绪。
+选择 native benchmark hook、原生数据转换和奖励；持续后台采集另选 native
+fully-async consumer，不能只依据 driver 的预取开关判断启用。
+
+完整恢复需要 native model/optimizer/RNG、source/consumer、分组和 publication 状态。
+HF 导出只用于模型权重，不等价于完整恢复。恢复必须核对源协议与身份、已消费和
+ready 队列、历史 token/logprob/mask/版本及原生 optimizer 更新，不能重标历史版本。
+实际可行性仍取决于依赖、资源放置、checkpoint 可见性及原生完整任务链路。
+
+## CPU 契约检查与依赖
+
+使用项目依赖环境，按原生脚本文档设置源码导入路径；下列命令不包含本机环境路径：
 
 ```bash
-python train_stackplanner.py --config configs/clause_central.yaml \
-  --run-id UNIQUE_RUN_ID --mode central-only \
-  --stackplanner-path "$DCC_ROOT/StackPlanner2-DCCv2" \
-  --deer-flow-config-path "$DCC_ROOT/StackPlanner2-DCCv2/configs/stackplanner_benchmarks.yaml" \
-  --megatron-path "$MEGATRON_ROOT" --hf-checkpoint "$QWEN3_MODEL" --tokenizer "$QWEN3_MODEL" \
-  --reference-checkpoint "$QWEN3_TORCH_DIST" \
-  --data-path "$DCC_DATA_ROOT/nba_train.jsonl" \
-  --reward-function slime_plugins.stackplanner.benchmark_data:dcc_reward \
-  --reward-config "{\"bundle\":\"$DCC_DATA_ROOT/nba-split/train\"}" \
-  --frozen-model "$FROZEN_MODEL_NAME" --frozen-base-url "$FROZEN_BASE_URL" \
-  --ray-address "$RAY_ADDRESS" --output-root "$DCC_RUN_ROOT" \
-  --data-limit 2 --train-steps 2 --samples-per-prompt 4 --rollout-batch-size 1 \
-  --checkpoint-save-mode weights_only --no-dry-run
+python -m pytest -q tests/test_dcc_task_contracts.py
+python -m pytest -q tests/test_dcc_lora_sampling_policy.py
 ```
 
-这条命令继承 YAML 的单节点训练 TP2 与独立 rollout 资源配置；资源不足时要按已分配拓扑配置
-`num_nodes/gpus_per_node/TP/PP/CP`、rollout 分卡以及路由/引擎端口，不能把此示例认作双机验证。
-`weights_only` 仅验证更新和导出；中断恢复验收必须另用 `full`。
-actor/frozen/辅助模型必须支持工具调用，frozen endpoint 需要所有 rollout 节点可达，
-模型、native source、数据 train/test bundle 和输出路径也必须按实际节点可见。
-公共 `slime/tools/convert_hf_to_torch_dist.py` 是已有转换入口，不能把原 HF 目录直接当 torch-dist。
-若采用独立 LoRA 路径，还须 PEFT/FSDP、兼容的 Qwen3MoE 环境与模型、可动态 load/unload LoRA 的 SGLang 服务，
-以及至少八道可用训练题；现有脚本按 Qwen3MoeDecoderLayer wrap/优化，不能直接把本机 dense 8B 当已验证替代。
+契约 fixture 检查 train/test bundle 的路径与身份、固定划分及训练样本重建；
+采样 fixture 检查 opt-in、轮次上限、零方差 skip、预算和恢复协议。
+这些测试只说明合成输入下的接口行为，不证明 GPU/Ray、模型服务、原生真实任务
+完成、有效学习或外部评分成功。
 
-FinRE-only 也可走既有 `dcc_files`、无需 judge/RAGFlow；必须先从原固定 FinAuditing 分区导出文件 transport，
-保留同级 test/definition，再在私有 train manifest 选择 FinRE 后用原转换 CLI。
-默认 FinAuditing 三任务混训仍需 RAGFlow 及 FinMR judge，不能因最前两题是 FinRE 就认定另外两任务服务已验收。
+原生 NBA/FinAuditing 数据读取及奖励可能需要 `python-dotenv`、`pydantic-settings`、
+`scikit-learn` 和相应 LangChain/LangGraph/OpenAI 依赖；具体以原生包声明和使用的
+任务入口为准。FinMR 的 judge、RAGFlow 路线的检索服务与 CLAUSE 的 pin 资源另有要求。
+缺失依赖或服务应记录为未验证/基础设施失败，不伪装为任务零分或成功。
 
-## 独立 CPU 验证与依赖
+## 独立 LoRA 的零方差采样与 actor guard
 
-新测试 `tests/test_dcc_task_contracts.py` 直接使用真实 native prepare/render/split/label/scorer，
-不替换 Harness 模块、不伪造外部判分。合成 NBA inline/FinRE files fixtures 不需要 RAG 索引；
-测试还在训练 context 缓存预热后修改同级 test 的证据或标签，验证重新取样被拒绝。
-另用真实 `dcc_harness.data.load_tasks` 验证独立评测 full-test 的完整集合、train 排除和源 fingerprint；
-既有同类 selection 单测替换了该模块，本测试补足这个实际 loader 的契约缺口。
-
-```bash
-export PYTHONPATH="$PWD/slime:$PWD/StackPlanner2-DCCv2:$PWD/StackPlanner2-DCCv2/backend/packages/harness"
-PYTHONDONTWRITEBYTECODE=1 /tmp/sprl-1212-cpu/bin/python -m pytest -p no:cacheprovider \
-  tests/test_dcc_task_contracts.py -q
-PYTHONDONTWRITEBYTECODE=1 /tmp/sprl-1212-cpu/bin/python -m pytest -p no:cacheprovider \
-  experiments/dcc_20261104/test_mixing.py \
-  experiments/dcc_20261104/test_classification_advantages.py \
-  experiments/dcc_20261104/test_coverage_sampling.py \
-  experiments/dcc_20261104/test_training_async.py -q
-```
-
-主控统一补齐正常依赖后，新测试结果为 **8 passed，2.46s**，没有 stub/skip。
-此前真实 FinRE scorer 的缺失依赖定位到 `sklearn`，没有修改官方 scorer 来绕过。
-四组既有独立 LoRA 测试 **36 passed，0.57s**。
-两个公共 benchmark 测试由主控统一运行，本侧任务未重复运行。
-
-`tests/test_sp_benchmark_data.py` 的轻量依赖为 pytest、PyYAML、Pydantic 2、python-dotenv、
-pydantic-settings，以及 FinRE excerpt 的 scikit-learn/tqdm、judge callback HTTP 契约测试的 openai/httpx。
-`tests/test_sp_benchmark_training.py:14` 会另启隔离 pytest；还需 langchain-core、langchain、
-langgraph、langchain-openai、jsonschema、torch、aiohttp、Transformers 及其正常依赖。
-递归查看 native eager-import 链的 183 个本地模块，外部顶层为 dotenv/jsonschema/langchain/
-langchain_core/langchain_openai/langgraph/openai/pydantic/yaml；动态工具分支仍以实际 traceback 为准，
-不据此安装整套 frontend/Gateway/CUDA 依赖。
-
-注意 Python 发行包名是 `python-dotenv`（import dotenv）、`scikit-learn`（import sklearn）、
-`PyYAML`（import yaml）。实际 traceback 已定位
-`StackPlanner2-DCCv2/dcc_harness/evaluation/dcc_official/finre.py:13` 的 sklearn 导入。
-`tests/conftest.py` 对父进程的 sys.path 注入不会自动传到转换 CLI 子进程，三条绝对 PYTHONPATH 必须导出。
-现有 data 测试的 `lexical_resource` 只替换 TextMetrics，不能据其通过声称真实 NLTK/ROUGE/BERT 资源可用；
-FinMR/NBA 提取相关已有 fake HTTP 测试也不是外部服务验收。
-
-## 后续：独立 LoRA 的零方差采样与 actor guard
-
-本段记录前述基线审计后的修复。`experiments/dcc_20261104/train_lora.py` 仍使用自己的
+`experiments/dcc_20261104/train_lora.py` 使用自己的
 优化、发布和恢复循环；上述逐调用 weight-version 证明及其他公共修复的边界继续适用。
 
 默认每个预算 step 只收集一轮 8 题 × 8 条 trajectory。组内优势全零时，原始 rollout 仍落盘，
@@ -245,25 +180,6 @@ torchrun "${TORCHRUN_ARGS[@]}" experiments/dcc_20261104/train_lora.py \
 
 省略这两个重采样参数即为新的默认策略；从旧策略改用默认策略应开独立新 trial。
 actor 的 `top_p` 现在复用共享 `slime_plugins.stackplanner.sampling.validate_builtin_sampling`：
-主配置和每个 row-specific 配置都在加载 ML 模型前校验，worker 在 adapter 创建前复查，
-并向 benchmark hook 传递有效 `rollout_top_p`。训练 `top_p != 1` 被拒绝；
-frozen/eval 的既有采样设置保持原语义。这里只补全 nucleus replay 缺失时的拒绝路径。
-
-验证：此前四组独立测试基线 **36 passed，0.57s**；新增
-`tests/test_dcc_lora_sampling_policy.py` **29 例**与四组基线合跑 **65 passed，5.41s**。
-新增测试执行真实 `main()` 的预算/采样/持久化/优化循环，用真实 CPU tensors、AdamW 和 PPO loss，
-在模型、分布式通信与 serving 边界使用明确的 fixtures；这不是原生 Harness 或 GPU/服务集成验收。
-覆盖同步与整批预取、全零批次恢复、已有动量时跳过更新、零/非零批次的实际更新计数、
-显式重采样成功/耗尽、旧 checkpoint 策略迁移、row-specific/worker guard，以及 stdlib 隔离进程中
-在任何 ML/agent runtime 导入前拒绝不支持的 actor top-p。
-
-```bash
-PYTHONDONTWRITEBYTECODE=1 /tmp/sprl-1212-cpu/bin/python -m pytest -p no:cacheprovider \
-  tests/test_dcc_lora_sampling_policy.py \
-  experiments/dcc_20261104/test_mixing.py \
-  experiments/dcc_20261104/test_classification_advantages.py \
-  experiments/dcc_20261104/test_coverage_sampling.py \
-  experiments/dcc_20261104/test_training_async.py -q
-```
-
-沿用上文三条绝对 PYTHONPATH；未启动 GPU、Ray、模型服务或外部评分，未新增依赖。
+主配置和每个 row-specific 配置都在加载 ML 模型前校验，worker 在 adapter 创建前复查。
+无 nucleus replay 时训练 `top_p != 1` 被拒绝；eval 沿用已有采样定义。
+这不补齐独立 LoRA 未经过的公共 optimizer/loss/恢复能力，也不证明逐调用版本重放。

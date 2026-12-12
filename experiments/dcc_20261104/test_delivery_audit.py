@@ -21,7 +21,7 @@ def result():
 
 
 def test_public_candidate_is_bounded_and_excludes_reasoning_tool_bodies_and_credentials():
-    text = 'Public final. api_key="NEVER_LOG_CREDENTIAL" ' + "x" * 70000
+    text = 'Public final. api_key="synthetic-test-token" ' + "x" * 70000
     raw = SimpleNamespace(
         result=text,
         ai_messages=[
