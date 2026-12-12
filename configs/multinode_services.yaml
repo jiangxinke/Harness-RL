@@ -7,7 +7,7 @@ models:
     use: deerflow.models.vllm_provider:VllmChatModel
     model: Qwen2.5-3B-Instruct
     api_key: EMPTY
-    base_url: http://node-3:18002/v1
+    base_url: http://FROZEN_MODEL_HOST:18002/v1
     request_timeout: 900.0
     max_retries: 0
     max_tokens: 512
@@ -22,7 +22,7 @@ tools:
   - name: web_search
     group: web
     use: dcc_harness.search_r1:web_search_tool
-    base_url: http://node-3:8000
+    base_url: http://RETRIEVER_HOST:8000
     max_results: 5
     timeout: 30
 

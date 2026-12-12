@@ -1,18 +1,13 @@
-# SP2.0 暂未完成验证项
+# SP2.0 部署验证清单
 
-> 更新日期：2026-07-11
-> 本地实现基线：`codex/sp-memory-migration` 本轮审计提交
-> 完整迁移审计与演示 Case：`docs/SP2_MIGRATION_FINAL_AUDIT_AND_DEMO_CASE.md`
+本文保留验证流程和能力边界，不包含实际部署环境或运行结果。
+迁移设计参考 `docs/SP2_MIGRATION_FINAL_AUDIT_AND_DEMO_CASE.md`。
 
-## 当前结论
+## 验证范围
 
-- SP Action Loop、三层记忆、Subagent、Artifact、HITL、SOUL、Skills 和 Run/Event 已有单元与回归覆盖。
-- Gateway 可启动，`/health` 返回 200。
-- `http://123.59.6.244:8000/v1` 可访问，真实 Qwen3-32B 已完成一次 SP CentralAgent smoke test。
-- 本地账号认证、工作区加载和 SP Runtime 标识已完成浏览器验证。
-- 当前仍未完成的是认证状态下的真实 Artifact/HITL 全流程、真实外部工具长任务、多模态和生产跨进程恢复。
-- 长期 Memory 写入默认 dry-run 是设计约束，不属于验证失败。
-- 真实 Qwen 调用的主要剩余问题是远端响应延迟，不是 SP Action Loop 的本地计算耗时。
+验证应覆盖 SP Action Loop、三层记忆、Subagent、Artifact、HITL、SOUL、Skills 和 Run/Event。
+单元测试、协议 fixtures、浏览器流程和真实外部服务验证应分别记录；不能相互代替。
+长期 Memory 写入默认 dry-run 是设计边界，不代表已通过生产写入验收。
 
 ## 部署前安全检查
 
@@ -26,42 +21,29 @@
 - [ ] `DEER_FLOW_INTERNAL_GATEWAY_BASE_URL` 指向内网 Gateway，不把内部地址暴露给浏览器。
 - [ ] 生产启动不要使用 `--reload`；开发入口脚本只用于本地调试。
 - [ ] 模型 API Key 只放在服务器环境变量或密钥服务中，不提交 Git，不写入前端。
-- [ ] 已在聊天记录中暴露过的模型 API Key 应在部署前轮换。
+- [ ] 任何可能泄露的模型 API Key 都应轮换。
 - [ ] 反向代理限制请求体大小、连接超时和并发，日志中不要记录 Authorization、Cookie 或 API Key。
 
-本轮修复还增加了 Artifact 下载链接的协议校验、认证下载、路径归属校验和安全响应头；这些是代码防线，不能替代服务器侧的 HTTPS、鉴权和网络隔离。
+Artifact 下载需要协议校验、认证下载、路径归属校验和安全响应头；
+这些代码防线不能替代服务器侧的 HTTPS、鉴权和网络隔离。
 
-## 1. GitHub Lint 历史失败
+## 1. Lint 与构建
 
-[Lint Check #29086580243](https://github.com/chichuxwx/StackPlanner2/actions/runs/29086580243) 的失败点是 5 个 TSX 文件未通过 Prettier。
+- [ ] 使用仓库声明的包管理器和锁文件安装依赖。
+- [ ] 运行 Prettier、ESLint 和 TypeScript 检查。
+- [ ] 运行 frontend unit tests 和 Next.js production build。
+- [ ] 在适用的 Pull Request 工作流中复查 CI 结果。
 
-本轮已经格式化对应文件，并在本地通过：
-
-- Prettier。
-- ESLint。
-- TypeScript。
-- Frontend unit：`593 passed`。
-- Next.js production build。
-
-当前修改已推送到 `origin/codex/sp-memory-migration`。仓库工作流只在 Pull Request 上触发，原 PR #2 已关闭，因此本轮新 SHA 没有自动创建 Actions run。
-
-仍需完成：
-
-- [ ] 为当前迁移分支创建新 PR，触发 GitHub Actions。
-- [ ] 确认 CI 使用仓库声明的 `pnpm 10.26.2` 后仍通过。
-
-本机 `pnpm 10.11.0` 自动下载 10.26.2 时受 npm 证书链影响；本地检查使用已安装在 `node_modules/.bin` 的锁定工具完成。
+实际工具版本、环境问题、测试结果和构建日志只保存在私有验证记录中。
 
 ## 2. Authenticated API 与浏览器 E2E
 
-本地管理员账号已经创建，本轮已验证：
-
-- `/health`：200。
-- 本地账号登录：200。
-- 登录后 `/api/v1/auth/me`、thread search、models 和 skills：200。
-- 新对话页显示 `SP Runtime`，DOM 明确携带 `data-assistant-id="stackplanner"`。
-- 前端 E2E 已断言 `/runs/stream` 请求体使用 `assistant_id=stackplanner`。
-- 浏览器控制台未再出现 Dialog description、通知权限和 controlled/uncontrolled 警告。
+- [ ] 检查 `/health` 的预期成功响应。
+- [ ] 在鉴权开启时验证登录和 `/api/v1/auth/me`。
+- [ ] 验证 thread search、models 和 skills 的认证访问。
+- [ ] 确认新对话页显示 `SP Runtime`，且 `data-assistant-id="stackplanner"`。
+- [ ] 断言 `/runs/stream` 请求体使用 `assistant_id=stackplanner`。
+- [ ] 检查浏览器控制台的无障碍、通知权限及状态管理警告。
 
 仍需完成：
 
@@ -70,7 +52,7 @@
 
 ## 3. 真实 Subagent 与外部服务
 
-协议和 fake executor 已覆盖，以下组合仍待真实服务验证：
+协议 fixtures 和 fake executor 不能代替以下外部服务验证：
 
 - [ ] Researcher 使用真实搜索服务并生成带引用的 research Artifact。
 - [ ] Coder 在真实 Workspace/Sandbox 中修改文件并运行测试。
@@ -80,7 +62,7 @@
 
 ## 4. 多模态 Perception
 
-当前 `Qwen3-32B` 配置为 `supports_vision: false`，因此只能验证 perception 的注册、路由、上下文和 Artifact 协议，不能证明真实图片理解质量。
+`supports_vision: false` 的模型只能覆盖注册、路由、上下文和 Artifact 协议，不能证明真实图片理解质量。
 
 仍需完成：
 
@@ -90,7 +72,7 @@
 
 ## 5. 真实长任务质量
 
-确定性长任务回归已覆盖 recall、委派失败、reflect、replan、artifact v1/v2、HITL 和 finish。模型质量仍需实测：
+确定性回归应覆盖 recall、委派失败、reflect、replan、artifact v1/v2、HITL 和 finish。模型质量需要另行验证：
 
 - [ ] 至少运行 3 个 15 至 30 分钟 Case。
 - [ ] 记录完成率、重复 Action、人工介入、token、耗时和 Artifact 质量。
@@ -123,21 +105,11 @@
 - [ ] 通过 DR2 MemoryUpdater 写入，不新增 Memory Store。
 - [ ] 验证去重、撤销、来源追踪、用户隔离和隐私策略。
 
-## 已有验证证据
+## 验证记录要求
 
-测试组存在重叠，数字不能直接相加。
-
-| 范围                           | 结果                                                            |
-| ------------------------------ | --------------------------------------------------------------- |
-| SP/Artifact/Path/RunJournal 回归 | `218 passed`                                                    |
-| CentralAgent 动作与长任务矩阵    | 已包含在上项，不能重复相加                                      |
-| DR2 指定回归                   | `321 passed`，1 warning                                         |
-| Frontend unit                  | `593 passed`                                                    |
-| Prettier / ESLint / TypeScript | 通过                                                            |
-| Next production build          | 通过，1 Turbopack warning                                       |
-| Gateway health                 | 200                                                             |
-| Authenticated browser smoke    | 登录成功，`SP Runtime` 可见，控制台 0 warning/error             |
-| 真实 Qwen3-32B SP smoke        | run `ffa32e98...`，1 次 LLM、1 Action FINISH、2602 tokens，成功 |
+分别记录协议回归、前端检查、构建、鉴权浏览器流程和模型 smoke test 的结果。
+测试组可能重叠，不能简单相加。真实端点、账号、run ID、token 数、耗时和日志应
+保存在仓库外私有记录中；公开文档仅描述流程和证据边界。
 
 ## 如何确认运行的是 SP2，而不是仅替换界面
 
@@ -149,4 +121,5 @@
 4. 同一 run 存在 `sp.action.created`、`sp.central.decided`、`sp.handler.*`、`sp.loop.*` 事件。
 5. 最终 checkpoint/state 包含 `sp_task_memory`、`sp_current_stage`、`sp_last_action_id` 等 SP 字段。
 
-本轮真实 smoke 满足第 2 至第 5 项。修复后 CentralAgent 从 Qwen/vLLM 的 `reasoning_content` 正确解析动作 JSON，避免空 `content` 被误判为无动作并重复调用模型。
+CentralAgent 的动作解析应覆盖 Qwen/vLLM `reasoning_content` 中的动作 JSON；
+空 `content` 不应单独作为无动作或重复调用模型的依据。

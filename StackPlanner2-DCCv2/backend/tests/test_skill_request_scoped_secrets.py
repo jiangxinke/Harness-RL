@@ -50,10 +50,10 @@ class TestLocalSandboxEnvInjection:
         """A platform credential present in os.environ must NOT reach the sandbox
         subprocess (the baseline-env leak surface). Without this, scoped injection
         is security theatre — a skill script could simply read $OPENAI_API_KEY."""
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-platform-should-not-leak")
+        monkeypatch.setenv("OPENAI_API_KEY", "synthetic_6acc513d3998f5cba")
         sandbox = LocalSandbox(id="local")
         out = sandbox.execute_command("echo [$OPENAI_API_KEY]")
-        assert "sk-platform-should-not-leak" not in out
+        assert "synthetic_6acc513d3998f5cba" not in out
 
     def test_benign_env_still_inherited_after_scrub(self, monkeypatch):
         """Scrubbing platform secrets must not strip harmless vars that skills rely on."""
@@ -917,7 +917,7 @@ class TestBashToolInjectsActiveSecrets:
         assert captured["timeout"] == 42
 
 
-_SECRET = "sk-erp-9f3c-DO-NOT-LEAK"
+_SECRET = "synthetic_2193f16479a60"
 
 
 class TestLeakSurfaces:
@@ -1027,7 +1027,7 @@ class TestLeakSurfaces:
         assert masked == out  # unchanged — short value left intact
 
         # A long value is still redacted as before.
-        long_secret = "sk-erp-long-enough-token-value"
+        long_secret = "synthetic_ee0c470b3cf274396643"
         masked_long = mask_secret_values(f"token={long_secret}", {"ERP_TOKEN": long_secret})
         assert long_secret not in masked_long
         assert "[redacted]" in masked_long
@@ -1055,7 +1055,7 @@ class TestEndToEndRealSubprocess:
         )
         monkeypatch.setattr(mw, "get_or_new_skill_storage", lambda **kwargs: storage)
         # A platform secret is present on the host and must NOT leak to the subprocess.
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-host-platform-secret")
+        monkeypatch.setenv("OPENAI_API_KEY", "synthetic_7aebf4ee87136")
         context = {"secrets": {"ERP_TOKEN": _SECRET}}
         request = ModelRequest(
             model=object(),
@@ -1078,7 +1078,7 @@ class TestEndToEndRealSubprocess:
         # 3. The skill genuinely received the token via env (file written by the subprocess).
         assert out_file.read_text() == _SECRET
         # 4. Platform secret was scrubbed — not available to the script.
-        assert "sk-host-platform-secret" not in raw
+        assert "synthetic_7aebf4ee87136" not in raw
         # 5. Stdout masking redacts the echoed token before it would re-enter context.
         masked = mask_secret_values(raw, injected)
         assert _SECRET not in masked

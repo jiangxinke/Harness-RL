@@ -44,7 +44,7 @@ DEPLOYMENTS = {
     "sp2": Deployment(
         key="sp2",
         base_url=os.getenv("SP2_EXPERIMENT_BASE_URL", "http://127.0.0.1:8101"),
-        public_url="http://123.59.6.244:2027",
+        public_url=os.getenv("SP2_EXPERIMENT_PUBLIC_URL", "http://localhost:2027"),
         assistant_id="stackplanner",
         context={
             "model_name": "qwen3-32b",
@@ -61,7 +61,7 @@ DEPLOYMENTS = {
             "DEERFLOW_EXPERIMENT_BASE_URL",
             "http://127.0.0.1:8103",
         ),
-        public_url="http://123.59.6.244:2026",
+        public_url=os.getenv("DEERFLOW_EXPERIMENT_PUBLIC_URL", "http://localhost:2026"),
         assistant_id="lead_agent",
         context={
             "model_name": "qwen3-32b",

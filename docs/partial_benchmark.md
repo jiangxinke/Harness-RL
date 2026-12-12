@@ -2,9 +2,9 @@
 
 `scripts/benchmark_partial_rollout.py` measures rollout scheduling against an
 **already running, explicitly selected SGLang HTTP endpoint**. It starts no
-SGLang server, Ray cluster, model engine or optimizer. Run it only when the coordinator
-allocates the endpoint. [Qwen3-8B validation](validation_20261212.md) records a real
-fixed-workload measurement and its limits; this protocol also has CPU fixtures.
+SGLang server, Ray cluster, model engine or optimizer. Schedule requests only
+against an endpoint authorized for the comparison. Store actual inputs, endpoint
+identifiers, reports and measurements privately outside the repository.
 
 Native logging already covers rollout duration, response tokens and prefix-cache
 statistics. The additional report supplies finite-dataset identity conservation,
@@ -57,18 +57,18 @@ the reports rather than assuming these prompts produce a particular duration.
 
 These commands issue real generation requests; the coordinator must schedule
 them. Set `BENCH_MODEL` to the actual local directory matching the server model,
-`BENCH_ENDPOINT` to its HTTP origin, and `BENCH_PYTHON` to the existing rollout
-environment Python. The endpoint must expose native `/generate`, without a `/v1`
-suffix; HTTP is the interface supported by the native generator here.
+`BENCH_ENDPOINT` to its HTTP origin. Use an existing rollout Python environment.
+The endpoint must expose native `/generate`, without a `/v1` suffix; HTTP is the
+interface supported by the native generator here.
 
 ```bash
-PYTHONPATH=slime "$BENCH_PYTHON" scripts/benchmark_partial_rollout.py \
+PYTHONPATH=slime python scripts/benchmark_partial_rollout.py \
   --mode baseline --dataset mix.jsonl --model "$BENCH_MODEL" \
   --endpoint "$BENCH_ENDPOINT" --output baseline.json \
   --batch-size 2 --concurrency 2 --n-samples-per-prompt 1 \
   --group-prefetch-factor 1 --max-new-tokens 256
 
-PYTHONPATH=slime "$BENCH_PYTHON" scripts/benchmark_partial_rollout.py \
+PYTHONPATH=slime python scripts/benchmark_partial_rollout.py \
   --mode fully_async --dataset mix.jsonl --model "$BENCH_MODEL" \
   --endpoint "$BENCH_ENDPOINT" --output fully_async.json \
   --batch-size 2 --concurrency 2 --n-samples-per-prompt 1 \
@@ -158,7 +158,7 @@ using the existing trainers under coordinator control.
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=slime \
-  /tmp/sprl-1212-cpu/bin/python -m pytest -p no:cacheprovider -o addopts= -q \
+  python -m pytest -p no:cacheprovider -o addopts= -q \
   tests/test_partial_benchmark_metrics.py
 ```
 

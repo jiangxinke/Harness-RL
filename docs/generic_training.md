@@ -7,20 +7,19 @@ the same entry as an explicitly selected custom agent hook.
 
 Run the examples from the repository root with the Python environment that already contains the
 native slime/Megatron/SGLang runtime. Model weights, converted Megatron checkpoints, datasets, and
-any services required by custom hooks must already exist. The commands below are launch examples;
-no training run was launched while implementing this wrapper.
+any services required by custom hooks must already exist. The commands below are illustrative launch examples.
 
-When using this repository's source-built environment, expose the matching
-Megatron checkout after sourcing `scripts/training_env.sh`:
+When using a source-built environment, expose the matching Megatron checkout
+after sourcing the training environment. Set `MEGATRON_SOURCE_ROOT` to the root
+of that checkout; do not assume an editable MCore install exposes `megatron.training`.
 
 ```bash
 source scripts/training_env.sh
-export PYTHONPATH="${SP_SOURCE_ROOT:-$HOME/.cache/harness-rl/sources}/Megatron-LM${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="${MEGATRON_SOURCE_ROOT:?Set the Megatron checkout root}${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-The editable MCore package alone may expose `megatron.core` without its sibling
-`megatron.training`. The wrapper adds slime's path; it does not locate a separate
-Megatron checkout or install training modules.
+The wrapper adds slime's path; it does not locate a separate Megatron checkout
+or install training modules.
 
 ## Wrapper options and checks
 
@@ -40,9 +39,7 @@ They may be combined to print the command and perform the check.
 Discovery is not an environment-ready certificate: it does not import the complete native runtime,
 validate CUDA/ABI compatibility, connect to Ray, inspect model/data files, load custom hooks, or check
 SP dependencies. A package can be discoverable and still fail to import. Run it in the intended
-training environment and resolve reported missing dependencies there. For example, the isolated CPU
-development environment reported missing `sglang`, `sglang_router`, `megatron.core`, `torch_memory_saver`,
-and `omegaconf`; the wrapper did not install substitutes or claim readiness.
+training environment and resolve reported missing dependencies there.
 
 Put wrapper options before `--`. Everything after that separator is forwarded verbatim, including
 native `--help`, hook paths, repetitions, JSON values, and unknown options. Without a separator,
@@ -218,17 +215,23 @@ processes, or sandbox sessions. See [partial rollout](partial_rollout.md) and
 
 ## Multiple nodes
 
-Use the existing Ray cluster and native dimensions, not SP topology/config options. For example,
-with two actor hosts of four GPUs each and eight separate rollout GPUs, the resource-selection
-portion can be reviewed with:
+Use the existing Ray cluster and native dimensions. The following preview uses
+caller-supplied resource variables rather than a deployment inventory:
 
 ```bash
-RAY_ADDRESS=10.0.0.1:6379 python train_harness.py --harness-print-command -- \
-  --actor-num-nodes 2 --actor-num-gpus-per-node 4 \
-  --rollout-num-gpus 8 --num-gpus-per-node 4 --rollout-num-gpus-per-engine 4 \
-  --tensor-model-parallel-size 4 --pipeline-model-parallel-size 1 \
-  --context-parallel-size 1 --expert-model-parallel-size 1 \
-  --rollout-batch-size 4 --n-samples-per-prompt 4
+RAY_ADDRESS="${RAY_HEAD_IP:-192.0.2.10}:${RAY_HEAD_PORT:?Set the Ray port}" \
+python train_harness.py --harness-print-command -- \
+  --actor-num-nodes "${ACTOR_NODES:?Set actor host count}" \
+  --actor-num-gpus-per-node "${ACTOR_GPUS_PER_NODE:?Set actor capacity}" \
+  --rollout-num-gpus "${ROLLOUT_GPUS:?Set rollout capacity}" \
+  --num-gpus-per-node "${GPUS_PER_NODE:?Set host capacity}" \
+  --rollout-num-gpus-per-engine "${ROLLOUT_TP:?Set engine parallelism}" \
+  --tensor-model-parallel-size "${ACTOR_TP:?Set actor tensor parallelism}" \
+  --pipeline-model-parallel-size "${ACTOR_PP:?Set actor pipeline parallelism}" \
+  --context-parallel-size "${ACTOR_CP:?Set actor context parallelism}" \
+  --expert-model-parallel-size "${ACTOR_EP:?Set actor expert parallelism}" \
+  --rollout-batch-size "${ROLLOUT_BATCH_SIZE:?Set rollout batch size}" \
+  --n-samples-per-prompt "${SAMPLES_PER_PROMPT:?Set samples per prompt}"
 ```
 
 Add the same prepared architecture/model/data/optimizer arguments for a real launch. `RAY_ADDRESS`
@@ -241,18 +244,15 @@ node-affinity policy, distributed environment certification, or automatic SP dep
 ## CPU verification
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=slime /tmp/sprl-1212-cpu/bin/python -m pytest \
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=slime python -m pytest \
   -p no:cacheprovider -o addopts= -q --tb=short tests/test_generic_training_entry.py
 ```
 
-The suite passes 17 cases. Isolated `python -I -S` processes verify import/help/preview/preflight
-without SP or any third-party site packages. Two subprocess tests perform actual `os.execve`
-dispatch into the existing trainers and execute their native `__main__`/`train` methods, replacing
-only dependency, model, and Ray boundaries with CPU doubles. They verify the selected script,
-unchanged native hook arguments, one training step, and native sync/async weight-update ordering.
-Other cases cover missing dependencies, missing native scripts, shell-sensitive values,
-unmodified environment variables, and option-separator handling. These are control-flow tests;
-no real model, GPU training, or Ray runtime was started.
-
-Ruff 0.14.11 checks and formatting pass with line length 120. The new entry tests also passed
-together with the unchanged async checkpoint regressions: **58 passed** in 3.03 seconds.
+The suite uses isolated `python -I -S` processes for import/help/preview/preflight
+without SP or third-party site packages. Subprocess fixtures exercise `os.execve`
+dispatch into the existing trainers and their native `__main__`/`train` methods,
+replacing dependency, model, and Ray boundaries with CPU doubles. Assertions cover
+the selected script, unchanged hook arguments, training and weight-update ordering,
+missing dependencies/scripts, shell-sensitive values, inherited environment variables,
+and option-separator handling. These control-flow checks do not certify a deployment
+or establish GPU training correctness.

@@ -5,7 +5,7 @@
       "finauditing_finmr": {
         "judge": {
           "model": "deepseek-v4.1-flash",
-          "base_url": "http://123.57.228.132:8286/api",
+          "base_url": "http://MODEL_HOST/api",
           "api": "chat",
           "thinking": "disabled",
           "api_key_env": "DCC_JUDGE_API_KEY",

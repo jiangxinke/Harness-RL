@@ -1393,9 +1393,9 @@
     ],
     "uploaded_files": [],
     "thread_data": {
-      "workspace_path": "/Users/henry/Desktop/deer-flow/backend/.deer-flow/threads/7cfa5f8f-a2f8-47ad-acbd-da7137baf990/user-data/workspace",
-      "uploads_path": "/Users/henry/Desktop/deer-flow/backend/.deer-flow/threads/7cfa5f8f-a2f8-47ad-acbd-da7137baf990/user-data/uploads",
-      "outputs_path": "/Users/henry/Desktop/deer-flow/backend/.deer-flow/threads/7cfa5f8f-a2f8-47ad-acbd-da7137baf990/user-data/outputs"
+      "workspace_path": "/workspace/Desktop/deer-flow/backend/.deer-flow/threads/7cfa5f8f-a2f8-47ad-acbd-da7137baf990/user-data/workspace",
+      "uploads_path": "/workspace/Desktop/deer-flow/backend/.deer-flow/threads/7cfa5f8f-a2f8-47ad-acbd-da7137baf990/user-data/uploads",
+      "outputs_path": "/workspace/Desktop/deer-flow/backend/.deer-flow/threads/7cfa5f8f-a2f8-47ad-acbd-da7137baf990/user-data/outputs"
     },
     "title": "Forecasting 2026 Trends and Opportunities",
     "artifacts": [

@@ -62,7 +62,7 @@ def test_preview_preserves_native_hooks_and_shell_sensitive_values(launcher, mon
 
 def test_dispatch_executes_only_existing_entry_and_preserves_environment(launcher, monkeypatch):
     calls = []
-    monkeypatch.setenv("RAY_ADDRESS", "10.0.0.1:6379")
+    monkeypatch.setenv("RAY_ADDRESS", "192.0.2.1:6379")
     monkeypatch.setenv("CUSTOM_HOOK_OPTION", "unchanged")
     monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.setattr(launcher.os, "execve", lambda *args: calls.append(args))
@@ -74,7 +74,7 @@ def test_dispatch_executes_only_existing_entry_and_preserves_environment(launche
     assert executable == sys.executable
     assert command == [sys.executable, str(ROOT / "slime/train.py"), *native]
     assert environment["PYTHONPATH"] == str(ROOT / "slime")
-    assert environment["RAY_ADDRESS"] == "10.0.0.1:6379"
+    assert environment["RAY_ADDRESS"] == "192.0.2.1:6379"
     assert environment["CUSTOM_HOOK_OPTION"] == "unchanged"
     assert "PYTHONPATH" not in os.environ
 

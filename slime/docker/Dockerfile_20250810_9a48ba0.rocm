@@ -219,7 +219,7 @@ WORKDIR /workspace/
 #     # && cp docker/patch/v0.4.10-cu126/sglang.patch  /sgl-workspace/sglang/
 #     # && cp docker/patch/latest/sglang.patch  /sgl-workspace/sglang/
 #     # && cp docker/patch/sglang.patch  /sgl-workspace/sglang/
-# # COPY /home/yushensu/projects/slime/docker/patch/sglang.patch /sgl-workspace/sglang/
+# # COPY $HOME/projects/slime/docker/patch/sglang.patch /sgl-workspace/sglang/
 # WORKDIR /workspace/sglang/ 
 # # WORKDIR /sgl-workspace/sglang/ 
 # RUN git apply sglang.patch && rm sglang.patch

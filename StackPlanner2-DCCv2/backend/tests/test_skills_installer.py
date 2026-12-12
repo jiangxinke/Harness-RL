@@ -507,7 +507,9 @@ class TestInstallSkillFromArchive:
         with zipfile.ZipFile(zip_path, "w") as zf:
             zf.writestr(
                 "blocked-static/SKILL.md",
-                "---\nname: blocked-static\ndescription: A blocked skill\n---\n\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestonlytestonlytestonly\n-----END RSA PRIVATE KEY-----\n",
+                # Synthetic scanner input; adjacent literals preserve the runtime marker.
+                "---\nname: blocked-static\ndescription: A blocked skill\n---\n\n-----BEGIN RSA "
+                "PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestonlytestonlytestonly\n-----END RSA PRIVATE KEY-----\n",
             )
         skills_root = tmp_path / "skills"
         skills_root.mkdir()

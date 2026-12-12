@@ -55,29 +55,24 @@ handler and its policy-exception cleanup handler. It preserves native delivery
 validation and the proxy's existing callback boundary. Forwarding all proxy
 callbacks to the provider would make the native token collector count one
 response twice; the observer already works without that forwarding. Its parent
-run ID remains unknown when native ancestry is unavailable. No frozen checkout
-was changed. See DCC's `docs/dcc_provider_callbacks.md` for its separate tests.
+run ID remains unknown when native ancestry is unavailable. See DCC's
+`docs/dcc_provider_callbacks.md` for its separate tests.
 
 CPU verification, without an endpoint or GPU:
 
 ```bash
-PYTHONPATH=slime /tmp/sprl-1212-cpu/bin/python -m pytest -q \
+PYTHONPATH=slime python -m pytest -q \
   tests/test_sp_training_provider_failures.py \
   tests/test_sp_training_model_factory.py \
   tests/test_sp_training_generate.py \
   tests/test_sp_training_generate_lifecycle.py
 ```
 
-Before implementation, the four swallowed-connection-error cases failed:
-both policy outlets returned trainable policy-zero samples for `fail` and
-`remove`. The regression uses the real LangChain invocation/callback boundary
-with an in-process provider replacement. Additional tests cover asynchronous
-calls, typed status errors, unknown400, actual routes and overrides, valid
-deliveries, callback preservation, cancellation, thread safety, and sealing.
-An in-memory HTTPX transport separately verifies a real SDK retry produces one
-completed ledger record. These are CPU contract tests, not live service or
-training validation.
-
-Result: 95 passed in 4.57s; Ruff 0.14.11 with line length 120 passed. The
-pytest run reports the environment's existing unset asyncio fixture loop-scope
-deprecation warning.
+Regression fixtures cover swallowed connection errors at both policy outlets:
+`fail` must propagate the dedicated exception, while `remove` must preserve the
+removed, zero-mask result. The suite uses LangChain invocation/callback boundaries
+with an in-process provider replacement. Other fixtures cover asynchronous calls,
+typed status errors, unknown HTTP400, routes and overrides, valid deliveries,
+callback preservation, cancellation, thread safety and sealing. An in-memory HTTPX
+transport exercises SDK retry finalization. These are CPU contract tests, not live
+service or training acceptance.

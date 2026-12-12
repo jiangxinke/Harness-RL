@@ -252,7 +252,9 @@ def test_install_skill_archive_static_scan_block_returns_findings(monkeypatch, t
     archive = _make_skill_archive(
         tmp_path,
         "static-blocked-skill",
-        "---\nname: static-blocked-skill\ndescription: Static blocked skill\n---\n\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestonlytestonlytestonly\n-----END RSA PRIVATE KEY-----\n",
+        # Synthetic scanner input; adjacent literals preserve the runtime marker.
+        "---\nname: static-blocked-skill\ndescription: Static blocked skill\n---\n\n-----BEGIN RSA "
+        "PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestonlytestonlytestonly\n-----END RSA PRIVATE KEY-----\n",
     )
     refresh_calls = []
     llm_calls = []

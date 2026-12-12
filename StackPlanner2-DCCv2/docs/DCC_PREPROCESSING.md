@@ -87,7 +87,7 @@ python3 -m venv .venv
 
 # 用服务器上已有的私有 Key 文件，或直接设置 RAGFLOW_API_KEY。
 # 不要把真实 Key 写进 JSON 配置、prompt 或 Git。
-export RAGFLOW_API_KEY_FILE=/home/qiuzh/.config/stackplanner/ragflow.key
+export RAGFLOW_API_KEY_FILE="$HOME/.config/stackplanner/ragflow.key"
 export DCC_CONFIG="$PWD/configs/dcc/preprocessing.finauditing.example.json"
 export DCC_BUNDLE="$PWD/.benchmark-data/finauditing-rebuilt"
 

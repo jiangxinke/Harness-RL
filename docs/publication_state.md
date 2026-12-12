@@ -6,12 +6,9 @@ model actually loaded. Training iteration, rollout ID, and the maximum version i
 are never used to infer publication history. Existing model, optimizer, RNG, and source save boundaries
 remain those of the native trainer; this adds no trainer or service.
 
-The motivating evidence is the main coordinator's frozen `2ab0a64` run, recorded in
-`/home/aiscuser/zzx/SP/sprl-1212-runs/gpu/resume-main-2ab0a64-v2/resume-verification.json` and `.log`.
-Baseline rollout 0 used version `1`, rollout 1 used `2`, and resumed rollout 2 used `1` despite contiguous
-sample indices `0..63` then `64..95`, successful training step 2, and changed HF weights. Those are
-observations of the older frozen build. This patch has CPU regression coverage; it has no live GPU
-validation.
+A loaded model checkpoint does not by itself establish the lineage of serving
+version counters. Publication history must come from its explicit snapshot;
+preserved sample labels or changed model weights cannot reconstruct missing history.
 
 ## Snapshot fields
 
@@ -25,9 +22,9 @@ validation.
 
 Actor training clears `saved_model_version` before any possible optimizer change. A checkpoint saved
 after training and before publication therefore normally has a null model tag even when its allocator
-and previous completed publication are known. With `next=3`, `last=2`, and training iteration `1212`,
-the next actual updater allocation after restore is `3`. It is independent of rollout ID and update
-frequency. No historical sample metadata is rewritten.
+and previous completed publication are known. In a synthetic example with `next=3`,
+`last=2`, and training iteration `k`, the next updater allocation after restore is `3`.
+It is independent of rollout ID and update frequency. No historical sample metadata is rewritten.
 
 The three existing full-weight updaters keep allocating at their native boundary. An allocated attempt
 advances `next` even if it fails; failure never advances `last_completed_publication` or assigns a new
@@ -94,41 +91,32 @@ The official reference is THUDM/slime
 Its [checkpoint implementation](https://github.com/THUDM/slime/blob/8ec3d9edd9d19ac08e989770dad502f9e3d4db89/slime/data/checkpoint.py)
 persists/restores an actual serving weight version, but also has step-derived compatibility fallbacks.
 This slice reuses the explicit-state approach without those fallbacks or its wider recovery framework.
-The local pinned Megatron source, `1dcf0dafa884ad52ffb243625717a3471643e087`, already saves `args` in
-`generate_state_dict` and exposes `load_common_state_dict`; its native loader does not automatically
-restore arbitrary custom argument attributes. Its `torch_dist` common-state write is synchronous even
-when tensor shards are saved asynchronously. The actor stores a separate dictionary copy before the
-native save, preserving the snapshot while later in-memory counters advance.
+Megatron's `generate_state_dict` saves `args` and `load_common_state_dict`
+reads common state; the native loader does not automatically restore arbitrary
+custom argument attributes. Its `torch_dist` common-state write is synchronous
+even when tensor shards are saved asynchronously. The actor stores a separate
+dictionary copy before native save, preserving it while in-memory counters advance.
 
-Only `slime/slime/backends/megatron_utils/actor.py`,
-`slime/slime/backends/megatron_utils/checkpoint.py`, and `slime/slime/ray/actor_group.py` change production
-behavior. Backends, model code, trainers, queues, and loss/math are unchanged.
+Implementation paths are `slime/slime/backends/megatron_utils/actor.py`,
+`slime/slime/backends/megatron_utils/checkpoint.py` and `slime/slime/ray/actor_group.py`.
 
-The first CPU run against unchanged production code failed **20 tests with 5 passing**. Subsequent
-coverage uses production actor init/train/save/update method bodies, the checkpoint wrapper, the
-actual actor-group implementation, CPU serialization, and path-resolver/RPC/collective doubles. Native
-path-selection semantics were checked against the pinned MCore source. It checks cold
-restore, the observed `next=3` boundary, model-tag invalidation, failed attempts, all-engine reload
-completion, consistent actor states, unknown legacy loads, and release recreation. It does not execute
-Megatron tensor-shard loading or GPU/NCCL transport.
-
-The combined command below passed **137 tests in 7.40s**, including the initial **47 publication tests**.
-The final save-order review then added six compatible save-path cases and strengthened the inconsistent
-state case to check both zero save RPCs and zero output files. Focused verification with
-`tests/test_publication_state_cpu.py -k save` passed **9 tests, 44 deselected, in 2.06s**. Consistent,
-unknown, and legacy states preserve saving with and without `release_train`, and known-state reads
-occur once before all saves. Ruff 0.14.11 and the new test file's format check passed. Existing
-regression files were run without modification; the combined suite was not repeated for this final
-test-only addition.
+CPU fixtures exercise actor initialization, training, saving, weight updates,
+the checkpoint wrapper and actor-group methods with serialization and
+path-resolver/RPC/collective doubles. Assertions cover cold restore, updater
+allocation, model-tag invalidation, failed attempts, all-engine reload completion,
+actor-state agreement, unknown legacy loads and release recreation. Save-order
+checks require inconsistent states to issue zero save RPCs and create zero files;
+consistent, unknown and legacy states retain the native save behavior. These
+fixtures do not validate Megatron tensor-shard loading or GPU/NCCL transport.
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH=slime \
-  /tmp/sprl-1212-cpu/bin/python -m pytest -p no:cacheprovider -o addopts= -q --tb=short \
+  python -m pytest -p no:cacheprovider -o addopts= -q --tb=short \
   tests/test_publication_state_cpu.py tests/test_megatron_initial_weight_sync.py \
   tests/test_async_weight_barrier.py tests/test_disk_weight_admission.py \
   tests/test_async_checkpoint_cpu.py
 
-/tmp/sprl-1212-cpu/bin/ruff check --no-cache --line-length 120 \
+ruff check --no-cache --line-length 120 \
   slime/slime/backends/megatron_utils/actor.py \
   slime/slime/backends/megatron_utils/checkpoint.py slime/slime/ray/actor_group.py \
   tests/test_publication_state_cpu.py

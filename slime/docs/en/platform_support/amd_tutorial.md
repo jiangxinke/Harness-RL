@@ -61,7 +61,7 @@ Download the model and data:
 
 ```bash
 # hf checkpoint
-hf download Qwen/Qwen3-4B --local-dir /root/Qwen3-4B
+hf download Qwen/Qwen3-4B --local-dir "$HOME/models/Qwen3-4B"
 
 # train data
 hf download --repo-type dataset zhuzilin/dapo-math-17k \
@@ -102,9 +102,9 @@ We provide examples to use [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B), ple
 - [Example: Qwen3-4B Model](https://github.com/THUDM/slime/blob/main/scripts/run-qwen3-4B-amd.sh): Just run
 
 ```bash
-SLIME_DIR=/root \
-MODEL_DIR=/root \
-DATA_DIR=/root \
+SLIME_DIR="$HOME/slime" \
+MODEL_DIR="$HOME/models" \
+DATA_DIR="$HOME/data" \
 bash scripts/run-qwen3-4B-amd.sh
 ``` 
 
@@ -132,13 +132,13 @@ set -euxo pipefail
 
 
 ### AMD Support ###
-SLIME_DIR="${SLIME_DIR:-/home/yushensu/projects/slime}" # Default path if not set in environment
+SLIME_DIR="${SLIME_DIR:-$HOME/slime}"
 export SLIME_DIR
 
-MODEL_DIR="${MODEL_DIR:-/home/yushensu/projects/model}" # Default path if not set in environment
+MODEL_DIR="${MODEL_DIR:-$HOME/models}"
 export MODEL_DIR
 
-DATA_DIR="${DATA_DIR:-/home/yushensu/projects/data}"  # Default path if not set in environment
+DATA_DIR="${DATA_DIR:-$HOME/data}"
 export DATA_DIR
 
 # For AMD GPU
@@ -256,16 +256,11 @@ NUM_GPUS=$(echo ${HIP_VISIBLE_DEVICES} | tr ',' '\n' | wc -l)
 ray start --head --node-ip-address ${MASTER_ADDR} --num-gpus ${NUM_GPUS} --disable-usage-stats --dashboard-host=0.0.0.0 --dashboard-port=8265
 
 
-# "PYTHONPATH": "/workspace/Megatron-LM/",
 MEGATRON_LM_PATH=$(pip list | grep megatron-core | awk '{print $NF}')
+export PYTHONPATH="${SLIME_DIR}:${MEGATRON_LM_PATH}"
 
 ray job submit --address="http://127.0.0.1:8265" \
-   --runtime-env-json='{
-     "env_vars": {
-        "PYTHONPATH": "/workspace/Megatron-LM/",
-        "CUDA_DEVICE_MAX_CONNECTIONS": "1"
-     }
-   }' \
+   --runtime-env-json="$(python3 -c 'import json, os; print(json.dumps({"env_vars": {"PYTHONPATH": os.environ["PYTHONPATH"], "CUDA_DEVICE_MAX_CONNECTIONS": "1"}}))')" \
    -- python3 train.py \
    --actor-num-nodes 1 \
    --actor-num-gpus-per-node 8 \

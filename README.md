@@ -64,8 +64,11 @@ in-flight episodes, and token-prefix partial rollout are documented in
 [Partial rollout](docs/partial_rollout.md). Scheduling applies equally to custom
 Harnesses; an unfinished episode is not a rewarded training group.
 
-[Measured Qwen3-8B results](docs/validation_20261212.md) report real rollout
-comparisons, optimizer updates and the remaining integration checks.
+[Validation workflow](docs/validation_20261212.md) describes regression,
+rollout comparison, training and restoration checks. Actual run evidence stays
+in private records outside the repository.
+[Publication privacy](docs/publication_privacy.md) applies to all branches,
+files, commit messages and pull requests.
 [Multi-node training](docs/multinode_training.md) covers existing Ray clusters,
 node placement and visibility requirements.
 

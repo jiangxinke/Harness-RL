@@ -14,7 +14,7 @@ environment helper inherits `SP_` variables, so no additional service or tracing
 configuration is needed.
 
 ```bash
-export SP_TRAINING_TOOL_OBSERVATION_DIR=/private/new-run/tool-observations
+export SP_TRAINING_TOOL_OBSERVATION_DIR="${TOOL_OBSERVATION_DIR:?Set a private output directory}"
 ```
 
 The native integration points are
@@ -123,6 +123,6 @@ handling; they are not evidence that a production bash call succeeded.
 
 ```bash
 CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=slime \
-  /tmp/sprl-1212-cpu/bin/python -m pytest -q \
+  python -m pytest -q \
   tests/test_stackplanner_tool_observer.py tests/test_stackplanner_tool_observation_generate.py
 ```

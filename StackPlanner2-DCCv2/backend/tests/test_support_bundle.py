@@ -178,7 +178,7 @@ def test_redact_data_masks_non_keyword_env_secrets_but_keeps_var_references():
 
 def test_redact_data_masks_broadened_secret_key_names():
     data = {
-        "aws_access_key_id": "AKIAIOSFODNN7EXAMPLE",
+        "aws_access_key_id": "synthetic_1a5d44a2dc",
         "db_pwd": "hunter2",
         "signing_private_key": "-----BEGIN KEY-----abc-----END KEY-----",
     }

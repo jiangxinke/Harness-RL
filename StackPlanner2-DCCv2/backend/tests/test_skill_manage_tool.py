@@ -233,7 +233,10 @@ def test_skill_manage_static_critical_blocks_create_before_llm(monkeypatch, tmp_
     monkeypatch.setattr(skill_manage_module, "scan_skill_content", _scan)
 
     runtime = _make_runtime(user_id="default")
-    content = _skill_content("blocked-skill") + "\n-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n"
+    # Synthetic scanner input; adjacent literals preserve the runtime marker.
+    content = _skill_content("blocked-skill") + (
+        "\n-----BEGIN RSA " "PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n"
+    )
 
     with pytest.raises(ValueError) as excinfo:
         anyio.run(
