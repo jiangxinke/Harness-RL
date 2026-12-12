@@ -170,7 +170,8 @@ class EpisodeModelFactory:
         adapter: SlimeAdapter,
         actor_model_builder: ModelBuilder,
         frozen_model_builder: ModelBuilder,
-        model_version: str,
+        model_version: str | None = None,
+        checkpoint_identity: str | None = None,
     ) -> None:
         self.config = config
         self.episode_id = episode_id
@@ -178,6 +179,7 @@ class EpisodeModelFactory:
         self.actor_model_builder = actor_model_builder
         self.frozen_model_builder = frozen_model_builder
         self.model_version = model_version
+        self.checkpoint_identity = checkpoint_identity
         self.router = RoleRouter(config.mode, policy_roles, config.role_overrides)
         self.sessions = SessionManager(episode_id)
         self._actor_sessions: dict[str, ActorSession] = {}
@@ -325,6 +327,8 @@ class EpisodeModelFactory:
                 "continuation_attempt": session.key.continuation,
                 "attempt": session.key.attempt,
             }
+            if self.checkpoint_identity is not None:
+                metadata["checkpoint_identity"] = self.checkpoint_identity
             samples = await self.adapter.finish_session(
                 session.session_id,
                 base_sample=base_sample,
@@ -341,6 +345,7 @@ class EpisodeModelFactory:
                 session_id=session.session_id,
                 mode=self.config.mode.value,
                 model_version=self.model_version,
+                checkpoint_identity=self.checkpoint_identity,
                 trainable=session.route.trainable,
                 reward=reward,
                 reward_components=reward_components,
