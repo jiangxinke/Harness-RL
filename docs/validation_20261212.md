@@ -84,17 +84,39 @@ Baseline artifacts are in
 native DAPO's `--reward-key score`; it completed rollout but no optimization,
 and is excluded from successful results.
 
-Resume is still being verified. The first attempt loaded the native model,
-optimizer and source cursor but failed an intentional equality diagnostic:
+The first resume attempt loaded the native model, optimizer and source cursor
+but failed an intentional equality diagnostic:
 the SGLang snapshot was initialized from the original HF model while the actor
 restored trained weights. The rerun initializes SGLang from the matching `hf-1`
 export and still loads the full training checkpoint, preserving the strict
 comparison. Do not count this first attempt as a successful resumed update.
 
+The corrected resume used the generic `train_harness.py` entry, loaded the full
+native checkpoint at iteration 1 and completed update 2, then saved both a full
+iteration-2 checkpoint and `hf-2`. It exited 0 at 12:24:25 UTC. The resumed step
+logged loss -1.862645149230957e-08, gradient norm 2.7199697279648025 and
+`optimizer_update_successful=1`. Compared with `hf-1`, the same two full tensors
+changed in 197,281 and 197,234 elements; delta L2 norms were 0.00115718 and
+0.00115321. All 2,486 DCP references across eight files again passed bounds checks.
+
+Baseline groups 0–7 contain sample indices 0–63; the resumed batch has groups
+8–11 and indices 64–95, without overlap. Saved source counters advance from
+offset/group/sample 8/8/64 to 12/12/96. This verifies this unshuffled native run's
+data continuation and a real subsequent update. It does not verify bitwise
+sampling replay, equality of all optimizer tensors, or custom-tool/continuous
+consumer restoration. Artifacts and the independent CPU verification report
+are under the sibling `resume-main-2ab0a64-v2` directory.
+
+This frozen version's publication counter restarts: served labels are `1`, `2`
+before restart and `1` after it, despite the continued data cursor and changed
+weights. Those are observed response labels, not globally comparable policy
+steps. Neither checkpoint paths nor rollout IDs repair that missing provenance.
+Persisting actual publication state is a separate correctness follow-up.
+
 ## Remaining integration checks
 
-End-to-end training speed, live agent/tool-loop training, DCC GPU optimization,
-two training nodes and resumed optimization remain separate acceptance checks.
+End-to-end training speed, live agent/tool-loop training, DCC GPU optimization
+and two training nodes remain separate acceptance checks.
 The existing two-node Ray cluster registration does not satisfy those checks.
 The available blobfuse2 mount passed bidirectional marker reads but failed an
 immediate two-rank CPU DCP load and coherent rename/delete probes; it is not
