@@ -238,3 +238,4 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
 
 
 generate_streaming.abort_mode = "request"
+generate_streaming.resume_mode = "token_prefix"
