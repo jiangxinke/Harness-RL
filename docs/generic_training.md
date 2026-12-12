@@ -10,6 +10,18 @@ native slime/Megatron/SGLang runtime. Model weights, converted Megatron checkpoi
 any services required by custom hooks must already exist. The commands below are launch examples;
 no training run was launched while implementing this wrapper.
 
+When using this repository's source-built environment, expose the matching
+Megatron checkout after sourcing `scripts/training_env.sh`:
+
+```bash
+source scripts/training_env.sh
+export PYTHONPATH="${SP_SOURCE_ROOT:-$HOME/.cache/harness-rl/sources}/Megatron-LM${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+The editable MCore package alone may expose `megatron.core` without its sibling
+`megatron.training`. The wrapper adds slime's path; it does not locate a separate
+Megatron checkout or install training modules.
+
 ## Wrapper options and checks
 
 ```bash
@@ -43,6 +55,22 @@ selected native script. It preserves the working directory and environment, prep
 checkout's `slime` directory to `PYTHONPATH`. Existing `PYTHONPATH`, `RAY_ADDRESS`, NCCL settings,
 and custom-hook environment variables remain available. It does not add a DeerFlow path. The preview
 includes the same `PYTHONPATH` prefix so its printed command can be reused directly.
+
+For an existing Ray cluster, its daemons may predate the job's environment.
+The native actor helper forwards runtime paths and existing `SP_*` settings.
+Any Harness can explicitly select additional variables without adding its names
+to the core:
+
+```bash
+export SLIME_RAY_INHERITED_ENV_VARS=HARNESS_STATE_DIR,HARNESS_PROJECT_ROOT,TMPDIR
+```
+
+Only selected, nonempty values present in the driver environment are copied;
+the selector also reaches nested actors. Names must be comma-separated shell
+variable names. Explicit actor `env_vars` overrides take precedence. An unset
+selector retains existing behavior. Selected filesystem paths must already be
+usable on the worker hosts; forwarding a name does not copy files or create
+directories. The helper does not print environment values.
 
 ## Native single-agent example
 

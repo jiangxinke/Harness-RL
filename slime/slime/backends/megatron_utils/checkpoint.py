@@ -3,10 +3,17 @@ import os
 import re
 from pathlib import Path
 
+from megatron.core.dist_checkpointing import load_common_state_dict
+
 # TODO: may need to copy those 2 functions and do refactoring.
 from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
 from megatron.training.checkpointing import save_checkpoint
 from megatron.training.global_vars import get_args
+
+try:
+    from megatron.training.checkpointing import get_load_checkpoint_path_by_args
+except ImportError:
+    get_load_checkpoint_path_by_args = None
 
 try:
     # Here we patch out the `validate_non_overlapping_shards_metadata` in both functions
@@ -92,6 +99,47 @@ logger = logging.getLogger(__name__)
 __all__ = ["save_checkpoint"]
 
 
+def _validate_publication_state(state):
+    keys = ("next_publication_version", "last_completed_publication", "saved_model_version")
+    if not isinstance(state, dict) or state.get("schema_version") != 1 or any(key not in state for key in keys):
+        raise ValueError("Invalid publication state schema")
+    for key in keys:
+        if state[key] is not None and (type(state[key]) is not int or state[key] < 1):
+            raise ValueError(f"Invalid publication state {key}")
+    next_version, last, saved = (state[key] for key in keys)
+    if next_version is not None and last is not None and next_version <= last:
+        raise ValueError("Publication allocator must follow the last completed publication")
+    if saved is not None and (last is None or saved > last):
+        raise ValueError("Saved model publication must have completed")
+    return {"schema_version": 1, **{key: state[key] for key in keys}}
+
+
+def _read_publication_state(args, iteration):
+    if (
+        get_load_checkpoint_path_by_args is None
+        or args.finetune
+        or getattr(args, "ckpt_format", None) != "torch_dist"
+        or getattr(args, "non_persistent_ckpt_type", None)
+    ):
+        logger.warning("Publication state is unknown outside persistent torch_dist checkpoint loading")
+        return None
+    try:
+        checkpoint = Path(get_load_checkpoint_path_by_args(args))
+        if checkpoint.name != f"iter_{iteration:07d}":
+            raise ValueError("Selected checkpoint path does not match the loaded model iteration")
+        common = load_common_state_dict(str(checkpoint))
+        if common.get("iteration") != iteration:
+            raise ValueError("Publication state does not match the loaded model checkpoint")
+        state = getattr(common.get("args"), "publication_state", None)
+        if state is None:
+            logger.warning("Checkpoint has no publication state; historical version mapping remains unknown")
+            return None
+        return _validate_publication_state(state)
+    except Exception as error:
+        logger.warning("Publication state is unknown: %s", error)
+        return None
+
+
 def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt):
     # ref: how megatron `load_checkpoint` gets directory
     args = get_args()
@@ -101,14 +149,23 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
         load_path
     ), f"{args.load=} does not exist or is an empty directory. Did you specify the wrong folder?"
 
+    restore_publication = (
+        getattr(ddp_model[0], "role", None) == "actor" and not args.finetune and not skip_load_to_model_and_opt
+    )
+    if restore_publication:
+        args._restored_publication_state = None
+
     if _is_megatron_checkpoint(load_path):
-        return _load_checkpoint_megatron(
+        result = _load_checkpoint_megatron(
             ddp_model=ddp_model,
             optimizer=optimizer,
             opt_param_scheduler=opt_param_scheduler,
             checkpointing_context=checkpointing_context,
             skip_load_to_model_and_opt=skip_load_to_model_and_opt,
         )
+        if restore_publication:
+            args._restored_publication_state = _read_publication_state(args, result[0])
+        return result
     else:
         return _load_checkpoint_hf(
             ddp_model=ddp_model,
