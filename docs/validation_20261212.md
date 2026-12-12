@@ -452,6 +452,65 @@ retains two rollout GPUs and the existing budgets, and targets all 27 segments
 exactly once without duplication or dropping. It still requires a new run;
 neither this candidate nor successful file-tool training is validated here.
 
+## Main SP file-tool training with CPU artifact acceptance
+
+The subsequent v3 run retains actor4/TP2/DP2 and separate rollout2/TP2,
+explicitly uses the physical eight GPUs per host, and raises the native dynamic
+microbatch cap8192→16384. Model, eight train questions/labels, sampling, seed and
+two-step budget are retained from the failed file-tool attempt. Only public
+question files are mounted read-only; the training prompt gives an opaque file
+path. The optional native observer remains enabled. The unstarted DP1 candidate
+above is preserved; no DP reshaping, reward filtering or sample replacement is
+used by v3.
+
+Frozen code `9d76660f48843b6a46323602412eac83851e8e7a` completes
+`gpu/sp-file-tool-9d76660-v3` with actual
+`2026-12-12T14:41:08Z exit=0`. Both actual batches schedule successfully:
+27 and26 trajectory segments, eight roots each. Steps0/1 report finite losses,
+successful optimizer calls and nonzero gradient norms3.8286045319075677 and
+3.832366835339215. Native iteration1 and `hf_step_1` save successfully on node1.
+The logged51.6s weight-update interval includes the admission/drain barrier;
+this cost remains in the result. A rank0 memory snapshot shows used72.72,
+allocated46.68 and reserved68.7GiB; it is not peak memory or a controlled
+comparison. These results do not turn the separate fixed-workload rollout
+speedup into an end-to-end training-speed claim.
+
+Native rollout metrics retain reward ranges0–0.25 and0–0.0444444444, means
+0.0343915344 and0.0034188034, with infrastructure-failure/removed/truncated
+counters0 for both batches. These are native segment-level metrics, not an
+independent root-normalized accuracy estimate; no reward1 result is reported.
+
+Independent post-exit CPU inspection validates DCP references/bounds and HF
+headers, decodes optimizer controls at step2 and scheduler sample count16, and
+records two RNG metadata entries. Every element of the two finite BF16
+projection tensors is compared against original Qwen3-8B:295,029 and296,230
+elements change out of16,777,216 per tensor. The audit copies only two exported
+HF shards and small metadata; this partial evidence copy is not a recoverable
+full checkpoint. It does not validate all optimizer values or RNG equivalence.
+
+The actual source accounts for16 consumed roots/53 segments plus8 ready roots/
+29 segments, no buffer:24 allocated roots/82 segments without missing or
+duplicate identities. Cursors are offset/group index3, sample index24, epoch0;
+a threadless native source/queue round trip preserves saved identities and
+historical version sequences. Segment counts are measured, not fixed to the
+failed run's27. Original artifacts remain unchanged.
+
+Two stable observer scans establish50 paired native tool calls/returns:
+25 `bash`,18 `read_file`, six `write_file` and one `str_replace`. Three are
+explicit errors and47 have unknown native status; none supplies an explicit
+exit code, so OS success and Python execution remain unknown. No pending,
+unmatched or conflicting calls are present in saved snapshots. Twenty-four
+episode snapshots link to actual consumed/ready roots through saved episode
+metadata; call/task-to-specific-session correspondence remains unknown.
+One caught read-before-write `PermissionError` is retained in the driver record.
+Tool returns, completed episode flags and token-F1 rewards do not establish
+answer correctness, and snapshots do not cover attempts that never published.
+
+The CPU audit initializes no GPU, Ray runtime, process group or endpoint.
+Evidence is
+[`sp-file-tool-v3-postrun-prep/verification-20261212T144136Z-0ff2c441/READY.json`](/home/aiscuser/.cache/harness-rl/sprl-1212-sidecar/sp-file-tool-v3-postrun-prep/verification-20261212T144136Z-0ff2c441/READY.json),
+with native, tensor, source and observer reports in the same directory.
+
 ## Current DCC full continuation and CPU acceptance
 
 Frozen DCC code `4af1d8705f78d3dc571491a83e95221f74e3487e` completed
@@ -500,9 +559,10 @@ SHA256 `325495084baf87cfe9cf483424889f14bd005c2ed4ca99ba7fa238798171738d`.
 Joint two-host continuous training, full offline gathering/replication, actual
 GPU cold continuation and the bounded CPU checks above have completed.
 Current-DCC full continuation and its bounded CPU acceptance have also completed.
-End-to-end training speed and successful SP file-tool training remain separate
-pending acceptance checks. Paired tool returns
-alone do not establish OS/Python success or successful model optimization.
+SP file-tool training, selected-tensor changes, source conservation and paired
+native tool returns have completed their bounded checks. End-to-end training
+speed, OS/Python success and answer correctness remain unproven by these short
+runs; paired tool returns alone do not establish them.
 The available blobfuse2 mount passed bidirectional marker reads but failed an
 immediate two-rank CPU DCP load and coherent rename/delete probes; it is not
 accepted as checkpoint storage. An explicitly staged local-filesystem experiment
