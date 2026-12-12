@@ -1,0 +1,103 @@
+# Qwen3-8B validation, 2026-12-12
+
+## Continuous complete-group scheduling
+
+The existing continuous worker reduced rollout wall time in this fixed workload.
+This experiment measures generation, native reward calculation and delivery;
+it contains no optimizer, simulated training delay or weight update.
+
+One Qwen3-8B SGLang TP2 engine ran on two allocated A100 80 GB GPUs on node-1.
+The driver and native router ran on node-0. This verifies cross-node HTTP serving,
+not an optimizer distributed over two training nodes. Serving used frozen commit
+`2ab0a647e1fa02a5688b073d310f42d44efbd4e7`; measurement code used
+`4e121f9ec9438e67b2cbc09e4ec9be4a55d646bd`.
+
+The finite dataset contains 32 training-only GSM8K questions, alternating the
+lower and upper halves of their actual rendered prompt lengths. These are prompt
+length categories, not assumed response durations. Each group has eight samples;
+both arms use batch size 4, concurrency 32, prefetch factor 1, temperature 0,
+top-p 1, response cap 512, native DAPO rewards and thinking disabled. Both arms
+process all 32 groups and use the same local tokenizer and immutable data.
+
+- Source 32-row JSONL SHA256:
+  `643b74d446d7ef8fb03dbff7d0d31dc32d196739a829960a38ca2f1728393361`.
+- Mixed measurement JSONL SHA256:
+  `e005064580f8fbde5da4c96745917d206006334679bab666076f44e2db2d8713`.
+
+One full-dataset warmup preceded four independent measurement processes, in
+baseline/continuous/continuous/baseline order. No cache flush or concurrent
+requests from another workload were issued to this endpoint.
+
+| Arm, execution order | Wall seconds | Retained response tokens | Tokens/second |
+| --- | ---: | ---: | ---: |
+| Batch barrier, 1 | 19.282 | 52,491 | 2,722.35 |
+| Continuous, 2 | 14.951 | 52,909 | 3,538.94 |
+| Continuous, 3 | 14.895 | 52,797 | 3,544.67 |
+| Batch barrier, 4 | 18.948 | 52,507 | 2,771.13 |
+
+Mean wall time was 19.115 versus 14.923 seconds, a 21.9% reduction. The mean
+retained-token rate increased 28.9%. Outputs differ slightly despite temperature
+zero; these are equal-input/equal-budget measurements, not identical generated
+token streams. Two measurements per arm do not establish a general speedup.
+
+Every run delivered exactly 32 groups with no missing or duplicate root IDs,
+16 short-prompt groups, 16 long-prompt groups and 22,496 initial prompt tokens
+across their eight samples. The largest observed intermediate bucket-share
+deviation was 5 percentage points for continuous scheduling and zero for the
+fixed-order baseline; final bucket counts matched. Complete-to-delivery mean
+wait increased from approximately 0.709 to 0.803 seconds, while P95 decreased
+from approximately 1.938 to 1.685 seconds. Faster total scheduling does not make
+every waiting-time statistic smaller or remove intermediate selection effects.
+
+GPU memory snapshots were approximately 57,428–57,430 MiB per serving GPU in
+both arms. They are snapshots, not sampled peak memory. Server-observed versions
+were the unchanged label `default`; this is not evidence of optimizer publication
+numbering or policy lag. Recompute tokens and retry counts remain unknown/null.
+
+Artifacts on the execution host are under
+`/home/aiscuser/zzx/SP/sprl-1212-runs/gpu/partial-fixed-workload-v2`:
+`01-baseline.json`, `02-fully_async.json`, `03-fully_async.json`,
+`04-baseline.json`, their logs, GPU snapshots and input provenance. The native
+endpoint log is in the sibling `partial-endpoint-2ab0a64` directory. Data and
+runtime artifacts are not committed. See [the measurement protocol](partial_benchmark.md)
+for portable commands and interpretation.
+
+## Real optimization and checkpoint checks
+
+A separate native GRPO baseline ran frozen commit `2ab0a64` on node-0 GPU 0–3,
+Qwen3-8B BF16, TP2/DP2, two rollout/update steps, learning rate 1e-6,
+four prompts per batch and eight samples per prompt. It exited successfully.
+Both steps logged `optimizer_update_successful=1`, finite losses and gradient
+norms 2.00662 and 1.47189. These are short-run correctness checks, not convergence.
+
+Compared with the initial HF weights, exported layer-0 query projection and
+layer-35 output projection each contain 16,777,216 elements; respectively
+287,061 and 283,542 changed. Their difference L2 norms are 0.00122484 and
+0.00125164. The native full checkpoint at iteration 1 contains optimizer state;
+all 2,486 DCP storage references across eight files passed existence/length
+checks. A HF export alone is not a full optimizer/RNG/data recovery checkpoint.
+
+Baseline artifacts are in
+`/home/aiscuser/zzx/SP/sprl-1212-runs/gpu/baseline-main-2ab0a64-v2`, including
+`command.sh`, `driver.log`, `checkpoint`, `hf-1` and
+`checkpoint-verification.json`. The baseline's first failed attempt omitted
+native DAPO's `--reward-key score`; it completed rollout but no optimization,
+and is excluded from successful results.
+
+Resume is still being verified. The first attempt loaded the native model,
+optimizer and source cursor but failed an intentional equality diagnostic:
+the SGLang snapshot was initialized from the original HF model while the actor
+restored trained weights. The rerun initializes SGLang from the matching `hf-1`
+export and still loads the full training checkpoint, preserving the strict
+comparison. Do not count this first attempt as a successful resumed update.
+
+## Remaining integration checks
+
+End-to-end training speed, live agent/tool-loop training, DCC GPU optimization,
+two training nodes and resumed optimization remain separate acceptance checks.
+The existing two-node Ray cluster registration does not satisfy those checks.
+The available blobfuse2 mount passed bidirectional marker reads but failed an
+immediate two-rank CPU DCP load and coherent rename/delete probes; it is not
+accepted as checkpoint storage. An explicitly staged local-filesystem experiment
+must gather every completed rank's files, validate and replicate a full checkpoint
+before recovery; that is offline recovery, not crash-safe shared storage.
