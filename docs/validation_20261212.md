@@ -140,15 +140,59 @@ path. Failed attempts are retained and excluded from successful learning claims.
 
 Artifacts are in
 `/home/aiscuser/zzx/SP/sprl-1212-runs/gpu/dcc-nba-0a5db9d-v3` and the private
-native run directory recorded there. A new configuration is being checked using
-existing native source-prefetch and read-size settings, with the original
-full-source/delivery/reward requirements. No resampling policy or reduced source
-coverage is used to turn these zero-gradient batches into a claimed success.
+native run directory recorded there. Failed runs remain available alongside the
+following corrected run.
+
+## Native DCC NBA updates with full source checks
+
+The subsequent run used immutable DCC commit
+`51ea93a9f7c53f95e05c96204bb7bf59c9aa21af`, the same native NBA training split,
+four actor GPUs (TP2/DP2), two resident rollout GPUs, the frozen TP2 research
+endpoint, and two batches of eight episodes. It exited 0 at 13:20:12 UTC after
+full native iteration-1 and matching `hf_step_1` saves.
+
+This configuration enables the existing full-source prefetch, raises the native
+read-result cap to 100,000 characters, and uses a 32,768-token training context
+with the existing 40,960-token model context. Summarization is disabled for this
+bounded run. The DCC-only token-count correction reads actual input IDs instead
+of counting two BatchEncoding keys. Representative production-tokenizer CPU
+checks find 27,077 tokens after source-ready tool suppression; adding 2,048
+reply and 2,048 safety tokens gives 31,173. Full-source, native delivery and
+accuracy checks remain unchanged; no zero-variance resampling is enabled.
+
+The 16 consumed episodes include six accepted deliveries: four correct and two
+incorrect. Ten episodes end in policy failure. Each eight-episode training batch
+has two reward-1 episodes and six reward-0 episodes. Eight additional completed
+episodes are surplus prefetch, excluded from these training counts. This short
+run establishes neither a population accuracy estimate nor convergence.
+
+Both optimizer calls report success, finite losses and nonzero gradient norms
+4.6280344726 and 6.3141906287. An independent CPU comparison of every element in
+the exported layer-0 query and layer-35 output projections finds respectively
+282,869 and 308,232 changed BF16 elements out of 16,777,216 per tensor. Difference
+L2 norms are 0.00121735 and 0.00131762. This confirms changes in those two complete
+tensors, not an audit of every model or optimizer tensor.
+
+Failures remain material: nine distinct frozen-provider requests exceed the real
+40,960-token context after later tool activity, and one research run reaches the
+128-node recursion cap. A prefetch admission check does not bound every later
+model request. Native background memory is enabled by the omitted default and
+attempts its default service after episode scope exits; those requests receive
+401 and do not provide useful work. This run's timing is not a controlled
+training-speed comparison. Subsequent isolated runs explicitly disable that
+unneeded background service in their private native configuration.
+
+Artifacts are under
+`/home/aiscuser/zzx/SP/sprl-1212-runs/gpu/dcc-nba-51ea93a-v4`.
+The reused CPU tensor checker writes `zero-update-verification.json`; its result
+is `selected_tensors_entirely_unchanged=false`, with 591,101 changed elements.
+Complete-checkpoint/source verification and a real continuation are separate
+checks; a successful HF export alone does not establish recovery.
 
 ## Remaining integration checks
 
-End-to-end training speed, live agent/tool-loop training, DCC GPU optimization
-and two training nodes remain separate acceptance checks.
+End-to-end training speed, independent live-tool evidence for main's SP training,
+DCC continuation and two training nodes remain separate acceptance checks.
 The existing two-node Ray cluster registration does not satisfy those checks.
 The available blobfuse2 mount passed bidirectional marker reads but failed an
 immediate two-rank CPU DCP load and coherent rename/delete probes; it is not
