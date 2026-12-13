@@ -49,6 +49,39 @@ def make_args(**overrides):
     return Namespace(**(values | overrides))
 
 
+@pytest.mark.parametrize("joint", [False, True])
+def test_team_policy_loss_only_updates_trainable_generated_positions(loss_module, joint):
+    from slime.utils.types import Sample
+    from slime_plugins.stackplanner.config import TrainingMode
+    from slime_plugins.stackplanner.routing import RoleRouter
+    from slime_plugins.stackplanner.trajectory import annotate_episode_samples
+
+    mode = TrainingMode.SHARED_ALL_AGENTS if joint else TrainingMode.CENTRAL_ONLY
+    router = RoleRouter(mode, ("researcher",))
+    samples = []
+    for role in ("central", "researcher"):
+        sample = Sample(tokens=[1, 2, 3, 4, 5], response_length=3, loss_mask=[1, 0, 1],
+                        rollout_log_probs=[-1., 0., -1.])
+        samples.extend(annotate_episode_samples(
+            [sample], rollout_id=7, group_index=0, episode_id="e", role=role, session_id=role,
+            mode=mode.value, model_version=None, trainable=router.route(role).trainable, reward=1.,
+        ))
+    args = make_args(entropy_coef=0., use_kl_loss=False)
+    masks = [torch.tensor(s.loss_mask, dtype=torch.float32) for s in samples]
+    batch = dict(total_lengths=[5, 5], response_lengths=[3, 3], loss_masks=masks,
+                 rollout_mask_sums=[sum(m.sum() for m in masks)] * 2,
+                 unconcat_tokens=[torch.tensor(s.tokens) for s in samples], advantages=[torch.ones(3)] * 2)
+    logits = torch.zeros(1, 10, 8, requires_grad=True)
+    batch["log_probs"] = [torch.full((3,), -torch.log(torch.tensor(8.)).item())] * 2
+    reducer = loss_module.get_sum_of_sample_mean(
+        batch["total_lengths"], batch["response_lengths"], masks, batch["rollout_mask_sums"], False
+    )
+    loss, _ = loss_module.policy_loss_function(args, batch, logits, reducer)
+    grad = torch.autograd.grad(loss, logits)[0].abs().sum(-1).reshape(2, 5)
+    assert (grad[0] > 0).tolist() == [False, True, False, True, False]
+    assert (grad[1] > 0).tolist() == [False, joint, False, joint, False]
+
+
 @pytest.mark.parametrize("name", BUILTINS)
 def test_builtin_weights_only_apply_with_use_tis(loss_module, name):
     callback = getattr(loss_module, name)

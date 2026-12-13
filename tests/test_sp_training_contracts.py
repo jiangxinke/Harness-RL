@@ -411,6 +411,20 @@ def test_experiment_b_allows_only_explicit_rollout_bootstrap():
         )
 
 
+def test_experiment_d_routes_both_roles_without_capability_hooks():
+    from slime_plugins.stackplanner.cli import build_slime_command
+
+    config = TrainingConfig.from_mapping(
+        {"run_id": "experiment-d", "experiment": "D", "mode": "shared-all-agents"}
+    )
+    router = RoleRouter(config.mode, POLICY_ROLES)
+    assert all(router.route(role).trainable for role in ("central", "researcher"))
+    command = build_slime_command(config)
+    assert "--custom-train-sample-transform-path" not in command
+    assert "--custom-megatron-before-train-step-hook-path" not in command
+    assert "--custom-megatron-train-batch-hook-path" not in command
+
+
 def test_experiment_b_cannot_silently_revert_to_old_non_decoupled_contract():
     with pytest.raises(ValueError, match="experiment B requires"):
         TrainingConfig.from_mapping(

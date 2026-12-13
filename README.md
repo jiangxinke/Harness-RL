@@ -138,6 +138,16 @@ Three portable templates are provided:
 | `configs/experiment_b_all_agents.yaml` | Central and specialist policies | Action/argument routes across actor roles |
 | `configs/experiment_c_capability_decoupled.yaml` | Central agent only | Action/argument routes for the central policy |
 
+For experiment D (joint GRPO without CAPO), reuse A's model, data and sampling
+settings. Use a new run ID. B and C retain their existing CAPO contracts.
+
+```bash
+python train_stackplanner.py --config configs/experiment_a_central.yaml \
+  --experiment D --mode shared-all-agents --run-id d-baseline \
+  --dry-run
+```
+
+Registered policy roles share the actor; non-policy helpers stay frozen.
 The templates use relative repository paths and start in dry-run mode. Edit the
 model paths and hardware topology, inspect the resolved command, then set
 `dry_run` to `false`.

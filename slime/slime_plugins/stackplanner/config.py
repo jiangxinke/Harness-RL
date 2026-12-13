@@ -22,6 +22,7 @@ class Experiment(str, enum.Enum):
     CENTRAL_BASELINE = "A"
     ALL_AGENTS = "B"
     CAPABILITY_DECOUPLED = "C"
+    ALL_AGENTS_BASELINE = "D"
 
 
 class DecouplingScope(str, enum.Enum):
@@ -283,6 +284,11 @@ class TrainingConfig:
         if self.infrastructure_failure_policy not in {"remove", "retry", "fail"}:
             raise ValueError("infrastructure_failure_policy must be remove, retry, or fail")
         expected = {
+            Experiment.ALL_AGENTS_BASELINE: (
+                TrainingMode.SHARED_ALL_AGENTS,
+                False,
+                DecouplingScope.NONE,
+            ),
             Experiment.CENTRAL_BASELINE: (
                 TrainingMode.CENTRAL_ONLY,
                 False,
