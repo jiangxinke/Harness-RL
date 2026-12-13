@@ -307,6 +307,8 @@ def _adapter_service(args: Any, config: TrainingConfig) -> _WorkerAdapterService
     if getattr(args, "use_rollout_routing_replay", False):
         replay_key = (args.num_layers, args.moe_router_topk, getattr(args, "partial_rollout", False))
     key = (str(args.sglang_router_ip), int(args.sglang_router_port), replay_key)
+    if getattr(args, "actor_lora_sync", None) == "adapter":
+        key += (args.save,)
     with _SERVICES_LOCK:
         existing = _SERVICES.get(key)
         if existing is not None:

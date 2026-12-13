@@ -160,6 +160,55 @@ sample per model call with the original rollout ID; repeated prompt tokens
 are context only. Budget for additional prompt processing. Neither replay
 flag is needed for a dense model. A dry run does not verify GPU routing.
 
+### LoRA or full training
+
+For the optional Bridge dependency, target modules, checkpoint layout and
+validation commands see [LoRA on the SLIME actor](docs/peft.md).
+
+Qwen3-8B preflight with the bundled smoke tasks (no training or GPU reservation):
+
+```bash
+QWEN=models/Qwen3-8B
+python train_stackplanner.py --config configs/qwen3_8b_joint_lora.yaml \
+  --hf-checkpoint "$QWEN" --reference-checkpoint "$QWEN" --dry-run
+```
+
+This example loads HF weights directly and expects Megatron-LM under `third_party/Megatron-LM`.
+Override `--megatron-path` if needed. Use `--data-path` for real training data;
+the smoke fixture is only for checking the pipeline. Live runs still need the
+configured Search-R1 service and Ray environment.
+
+Use the same `train_stackplanner.py` entry and SLIME trainer for both.
+With model, data and hardware paths configured in template A, preview a
+shared Central + subagent LoRA run:
+
+```bash
+python train_stackplanner.py --config configs/experiment_a_central.yaml \
+  --experiment D --mode shared-all-agents --run-id d-lora \
+  --finetune-method lora --lora-rank 16 --lora-alpha 32 \
+  --learning-rate 0.00005 --dry-run
+```
+
+- **Start:** replace `--dry-run` with `--no-dry-run` after preflight passes.
+  Template A describes Qwen2.5-3B; when changing models, also match the
+  architecture flags, tokenizer and checkpoints to the new model.
+- **Central only:** omit `--experiment D --mode shared-all-agents`,
+  choose another run ID and configure A's frozen specialist service.
+- **Full training:** omit the LoRA options and use the full-training LR
+  from the template. `--finetune-method full` is the default.
+- **Resume Bridge LoRA:** use a new run ID, the original base and matching
+  LoRA settings, plus `--resume-from outputs/d-lora/checkpoints`.
+  Each save exports `adapter_step_*` and keeps the latest compact Megatron
+  training checkpoint in that run. Request merged HF files with `--lora-export-hf`.
+- **Older checkpoints:** select `--lora-type legacy` for the original custom
+  fused attention implementation and its full checkpoint format.
+
+The default LoRA backend is Megatron Bridge `canonical` (separate Q/K/V
+and output adapters); `fused` uses Bridge's fused QKV. Start with BF16
+Qwen and actor TP=PP=EP=1. CAPO and PPO are unsupported in this mode.
+`--lora-sync merged` transfers merged weights by default. Adapter-only sync
+is experimental and requires a compatible managed SGLang setup.
+
 The templates use relative repository paths and start in dry-run mode. Edit the
 model paths and hardware topology, inspect the resolved command, then set
 `dry_run` to `false`.

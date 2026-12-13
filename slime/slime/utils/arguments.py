@@ -243,6 +243,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--log-probs-chunk-size", type=int, default=-1, help="Chunk size to compute log probs to save memory"
             )
+            parser.add_argument("--actor-lora-rank", type=int, default=0, help="Actor attention LoRA rank (0: off)")
+            parser.add_argument("--actor-lora-alpha", type=float, default=32.0, help="Actor LoRA scaling numerator")
+            parser.add_argument("--actor-lora-type", choices=["canonical", "fused", "legacy"], default="canonical")
+            parser.add_argument("--actor-lora-targets", nargs="+")
+            parser.add_argument("--actor-lora-dropout", type=float, default=0.0)
+            parser.add_argument("--actor-lora-sync", choices=["merged", "adapter"], default="merged")
             parser.add_argument(
                 "--only-train-params-name-list",
                 type=str,
@@ -2006,6 +2012,12 @@ def slime_validate_args(args):
 
     if args.only_train_params_name_list and args.freeze_params_name_list:
         raise ValueError("You can only specify ONE of: --only-train-params-name-list, or --freeze-params-name-list.")
+    if getattr(args, "actor_lora_rank", 0):
+        from slime_plugins.peft.config import validate_actor
+
+        validate_actor(args)
+    elif getattr(args, "actor_lora_sync", None) == "adapter":
+        raise ValueError("Adapter-only publication requires a positive --actor-lora-rank")
 
     # disk-backed sync (full or delta) writes on the trainer and reads on the engines: needs a shared dir
     if args.update_weight_transport == "disk" and not args.update_weight_disk_dir:

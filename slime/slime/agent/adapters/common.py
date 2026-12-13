@@ -527,6 +527,11 @@ async def call_sglang_generate(
     # invocation, never a replay of the agent graph or its tool calls.
     r3 = getattr(adapter.rollout_args, "use_rollout_routing_replay", False)
     partial_rollout = r3 and getattr(adapter.rollout_args, "partial_rollout", False)
+    publication = None
+    if getattr(adapter.rollout_args, "actor_lora_sync", None) == "adapter":
+        from slime_plugins.peft.sync import active_adapter
+
+        publication = active_adapter(adapter.rollout_args)
     captured = Sample(tokens=list(prompt_ids))
     max_new_tokens = int(sp["max_new_tokens"])
     metadata = {}
@@ -542,6 +547,8 @@ async def call_sglang_generate(
                     "sampling_params": {**sp, "max_new_tokens": remaining},
                     "return_logprob": True,
                 }
+                if publication:
+                    payload["lora_path"] = publication["name"]
                 if r3:
                     payload["return_routed_experts"] = True
                     if captured.response_length:
@@ -556,6 +563,8 @@ async def call_sglang_generate(
                                        adapter.log_prefix, session_id, rid, r.status, text)
                         raise RuntimeError(f"sglang upstream {r.status}: {text[:400]}")
                     data = await r.json(content_type=None)
+                if publication and str(data["meta_info"].get("weight_version")) != str(publication["version"]):
+                    raise RuntimeError("Rollout adapter version differs from the committed actor")
                 turn = _turn_from_sglang_response(captured.tokens, data, rid=rid, allow_abort=partial_rollout)
                 if not r3:
                     return turn

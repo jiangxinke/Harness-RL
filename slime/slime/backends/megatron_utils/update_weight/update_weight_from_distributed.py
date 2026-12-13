@@ -158,12 +158,22 @@ class UpdateWeightFromDistributed:
         """
         buffer_size = 0
         buffer: list[tuple[str, torch.Tensor]] = []
-        for name, param in named_params_and_buffers(self.args, self.model):
+        params = named_params_and_buffers(self.args, self.model)
+        if getattr(self.args, "actor_lora_rank", 0):
+            from slime_plugins.peft.weights import is_adapter, merged_weight
+
+            snapshot = dict(params)
+            params = ((name, p) for name, p in snapshot.items() if not is_adapter(name))
+        else:
+            snapshot = None
+        for name, param in params:
             if ".experts." in name:
                 continue
             param = all_gather_param(name, param)
             if not self._is_pp_src_rank:
                 continue
+            if snapshot is not None:
+                param = merged_weight(self.args, snapshot, name, param)
             hf_chunk = convert_to_hf(self.args, self.model_name, name, param, self.quantization_config)
             chunk_bytes = sum(t.numel() * t.element_size() for _, t in hf_chunk)
             if buffer and buffer_size + chunk_bytes > self.args.update_weight_buffer_size:

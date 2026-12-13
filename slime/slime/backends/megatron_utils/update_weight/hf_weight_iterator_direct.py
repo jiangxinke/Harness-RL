@@ -10,6 +10,7 @@ from tqdm import tqdm
 from slime.utils.distributed_utils import get_gloo_group
 from slime.utils.types import ParamInfo
 
+from slime_plugins.peft.weights import is_adapter, merged_weight
 from ..megatron_to_hf import convert_to_hf
 from ..sglang import monkey_patch_torch_reductions
 from .common import all_gather_params_async, named_params_and_buffers
@@ -38,6 +39,11 @@ class HfWeightIteratorDirect(HfWeightIteratorBase):
         ):
             megatron_full_params = _get_megatron_full_params(megatron_local_param_infos, megatron_local_weights)
             if should_convert_chunk is None or should_convert_chunk(chunk_idx):
+                if getattr(self.args, "actor_lora_rank", 0):
+                    for i, info in enumerate(megatron_local_param_infos):
+                        megatron_full_params[i] = merged_weight(
+                            self.args, megatron_local_weights, info.name, megatron_full_params[i]
+                        )
                 hf_named_tensors = self._convert_to_hf_named_tensors(megatron_full_params, megatron_local_param_infos)
             else:
                 hf_named_tensors = []
@@ -171,6 +177,8 @@ def _get_megatron_local_param_infos(args: Namespace, model: Sequence[torch.nn.Mo
     param_infos = {}
     rank = dist.get_rank()
     for name, param in named_params_and_buffers(args, model):
+        if getattr(args, "actor_lora_rank", 0) and is_adapter(name):
+            continue
         param_infos[name] = ParamInfo(
             name=name,
             dtype=param.dtype,

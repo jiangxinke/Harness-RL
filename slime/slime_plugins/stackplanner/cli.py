@@ -153,6 +153,14 @@ def build_parser() -> argparse.ArgumentParser:
     add("train", "--train-steps", type=int)
     add("train", "--algorithm", choices=["grpo", "gspo", "cispo", "ppo"])
     add("train", "--learning-rate", type=float)
+    add("train", "--finetune-method", choices=["full", "lora"])
+    add("train", "--lora-rank", type=int)
+    add("train", "--lora-alpha", type=float)
+    add("train", "--lora-type", choices=["canonical", "fused", "legacy"])
+    add("train", "--lora-target-modules", nargs="+")
+    add("train", "--lora-dropout", type=float)
+    add("train", "--lora-sync", choices=["merged", "adapter"])
+    add("train", "--lora-export-hf", action=argparse.BooleanOptionalAction)
     add("train", "--kl-coefficient", type=float)
     add("train", "--clip-epsilon", type=float)
     add("train", "--optimizer")
@@ -906,6 +914,10 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
     entry = slime / ("train_async.py" if config.fully_async else "train.py")
     run_dir = config.run_dir
     start_rollout_id = _checkpoint_next_rollout_id(_path(config.resume_from)) if config.resume_from else 0
+    if config.resume_from:
+        marker = _path(config.resume_from) / f"iter_{start_rollout_id - 1:07d}" / "slime_bridge.json"
+        if marker.is_file() and (config.finetune_method != "lora" or config.lora_type == "legacy"):
+            raise ValueError("A compact Bridge checkpoint cannot resume full or legacy training")
     prompt_data = str(_path(config.data_path))
     if config.data_start or config.data_limit:
         end = config.data_start + config.data_limit if config.data_limit else ""
@@ -946,8 +958,6 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
         str(start_rollout_id),
         "--save",
         str(run_dir / "checkpoints"),
-        "--save-hf",
-        str(run_dir / "checkpoints/hf_step_{rollout_id}"),
         "--save-interval",
         str(config.save_interval),
         "--prompt-data",
@@ -1006,6 +1016,18 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
         str(run_dir / "rollouts/{rollout_id}.pt"),
         "--use-tensorboard",
     ]
+    if config.finetune_method == "full" or config.lora_export_hf or config.lora_type == "legacy":
+        args.extend(("--save-hf", str(run_dir / "checkpoints/hf_step_{rollout_id}")))
+    if config.finetune_method == "lora":
+        from slime_plugins.peft.config import targets
+
+        args.extend(("--actor-lora-rank", str(config.lora_rank), "--actor-lora-alpha", str(config.lora_alpha)))
+        args.extend(("--actor-lora-type", config.lora_type, "--actor-lora-dropout", str(config.lora_dropout),
+                     "--actor-lora-sync", config.lora_sync, "--actor-lora-targets",
+                     *targets(config.lora_type, config.lora_target_modules)))
+        if not config.resume_from:
+            # The base checkpoint has no optimizer state for the new parameters.
+            args.append("--finetune")
     if uses_kl_loss and config.kl_coefficient != 0:
         args.extend(("--use-kl-loss", "--kl-loss-coef", str(config.kl_coefficient)))
     if config.sglang_router_host not in {"auto", "127.0.0.1", "localhost"}:
@@ -1076,6 +1098,12 @@ def build_plan(config: TrainingConfig) -> LaunchPlan:
         _topology_check(config),
         _output_check(config),
     ]
+    if config.finetune_method == "lora" and config.lora_type != "legacy":
+        kind = "canonical_lora.CanonicalLoRA" if config.lora_type == "canonical" else "lora.LoRA"
+        checks.append(_function_check("Megatron Bridge PEFT", "megatron.bridge.peft." + kind, megatron))
+        if config.lora_sync == "adapter":
+            checks.append(CheckResult("LoRA rollout base", _path(config.hf_checkpoint) == _path(config.reference_checkpoint),
+                                      "Adapter sync requires identical HF checkpoint and reference paths"))
     if config.ole_enabled:
         for name in ("generate_rollout", "apply_selection_to_advantages"):
             checks.append(_function_check(f"OLE {name} hook", f"slime_plugins.stackplanner.ole.{name}", slime))
@@ -1163,6 +1191,8 @@ def _redacted_command(command: Sequence[str]) -> str:
 def _print_plan(plan: LaunchPlan) -> None:
     print(f"experiment: {plan.config.experiment.value}")
     print(f"mode: {plan.config.mode.value}")
+    if plan.config.finetune_method == "lora":
+        print(f"LoRA: {plan.config.lora_type}, rank={plan.config.lora_rank}, alpha={plan.config.lora_alpha}, sync={plan.config.lora_sync}")
     print(f"run directory: {plan.config.run_dir}")
     print(f"resources: {plan.config.num_nodes} node(s) x {plan.config.gpus_per_node} GPU(s)")
     print("routes:")

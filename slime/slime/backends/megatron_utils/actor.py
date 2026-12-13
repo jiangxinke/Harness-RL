@@ -145,7 +145,11 @@ class MegatronTrainRayActor(TrainRayActor):
         update_weight_mode = self.args.update_weight_mode
         update_weight_transport = self.args.update_weight_transport
 
-        if update_weight_mode == "delta":
+        if getattr(args, "actor_lora_sync", None) == "adapter":
+            from slime_plugins.peft.sync import AdapterUpdater
+
+            update_weight_cls = AdapterUpdater
+        elif update_weight_mode == "delta":
             # Delta sync is disk-transport only: each engine's /pull_weights applies the published
             # deltas into a host-local checkpoint on every host it spans, and the engines reload
             # via vanilla update_weights_from_disk.

@@ -329,6 +329,39 @@ def test_r3_collects_routes_for_the_exact_prompt_and_generated_tokens():
     asyncio.run(run_case())
 
 
+@pytest.mark.parametrize("reported", ["7", "6", None])
+def test_rollout_uses_committed_adapter_and_checks_version(tmp_path, reported):
+    directory = tmp_path / "rollout_adapters"
+    directory.mkdir()
+    (directory / "active.json").write_text(json.dumps({"name": "actor-7-test", "version": 7}))
+
+    async def run():
+        async def reply(request):
+            payload = await request.json()
+            assert payload["lora_path"] == "actor-7-test"
+            return web.json_response({"output_ids": [101], "meta_info": {
+                "weight_version": reported, "finish_reason": {"type": "stop"},
+                "output_token_logprobs": [[-0.2, 101]], "completion_tokens": 1,
+            }})
+
+        app = web.Application()
+        app.router.add_post("/generate", reply)
+        async with TestServer(app) as server:
+            adapter = openai.OpenAIAdapter(
+                tokenizer=FakeTokenizer(), sglang_url=str(server.make_url("")),
+                rollout_args=SimpleNamespace(actor_lora_sync="adapter", save=str(tmp_path)),
+            )
+            return await call_sglang_generate(
+                [51, 52], Session(sampling_defaults={"max_new_tokens": 2}), {}, adapter=adapter, session_id="lora"
+            )
+
+    if reported == "7":
+        assert asyncio.run(run()).output_ids == [101]
+    else:
+        with pytest.raises(RuntimeError, match="adapter version"):
+            asyncio.run(run())
+
+
 def _r3_capture(*, partial=True, budget=3, bad_chunk=None, override=None, encoded=False):
     """R3 cases from THUDM/slime tests/test_agent/test_sampler_replay.py (#2474)."""
     async def run():

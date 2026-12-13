@@ -7,7 +7,7 @@ from megatron.core.dist_checkpointing import load_common_state_dict
 
 # TODO: may need to copy those 2 functions and do refactoring.
 from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
-from megatron.training.checkpointing import save_checkpoint
+from megatron.training.checkpointing import save_checkpoint as _native_save
 from megatron.training.global_vars import get_args
 
 try:
@@ -140,6 +140,39 @@ def _read_publication_state(args, iteration):
         return None
 
 
+def save_checkpoint(iteration, model, *rest, **kwargs):
+    from slime_plugins.peft.config import is_bridge
+
+    args = get_args()
+    if is_bridge(args):
+        from slime_plugins.peft.checkpoint import save_compact
+
+        return save_compact(_native_save, args, iteration, model, *rest, **kwargs)
+    return _native_save(iteration, model, *rest, **kwargs)
+
+
+def _lora_load_context(args, models):
+    from slime_plugins.peft.checkpoint import load_models
+    from slime_plugins.peft.provider import base_weights_only
+
+    if not _is_megatron_checkpoint(args.load):
+        return base_weights_only(models, args)
+    if get_load_checkpoint_path_by_args is None:
+        raise RuntimeError("This Megatron version cannot resolve LoRA checkpoints")
+    selected = get_load_checkpoint_path_by_args(args)
+    saved = load_common_state_dict(str(selected)).get("args")
+
+    def load_base(path):
+        original = args.load, args.finetune, args.ckpt_step
+        try:
+            args.load, args.finetune, args.ckpt_step = path, True, getattr(args, "ref_ckpt_step", None)
+            load_checkpoint(models, None, None, {}, False)
+        finally:
+            args.load, args.finetune, args.ckpt_step = original
+
+    return load_models(args, models, saved, load_base)
+
+
 def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt):
     # ref: how megatron `load_checkpoint` gets directory
     args = get_args()
@@ -155,18 +188,21 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
     if restore_publication:
         args._restored_publication_state = None
 
-    if _is_megatron_checkpoint(load_path):
-        result = _load_checkpoint_megatron(
-            ddp_model=ddp_model,
-            optimizer=optimizer,
-            opt_param_scheduler=opt_param_scheduler,
-            checkpointing_context=checkpointing_context,
-            skip_load_to_model_and_opt=skip_load_to_model_and_opt,
-        )
-        if restore_publication:
-            args._restored_publication_state = _read_publication_state(args, result[0])
-        return result
-    else:
+    from contextlib import nullcontext
+
+    context = _lora_load_context(args, ddp_model) if getattr(args, "actor_lora_rank", 0) else nullcontext(ddp_model)
+    with context as load_models:
+        if _is_megatron_checkpoint(load_path):
+            result = _load_checkpoint_megatron(
+                ddp_model=load_models,
+                optimizer=optimizer,
+                opt_param_scheduler=opt_param_scheduler,
+                checkpointing_context=checkpointing_context,
+                skip_load_to_model_and_opt=skip_load_to_model_and_opt,
+            )
+            if restore_publication:
+                args._restored_publication_state = _read_publication_state(args, result[0])
+            return result
         return _load_checkpoint_hf(
             ddp_model=ddp_model,
             optimizer=optimizer,

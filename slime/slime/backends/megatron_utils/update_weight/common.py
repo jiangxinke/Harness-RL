@@ -138,6 +138,10 @@ def named_params_and_buffers(
     else:
         ans = _named_params_and_buffers_vanilla(model)
 
+    if getattr(args, "actor_lora_rank", 0):
+        # Bridge's named_parameters() exposes the wrapper, but its serialized
+        # base weights and the existing HF converters use the original names.
+        ans = ((name.replace(".to_wrap.", "."), tensor) for name, tensor in ans)
     if translate_gpu_to_cpu:
         ans = ((name, _maybe_get_cpu_backup(tensor)) for name, tensor in ans)
 

@@ -59,6 +59,14 @@ class TrainingConfig:
     train_steps: int = 100
     algorithm: str = "grpo"
     learning_rate: float = 1e-6
+    finetune_method: str = "full"
+    lora_rank: int = 16
+    lora_alpha: float = 32.0
+    lora_type: str = "canonical"
+    lora_target_modules: list[str] | None = None
+    lora_dropout: float = 0.0
+    lora_sync: str = "merged"
+    lora_export_hf: bool = False
     kl_coefficient: float = 0.0
     clip_epsilon: float = 0.2
     optimizer: str = "adam"
@@ -187,6 +195,26 @@ class TrainingConfig:
             raise ValueError("run_id must not be empty")
         if self.train_steps < 1:
             raise ValueError("train_steps must be positive")
+        if self.finetune_method not in ("full", "lora"):
+            raise ValueError("finetune_method must be full or lora")
+        from slime_plugins.peft.config import validate_options
+
+        validate_options(self.lora_type, self.lora_target_modules, self.lora_rank, self.lora_alpha,
+                         self.lora_dropout, self.lora_sync)
+        if type(self.lora_export_hf) is not bool:
+            raise ValueError("lora_export_hf must be boolean")
+        if self.finetune_method == "lora":
+            if self.lora_sync == "adapter" and (
+                self.fully_async or self.effective_rollout_tp != 1 or self.effective_rollout_nodes != 1
+                or self.num_nodes != 1 or self.custom_generate_function != "slime_plugins.stackplanner.generate.generate"
+            ):
+                raise ValueError("Adapter sync requires single-node synchronous SP and rollout TP=1")
+            if self.capability_decoupling or self.algorithm == "ppo":
+                raise ValueError("LoRA requires a group-relative actor without capability decoupling (A or D)")
+            if (self.tensor_parallel_size, self.pipeline_parallel_size, self.expert_parallel_size) != (1, 1, 1):
+                raise ValueError("LoRA requires actor TP=PP=EP=1; use data parallelism for multiple GPUs")
+            if self.rollout_only:
+                raise ValueError("For rollout-only inference use the merged HF weights without LoRA training")
         if not isinstance(self.ole_enabled, bool):
             raise ValueError("ole_enabled must be a boolean")
         for name in ("ole_threshold_percent", "ole_k", "ole_init_threshold"):
@@ -236,6 +264,8 @@ class TrainingConfig:
         if self.fully_async and self.colocate:
             raise ValueError("fully_async requires colocate=false")
         reserved = {
+            "--actor-lora-rank", "--actor-lora-alpha", "--actor-lora-type", "--actor-lora-targets",
+            "--actor-lora-dropout", "--actor-lora-sync",
             "--actor-num-nodes", "--actor-num-gpus-per-node", "--num-gpus-per-node",
             "--rollout-num-gpus", "--rollout-num-gpus-per-engine", "--colocate",
             "--tensor-model-parallel-size", "--pipeline-model-parallel-size",
@@ -249,6 +279,8 @@ class TrainingConfig:
             "--hf-checkpoint", "--ref-load", "--load", "--save", "--save-hf", "--prompt-data",
         }
         options = [arg.split("=", 1)[0].replace("_", "-") for arg in self.extra_slime_args if arg.startswith("--")]
+        if self.finetune_method == "lora":
+            reserved.add("--finetune")
         if any(any(managed.startswith(option) for managed in reserved) for option in options):
             raise ValueError("extra_slime_args cannot override managed topology, placement, router, model/data/output paths, tokenizer, or batch options")
         engine_port_limit = self.sglang_engine_port_base + 1024
