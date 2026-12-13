@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import os
+import re
 import threading
 import weakref
 from collections.abc import Callable, Mapping
@@ -108,9 +109,23 @@ def _provider_error(error: BaseException) -> tuple[str, str, int | None]:
         return "service_error", type(error).__name__, None
     if isinstance(error, (openai.APIStatusError, httpx.HTTPStatusError)):
         status = error.status_code if isinstance(error, openai.APIStatusError) else error.response.status_code
+        if status == 400 and isinstance(error, openai.APIStatusError):
+            # Compatible servers often omit the OpenAI code. Match their
+            # diagnostic, never a prompt fragment or a generic bad request.
+            body = error.body if isinstance(error.body, dict) else {}
+            if not body.get("message") and isinstance(body.get("error"), dict):
+                body = body["error"]
+            message = body.get("message") or str(error)
+            if getattr(error, "code", None) == "context_length_exceeded" or body.get("code") == "context_length_exceeded" or re.match(
+                r"(?:the input\s*\(?\d+\)?\s+tokens?\)? is longer than (?:the )?model(?:'s)? context\b"
+                r"|requested token count exceeds (?:the )?model(?:'s)? maximum context length\b)",
+                str(message).strip(), re.I,
+            ):
+                return "context_overflow", type(error).__name__, status
         state = "service_error" if status in {408, 429} or 500 <= status < 600 else "unknown"
         return state, type(error).__name__, status
     return "unknown", type(error).__name__, None
+
 
 
 def _provider_callback(factory: EpisodeModelFactory, route: RoleRoute) -> Any:
@@ -297,38 +312,33 @@ class EpisodeModelFactory:
                 raise ValueError(f"role {role!r} cannot be trainable through a frozen backend")
             return self.frozen_model_builder(session_id=None, **metadata)
 
-        sid, key = self._open_actor_session(
-            role=role,
-            action_id=action_id,
-            task_id=task_id,
-            continuation=int(continuation_attempt or 0),
-        )
-        actor_session = ActorSession(
-            session_id=sid,
-            key=key,
+        sid = self._open_actor_session(
             route=route,
             requested_model=model_name,
             thread_id=thread_id,
             run_id=run_id,
             parent_action_id=parent_action_id,
+            action_id=action_id,
+            task_id=task_id,
+            continuation=int(continuation_attempt or 0),
         )
-        with self._lock:
-            self._actor_sessions[sid] = actor_session
-        try:
-            return self.actor_model_builder(session_id=sid, **metadata)
-        except BaseException:
-            # Keep the session registered so the episode runner's exception
-            # path can await abort() and cancel/drop it safely.
-            raise
+        # Builders may invoke third-party code. Leave the registered session
+        # available to abort() if construction fails.
+        return self.actor_model_builder(session_id=sid, **metadata)
 
     def _open_actor_session(
         self,
         *,
-        role: str,
+        route: RoleRoute,
+        requested_model: str,
+        thread_id: str | None,
+        run_id: str | None,
+        parent_action_id: str | None,
         action_id: str | None,
         task_id: str | None,
         continuation: int,
-    ) -> tuple[str, SessionKey]:
+    ) -> str:
+        role = route.role
         counter_key = (
             role,
             action_id or "root",
@@ -367,7 +377,18 @@ class EpisodeModelFactory:
             except BaseException:
                 self.sessions.close(sid)
                 raise
-        return sid, key
+            # A specialist can open a session on a different thread. Publish
+            # it before finish() or abort() can seal and snapshot the episode.
+            self._actor_sessions[sid] = ActorSession(
+                session_id=sid,
+                key=key,
+                route=route,
+                requested_model=requested_model,
+                thread_id=thread_id,
+                run_id=run_id,
+                parent_action_id=parent_action_id,
+            )
+        return sid
 
     def routing_table(self) -> list[dict[str, object]]:
         return self.router.table()

@@ -18,7 +18,7 @@ import secrets
 import tempfile
 import threading
 from collections.abc import Mapping
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -97,32 +97,54 @@ def _save_tool_observation(directory: str, observer: Any) -> None:
                 pass
 
 
-async def _invoke_episode(graph: Any, inputs: Any, *, invoke_config: dict, context: dict, episode_id: str) -> Any:
+@contextmanager
+def _observe_tools(episode_id: str):
     directory = os.environ.get("SP_TRAINING_TOOL_OBSERVATION_DIR")
     if not directory:
-        return await graph.ainvoke(inputs, config=invoke_config, context=context)
+        yield None
+        return
     from .tool_observer import ToolObserver
 
     observer = ToolObserver(episode_id)
     observing = True
-    final_state = None
+
+    def observe(payload):
+        nonlocal observing
+        if observing:
+            try:
+                observer.observe(payload)
+            except Exception:
+                observing = False
+                logger.warning("StackPlanner tool observation event could not be processed")
+
     try:
-        stream = graph.astream(inputs, config=invoke_config, context=context, stream_mode=["values", "custom"])
-        async with aclosing(stream):
-            async for mode, payload in stream:
-                if mode == "values":
-                    final_state = payload
-                elif mode == "custom" and observing:
-                    try:
-                        observer.observe(payload)
-                    except Exception:
-                        observing = False
-                        logger.warning("StackPlanner tool observation event could not be processed")
-        if final_state is None:
-            raise RuntimeError("Native episode stream returned no values state")
-        return final_state
+        yield observe
     finally:
         _save_tool_observation(directory, observer)
+
+
+async def _invoke_episode(graph: Any, inputs: Any, *, invoke_config: dict, context: dict, episode_id: str) -> Any:
+    # Cancelling a graph cannot stop a delegated worker blocked in to_thread.
+    # The native executor checks this signal while waiting for the specialist.
+    abort_event = threading.Event()
+    context = {**context, "__run_abort_event": abort_event}
+    with _observe_tools(episode_id) as observe:
+        try:
+            if observe is None:
+                return await graph.ainvoke(inputs, config=invoke_config, context=context)
+            final_state = None
+            stream = graph.astream(inputs, config=invoke_config, context=context, stream_mode=["values", "custom"])
+            async with aclosing(stream):
+                async for mode, payload in stream:
+                    if mode == "values":
+                        final_state = payload
+                    elif mode == "custom":
+                        observe(payload)
+            if final_state is None:
+                raise RuntimeError("Native episode stream returned no values state")
+            return final_state
+        finally:
+            abort_event.set()
 
 
 def _prompt_text(sample: Any, *, training_prefix: str = "") -> str:
@@ -278,6 +300,13 @@ def _model_kwargs(config: TrainingConfig, *, evaluation: bool = False) -> dict[s
     }
 
 
+def _episode_app(app):
+    # Debounced user memory can invoke a provider after the episode aliases
+    # expire. Keep task-local state, but never persist or inject user history.
+    memory = app.memory.model_copy(update={"enabled": False, "injection_enabled": False})
+    return app.model_copy(update={"memory": memory})
+
+
 def _app_config(config: TrainingConfig):
     from deerflow.config.app_config import AppConfig
 
@@ -289,7 +318,7 @@ def _app_config(config: TrainingConfig):
         raise ValueError("StackPlanner training config must contain at least one model")
     # The injected actor/frozen models perform every policy call. The config
     # model remains the schema/tool-capability source and must be resolvable.
-    return app_config
+    return _episode_app(app_config)
 
 
 @dataclasses.dataclass(slots=True)
@@ -312,6 +341,8 @@ def _adapter_service(args: Any, config: TrainingConfig) -> _WorkerAdapterService
     with _SERVICES_LOCK:
         existing = _SERVICES.get(key)
         if existing is not None:
+            if existing.adapter.max_concurrent_generations != config.actor_request_concurrency:
+                raise ValueError("actor_request_concurrency changed for an active adapter")
             return existing
 
         from slime.agent.adapters import OpenAIAdapter
@@ -323,6 +354,8 @@ def _adapter_service(args: Any, config: TrainingConfig) -> _WorkerAdapterService
         if config.capability_decoupling:
             turn_annotator = _load_function(config.capability_annotator_function)
         adapter = OpenAIAdapter(
+            signal_terminal_sessions=True,
+            max_concurrent_generations=config.actor_request_concurrency,
             tokenizer=tokenizer,
             sglang_url=f"http://{args.sglang_router_ip}:{args.sglang_router_port}",
             rollout_args=args,

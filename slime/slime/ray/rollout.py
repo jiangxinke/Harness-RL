@@ -19,17 +19,19 @@ from slime.backends.sglang_utils.external import start_external_rollout_servers
 from slime.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
 from slime.backends.sglang_utils.sglang_engine import SGLangEngine
 from slime.rollout.base_types import call_rollout_fn
-from slime.rollout.reward_normalization import normalize_group_rewards_by_rollout
-from slime.rollout.sample_hooks import set_current_rollout_id
+from slime.rollout.reward_normalization import excluded_from_actor_loss, post_process_rewards
+from slime.rollout.sample_metrics import compute_actor_sample_metrics, compute_group_reward_metrics, project_eval_rewards
+from slime.rollout.sample_hooks import evaluation_rollout, set_current_rollout_id
 from slime.utils import logging_utils
+from slime.utils.async_utils import run
 from slime.utils.data import get_source
 from slime.utils.dp_schedule import build_dp_schedule
 from slime.utils.health_monitor import RolloutHealthMonitor
-from slime.utils.http_utils import _wrap_ipv6, find_available_port, get_host_info, init_http_client
+from slime.utils.http_utils import _wrap_ipv6, close_http_client, find_available_port, get_host_info, init_http_client
+from slime.utils.local_metrics import measure_phase
 from slime.utils.logging_utils import configure_logger, init_tracking
 from slime.utils.metric_utils import compute_pass_rate, compute_rollout_step, compute_statistics, dict_add_prefix
 from slime.utils.misc import Box, group_by, load_function
-from slime.utils.stackplanner_metric_utils import compute_stackplanner_sample_metrics
 from slime.utils.types import Sample
 
 from ..utils.metric_utils import has_repetition
@@ -517,10 +519,16 @@ class RolloutManager:
                 logger.warning(f"CI Fault Injection failed: {e}")
 
     def dispose(self):
-        self.data_source.close()
-        for monitor in self._health_monitors:
-            monitor.stop()
-        logging_utils.finish_tracking(self.args)
+        try:
+            self.data_source.close()
+        finally:
+            for monitor in self._health_monitors:
+                monitor.stop()
+            try:
+                if not self.args.debug_train_only:
+                    run(close_http_client())
+            finally:
+                logging_utils.finish_tracking(self.args)
 
     @property
     def server(self) -> Any | None:
@@ -560,9 +568,16 @@ class RolloutManager:
         num_new = srv.num_new_engines if srv else 0
         return engines, self.rollout_engine_lock, num_new, gpu_counts, gpu_offsets, parallel_configs
 
-    def get_num_rollout_per_epoch(self):
+    def get_num_rollout_per_epoch(self, *, include_total=False):
         assert self.args.rollout_global_dataset
-        return len(self.data_source) // self.args.rollout_batch_size
+        dataset_size = len(self.data_source)
+        per_epoch = dataset_size // self.args.rollout_batch_size
+        # Ray gave this manager a separate copy of the driver's arguments.
+        if self.args.num_rollout is None and self.args.num_epoch is not None:
+            self.args.num_rollout = dataset_size * self.args.num_epoch // self.args.rollout_batch_size
+        if include_total:
+            return per_epoch, self.args.num_rollout
+        return per_epoch
 
     def generate(self, rollout_id):
         start_time = time.time()
@@ -577,17 +592,18 @@ class RolloutManager:
         if self.args.debug_rollout_only:
             # if debug rollout only, we don't convert samples to train data and directly return
             return
-        data = self._convert_samples_to_train_data(data)
-        return self._split_train_data_by_dp(data)
+        with measure_phase("batch_prepare", rollout_id, step_key="phase/generation_id"):
+            data = self._convert_samples_to_train_data(data)
+            return self._split_train_data_by_dp(data)
 
     def eval(self, rollout_id):
         if self.args.debug_train_only:
             # if debug train only, we don't generate evaluation data
             return
-        set_current_rollout_id(rollout_id)
         self.health_monitoring_resume()
 
-        result = call_rollout_fn(self.eval_generate_rollout, self.args, rollout_id, self.data_source, evaluation=True)
+        with evaluation_rollout(rollout_id):
+            result = call_rollout_fn(self.eval_generate_rollout, self.args, rollout_id, self.data_source, evaluation=True)
         data = result.data
         self._save_debug_rollout_data(data, rollout_id=rollout_id, evaluation=True)
         _log_eval_rollout_data(rollout_id, self.args, data, result.metrics)
@@ -603,10 +619,22 @@ class RolloutManager:
         if worker is None:
             return True
         was_paused = worker.paused
+        observe = getattr(worker, "record_drain_state", None)
         try:
-            return worker.pause(drain=True)
+            if was_paused:
+                return worker.pause(drain=True)
+            if observe is not None:
+                observe(self.rollout_id, "requested")
+            # Async generation can be ahead of the training driver.
+            with measure_phase("weight_drain", self.rollout_id, step_key="phase/generation_id"):
+                previous = worker.pause(drain=True)
+            if observe is not None:
+                observe(self.rollout_id, "drained")
+            return previous
         except BaseException:
             if not was_paused:
+                if observe is not None:
+                    observe(self.rollout_id, "failed")
                 worker.resume()
             raise
 
@@ -718,23 +746,7 @@ class RolloutManager:
         if self.custom_reward_post_process_func is not None:
             return self.custom_reward_post_process_func(self.args, samples)
 
-        raw_rewards = [sample.get_reward_value(self.args) for sample in samples]
-        if (
-            self.args.advantage_estimator in ["grpo", "gspo", "cispo", "reinforce_plus_plus_baseline"]
-            and self.args.rewards_normalization
-        ):
-            rewards = normalize_group_rewards_by_rollout(
-                samples,
-                raw_rewards,
-                n_samples_per_prompt=self.args.n_samples_per_prompt,
-                normalize_std=(
-                    self.args.advantage_estimator in ["grpo", "gspo", "cispo"]
-                    and self.args.grpo_std_normalization
-                ),
-            )
-            return raw_rewards, rewards
-
-        return raw_rewards, raw_rewards
+        return post_process_rewards(self.args, samples)
 
     def _convert_samples_to_train_data(self, samples: list[Sample] | list[list[Sample]]):
         """
@@ -785,7 +797,7 @@ class RolloutManager:
             assert (
                 len(sample.loss_mask) == sample.response_length
             ), f"loss mask length {len(sample.loss_mask)} != response length {sample.response_length}"
-            if sample.remove_sample:
+            if excluded_from_actor_loss(sample):
                 sample.loss_mask = [0] * sample.response_length
             loss_masks.append(sample.loss_mask)
         train_data["loss_masks"] = loss_masks
@@ -811,17 +823,55 @@ class RolloutManager:
         # populate this field for a subset of samples (e.g. SWE but not code).
         if any(sample.metadata and "raw_reward" in sample.metadata for sample in samples):
             train_data["raw_reward"] = [
-                sample.metadata["raw_reward"] if sample.metadata and "raw_reward" in sample.metadata else sample.reward
-                for sample in samples
+                sample.metadata["raw_reward"] if sample.metadata and "raw_reward" in sample.metadata else raw
+                for sample, raw in zip(samples, raw_rewards, strict=True)
             ]
 
-        # For rollout buffer
-        if samples[0].metadata and "round_number" in samples[0].metadata:
-            train_data["round_number"] = [sample.metadata["round_number"] for sample in samples]
+        if getattr(self.args, "log_passrate", False) and self.args.n_samples_per_prompt > 1:
+            # Outcome statistics retain failed/zero-mask episodes. Project the
+            # final raw rewards before DP partitioning while prompt identities
+            # are still available; never change the per-segment raw rewards.
+            has_groups = [sample.group_index is not None for sample in samples]
+            has_episodes = [sample.rollout_id is not None for sample in samples]
+            if (
+                any(has_groups) != all(has_groups)
+                or any(has_episodes) != all(has_episodes)
+                or (any(has_episodes) and not all(has_groups))
+            ):
+                raise ValueError("Training pass rate requires complete prompt/episode identities or independent Samples")
+            _, selected_rewards, groups, _ = project_eval_rewards(
+                samples, train_data["raw_reward"], self.args.n_samples_per_prompt
+            )
+            if len(groups) != self.args.rollout_batch_size or any(
+                len(group) != self.args.n_samples_per_prompt for group in groups
+            ):
+                raise ValueError("Training pass rate requires the configured number of complete prompt groups")
+            train_data["passrate_rewards"] = [selected_rewards[p[0]] for group in groups for p in group.values()]
 
-        # Add rollout log probabilities for off-policy correction
-        if samples[0].rollout_log_probs is not None:
-            train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
+        # Only report round statistics for complete batches. The first
+        # sample alone cannot determine a mixed batch's metadata schema.
+        rounds = [(sample.metadata or {}).get("round_number") for sample in samples]
+        if all(value is not None for value in rounds):
+            train_data["round_number"] = rounds
+
+        # Decide for the whole batch before DP partitioning. Optional partial
+        # coverage falls back to actor recomputation on every rank.
+        required = any(
+            getattr(self.args, key, False) for key in ("use_rollout_logprobs", "use_tis", "get_mismatch_metrics")
+        )
+        if required or any(sample.rollout_log_probs is not None for sample in samples):
+            captured = []
+            for sample, trained in zip(samples, mask_sums_per_sample, strict=True):
+                probs = sample.rollout_log_probs
+                if probs is None and not trained:
+                    probs = [0.0] * sample.response_length  # Shape only. The entire row has zero loss mask.
+                if probs is None and not required:
+                    break
+                if probs is None or len(probs) != sample.response_length:
+                    raise ValueError("Expected one rollout_log_probs entry per response token for policy correction")
+                captured.append(probs)
+            else:
+                train_data["rollout_log_probs"] = captured
 
         if getattr(self.args, "rollout_top_p", 1.0) != 1.0:
             for sample in samples:
@@ -934,7 +984,7 @@ class RolloutManager:
                     continue
                 rollout_data[key] = [data[key][j] for j in partition]
             # keys that need to be splited at train side
-            for key in ["raw_reward", "total_lengths"]:
+            for key in ["raw_reward", "total_lengths", "passrate_rewards"]:
                 if key not in data:
                     continue
                 rollout_data[key] = data[key]
@@ -1330,17 +1380,38 @@ def _log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any]
     log_dict = extra_metrics or {}
     for key in data.keys():
         rewards = data[key]["rewards"]
-        log_dict[f"eval/{key}"] = sum(rewards) / len(rewards)
+        group_size = data[key].get("n_samples_per_eval_prompt") or getattr(args, "n_samples_per_eval_prompt", 1)
+        episode_positions = None
+        pass_rewards = rewards
         if (samples := data[key].get("samples")) is not None:
-            log_dict |= dict_add_prefix(compute_metrics_from_samples(args, samples), f"eval/{key}/")
+            rewards, sample_rewards, episode_groups, episode_positions = project_eval_rewards(samples, rewards, group_size)
+            metrics = compute_metrics_from_samples(
+                args, samples, group_size=group_size, rewards=sample_rewards, episode_groups=episode_groups
+            )
+            metrics |= dict_add_prefix(compute_statistics([float(r) for r in rewards]), "reward/")
+            metrics["truncated_ratio"] = sum(
+                any(samples[i].status == Sample.Status.TRUNCATED for i in positions) for positions in episode_positions
+            ) / len(episode_positions)
+            log_dict |= dict_add_prefix(metrics, f"eval/{key}/")
+            if args.log_passrate:
+                if any(len(group) != group_size for group in episode_groups):
+                    raise ValueError("Evaluation pass rate requires the configured number of episodes per prompt")
+                pass_rewards = [sample_rewards[p[0]] for group in episode_groups for p in group.values()]
+        log_dict[f"eval/{key}"] = sum(rewards) / len(rewards)
         if "truncated" in data[key]:
             truncated = data[key]["truncated"]
+            if episode_positions is not None and len(truncated) == len(samples):
+                truncated = [any(truncated[i] for i in positions) for positions in episode_positions]
+            elif episode_positions is not None and len(truncated) != len(episode_positions):
+                raise ValueError("Evaluation requires one truncation flag per segment or episode")
             log_dict[f"eval/{key}-truncated_ratio"] = sum(truncated) / len(truncated)
+            if episode_positions is not None:
+                log_dict[f"eval/{key}/truncated_ratio"] = log_dict[f"eval/{key}-truncated_ratio"]
         if args.log_passrate:
             log_dict |= dict_add_prefix(
                 compute_pass_rate(
-                    flat_rewards=rewards,
-                    group_size=args.n_samples_per_eval_prompt,
+                    flat_rewards=pass_rewards,
+                    group_size=group_size,
                 ),
                 f"eval/{key}-",
             )
@@ -1372,17 +1443,22 @@ def _log_rollout_data(rollout_id, args, samples, rollout_extra_metrics, rollout_
     logging_utils.log(args, log_dict, step_key="rollout/step")
 
 
-def compute_metrics_from_samples(args, samples):
+def compute_metrics_from_samples(args, samples, *, group_size=None, rewards=None, episode_groups=None):
     response_lengths = [sample.effective_response_length for sample in samples]
 
     log_dict = {}
     log_dict |= dict_add_prefix(compute_statistics(response_lengths), "response_len/")
-    rewards = [float(sample.get_reward_value(args)) for sample in samples]
+    # Evaluation may use its own reward key or return one score per episode.
+    if rewards is None or len(rewards) != len(samples):
+        rewards = [sample.get_reward_value(args) for sample in samples]
     if rewards:
-        log_dict |= dict_add_prefix(compute_statistics(rewards), "reward/")
+        log_dict |= dict_add_prefix(compute_statistics([float(r) for r in rewards]), "reward/")
 
-    log_dict.update(compute_stackplanner_sample_metrics(samples))
-    log_dict |= _compute_zero_std_metrics(args, samples)
+    log_dict.update(compute_actor_sample_metrics(samples))
+    if args.advantage_estimator != "ppo":
+        log_dict |= compute_group_reward_metrics(
+            samples, rewards, group_size or args.n_samples_per_prompt, episode_groups=episode_groups
+        )
     log_dict |= _compute_spec_metrics(args, samples)
     log_dict |= _compute_prefix_cache_metrics(args, samples)
     log_dict |= _compute_reward_cat_metrics(args, samples)
@@ -1395,12 +1471,16 @@ def compute_metrics_from_samples(args, samples):
 def compute_perf_metrics_from_samples(args, samples, rollout_time):
     non_generation_time = [sample.non_generation_time for sample in samples]
 
-    log_dict = {}
-    log_dict["rollout_time"] = rollout_time
+    log_dict = {"rollout_time": rollout_time}
+    if not samples:
+        return log_dict
     if max(non_generation_time) > 0:
         log_dict |= dict_add_prefix(compute_statistics(non_generation_time), "non_generation_time/")
+        log_dict["non_generation_time/p95"] = float(np.percentile(non_generation_time, 95))
 
     def token_perf(response_lengths, non_generation_time, key=""):
+        if rollout_time <= 0:
+            return
         max_response_length = max(response_lengths)
         if args.rollout_num_gpus:
             log_dict[f"{key}tokens_per_gpu_per_sec"] = sum(response_lengths) / rollout_time / args.rollout_num_gpus
@@ -1415,9 +1495,10 @@ def compute_perf_metrics_from_samples(args, samples, rollout_time):
         mean_non_generation_time = sum(non_generation_time) / len(non_generation_time)
 
         log_dict[f"longest_{key}sample_non_generation_time"] = mean_non_generation_time
-        log_dict[f"longest_{key}sample_tokens_per_sec_without_non_generation"] = max_response_length / (
-            rollout_time - mean_non_generation_time
-        )
+        # A carried partial sample may include tool time from an earlier rollout.
+        generation_time = rollout_time - mean_non_generation_time
+        if generation_time > 0:
+            log_dict[f"longest_{key}sample_tokens_per_sec_without_non_generation"] = max_response_length / generation_time
 
     token_perf([sample.response_length for sample in samples], non_generation_time, key="")
     token_perf([sample.effective_response_length for sample in samples], non_generation_time, key="effective_")
@@ -1427,40 +1508,24 @@ def compute_perf_metrics_from_samples(args, samples, rollout_time):
 
 
 def _compute_sglang_request_perf_metrics(all_samples: list[Sample]):
-    attrs_by_request = list(_iter_sglang_generate_attrs(all_samples))
-    if not attrs_by_request:
-        return {}
-
     values_by_metric: dict[str, list[float]] = {}
-    profiled_request_count = 0
+    request_count = 0
 
-    def add_value(metric_key: str, source_key: str, attrs: dict) -> bool:
-        value = attrs.get(source_key)
-        if not isinstance(value, (int, float)) or isinstance(value, bool) or not np.isfinite(value):
-            return False
-        values_by_metric.setdefault(metric_key, []).append(float(value))
-        return True
+    fields = _SGLANG_REQUEST_PERF_FIELDS + _SGLANG_PREFILL_PERF_FIELDS + _SGLANG_DECODE_PERF_FIELDS
+    for attrs in _iter_sglang_generate_attrs(all_samples):
+        request_count += 1
+        for key, source in fields:
+            value = attrs.get(source)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and np.isfinite(value) and value >= 0:
+                values_by_metric.setdefault(key, []).append(float(value))
 
-    for attrs in attrs_by_request:
-        request_has_perf = False
-
-        for metric_key, source_key in _SGLANG_REQUEST_PERF_FIELDS:
-            request_has_perf |= add_value(metric_key, source_key, attrs)
-
-        for metric_key, source_key in _SGLANG_PREFILL_PERF_FIELDS:
-            request_has_perf |= add_value(metric_key, source_key, attrs)
-
-        for metric_key, source_key in _SGLANG_DECODE_PERF_FIELDS:
-            request_has_perf |= add_value(metric_key, source_key, attrs)
-
-        if request_has_perf:
-            profiled_request_count += 1
-
-    metrics: dict[str, float] = {}
+    if not request_count:
+        return {}
+    metrics = {"request/traced": request_count}
     for key, values in values_by_metric.items():
-        if not values:
-            continue
         metrics |= dict_add_prefix(compute_statistics(values), f"{key}/")
+        metrics[f"{key}/count"] = len(values)
+        metrics[f"{key}/p95"] = float(np.percentile(values, 95))
 
     return metrics
 
@@ -1471,28 +1536,11 @@ def _iter_sglang_generate_attrs(all_samples: list[Sample]):
         if not isinstance(trace, dict):
             continue
         for event in trace.get("events") or []:
-            if event.get("type") != "span_end" or event.get("name") != "sglang_generate":
+            if event.get("type") != "span_end" or event.get("name") not in ("sglang_generate", "sglang_generate_stream"):
                 continue
             attrs = event.get("attrs")
             if isinstance(attrs, dict):
                 yield attrs
-
-
-def _compute_zero_std_metrics(args, all_samples: list[Sample]):
-    # only compute in GRPO-like algorithms where one prompt has multiple responses
-    if args.advantage_estimator == "ppo":
-        return {}
-
-    def _is_zero_std(samples: list[Sample]):
-        rewards = [sample.get_reward_value(args) for sample in samples]
-        return len(rewards) == 0 or all(rewards[0] == r for r in rewards)
-
-    all_sample_groups = group_by(all_samples, lambda s: s.group_index)
-    interesting_sample_groups = [g for g in all_sample_groups.values() if _is_zero_std(g)]
-
-    interesting_rewards = [str(round(g[0].get_reward_value(args), 1)) for g in interesting_sample_groups]
-
-    return {f"zero_std/count_{reward}": len(items) for reward, items in group_by(interesting_rewards).items()}
 
 
 def _compute_top_p_kept_vocab_metrics(args, all_samples: list[Sample]):
@@ -1508,7 +1556,7 @@ def _compute_top_p_kept_vocab_metrics(args, all_samples: list[Sample]):
         assert (
             offsets.numel() == sample.response_length + 1
         ), f"top-p token offsets length {offsets.numel()} != response length + 1 {sample.response_length + 1}"
-        if sample.remove_sample:
+        if excluded_from_actor_loss(sample):
             continue
         if sample.loss_mask is None:
             total_kept += int(offsets[-1] - offsets[0])

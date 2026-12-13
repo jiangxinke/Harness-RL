@@ -151,6 +151,8 @@ def reduce_train_step_metrics(
     to a no-op, then pre-aggregate virtual ranks themselves — this exercises
     the same call shape as production while staying single-process.
     """
+    # Scheduling-only slots carry no metrics or reporting denominator.
+    losses_reduced = [item for item in losses_reduced if item]
     keys = losses_reduced[0]["keys"]
     values = None
     for x in losses_reduced:

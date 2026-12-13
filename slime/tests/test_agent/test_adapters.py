@@ -422,6 +422,7 @@ def test_r3_continues_same_generation_with_exact_routes_and_policy_versions(enco
     [sample] = manager.get_trajectory("s", base_sample=Sample(index=4, group_index=2), reward=1)
     assert sample.rollout_routed_experts.tolist() == [[[1, 1], [1, 1]]] * 3 + [[[2, 2], [2, 2]]]
     assert sample.train_metadata["generation_call_id"] == [r["rid"] for r in requests[1:]]
+    assert sample.train_metadata["generation_finish_reason"] == ["abort", "stop"]
     assert sample.weight_versions == ["1", "2"]
     assert sample.loss_mask == [1, 1] and sample.rollout_id == 4 and sample.reward == 1
 
@@ -436,7 +437,7 @@ def test_r3_rejects_incomplete_routes(chunk, metadata):
 
 
 def test_r3_continuation_respects_opt_in_and_remaining_budget():
-    with pytest.raises(RuntimeError, match="abort"):
+    with pytest.raises(RuntimeError, match="finish_reason"):
         _r3_capture(partial=False)
     turn, requests, _ = _r3_capture(budget=1)
     assert len(requests) == 2 and turn.finish_reason == "length" and turn.output_ids == [101]

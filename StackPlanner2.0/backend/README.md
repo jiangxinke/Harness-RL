@@ -489,3 +489,12 @@ See the [LICENSE](../LICENSE) file in the project root.
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+
+### Memory isolation on checkpoint resume
+
+Training and independent evaluation disable both persistent-memory switches.
+Dedicated hidden memory from older checkpoints is filtered at each model call,
+including direct model-node resume. Native history repair and terminal provider
+fallback preserve that cleanup without changing user messages or task memory.
+Interrupted or failed runs can retain their old checkpoint until they resume;
+a new isolated run does not cancel another run's queued memory updates.

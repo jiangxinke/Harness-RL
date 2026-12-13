@@ -116,6 +116,48 @@ def test_native_path_resolver_honors_explicit_checkpoint_step_over_latest(checkp
     assert events == [str(directory)]
 
 
+@pytest.mark.parametrize("iteration", [0, 1212])
+@pytest.mark.parametrize("metadata", [False, True])
+def test_strict_publication_restore_uses_the_verified_model_directory(checkpoint, iteration, metadata):
+    args, original_directory, namespace, events = checkpoint
+    directory = original_directory.with_name(f"iter_{iteration:07d}")
+    if directory != original_directory:
+        original_directory.rename(directory)
+    tracker = Path(args.load) / "latest_checkpointed_iteration.txt"
+    tracker.write_text(str(iteration))
+    saved_args = NS(publication_state=state()) if metadata else NS()
+    torch.save(dict(iteration=iteration, args=saved_args), directory / "common.pt")
+    marker = NS(value=None)
+    resolver = namespace["get_load_checkpoint_path_by_args"]
+    selections = []
+
+    def select(args):
+        path = resolver(args)
+        selections.append(path)
+        if len(selections) == 2:
+            # The strict comparison receives the original path; a later writer
+            # advance must not redirect its publication metadata read.
+            tracker.write_text(str(iteration + 1))
+        return path
+
+    def native(**kwargs):
+        marker.value = iteration
+        return iteration, 0
+
+    namespace.update(
+        get_load_checkpoint_path_by_args=select,
+        get_loaded_iteration=lambda: marker.value,
+        set_loaded_iteration=lambda value: setattr(marker, "value", value),
+        _load_checkpoint_megatron=native,
+    )
+    assert namespace["load_checkpoint"](
+        [NS(role="actor")], object(), None, {}, False, expected_iteration=iteration
+    ) == (iteration, 0)
+    assert args._restored_publication_state == (state() if metadata else None)
+    assert events == [str(directory)]
+    assert selections == [str(directory), str(directory)]
+
+
 @pytest.mark.parametrize("selection", ["other_step", "release_with_step", "iter_leaf", "unavailable_helper"])
 def test_path_selection_mismatch_never_reads_another_matching_iteration(checkpoint, selection, caplog):
     args, directory, namespace, events = checkpoint
@@ -301,6 +343,7 @@ def test_ambiguous_checkpoint_source_never_borrows_a_persistent_snapshot(checkpo
 @pytest.fixture
 def actor_factory():
     namespace = dict(
+        measure_phase=lambda *a, **kw: nullcontext(),
         ray=NS(get=lambda value: value),
         dist=NS(get_rank=lambda: 0, barrier=lambda **kwargs: None),
         get_gloo_group=lambda: None,
@@ -728,3 +771,42 @@ def test_release_train_recreation_receives_live_post_reload_state(actor_factory,
     assert received == [state(9, 8, 8)]
     assert actor.weight_updater.weight_version == 8
     assert group._publication_state == state(9, 8, 8)
+
+
+@pytest.mark.parametrize("captured,keep,direct,replay,expected", [
+    (False, False, False, False, ["actor"]),
+    (True, False, False, False, []),
+    (True, True, False, False, ["old_actor", "actor"]),
+    (True, True, True, False, []),
+    (True, False, True, True, ["actor"]),
+])
+def test_actor_recomputes_only_when_needed_for_advantages(captured, keep, direct, replay, expected):
+    class Prepared(Exception):
+        pass
+
+    def check(args, batch):
+        assert "log_probs" in batch or "rollout_log_probs" in batch
+        raise Prepared
+
+    env = {}
+    actor = load_actor(dict(
+        os=NS(environ=env), timer=lambda name: nullcontext(), inverse_timer=lambda name: nullcontext(),
+        get_data_iterator=lambda batch: None, compute_advantages_and_returns=check,
+    ), {"train_actor", "_switch_model"})()
+    actor.args = NS(
+        compute_advantages_and_returns=True, use_rollout_routing_replay=False, use_routing_replay=replay,
+        loss_type="policy_loss", kl_coef=0, use_rollout_logprobs=direct, get_mismatch_metrics=False,
+        use_critic=False, keep_old_actor=keep, use_opd=False, advantage_estimator="grpo",
+    )
+    switches = []
+    actor.weights_backuper = NS(backup_tags=["actor", "old_actor"], restore=switches.append)
+    actor._active_model_tag = "actor"
+    actor.compute_log_prob = lambda *a, **k: {"log_probs": [torch.zeros(2)]}
+    data = dict(num_microbatches=[1], global_batch_sizes=[1])
+    if captured:
+        data["rollout_log_probs"] = [torch.zeros(2)]
+    with pytest.raises(Prepared):
+        actor.train_actor(0, data)
+    assert switches == expected
+    if replay:
+        assert env["ROUTING_REPLAY_STAGE"] == "record" and "log_probs" in data

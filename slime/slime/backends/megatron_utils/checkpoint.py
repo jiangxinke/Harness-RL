@@ -16,6 +16,11 @@ except ImportError:
     get_load_checkpoint_path_by_args = None
 
 try:
+    from megatron.training.checkpointing import get_loaded_iteration, set_loaded_iteration
+except ImportError:
+    get_loaded_iteration = set_loaded_iteration = None
+
+try:
     # Here we patch out the `validate_non_overlapping_shards_metadata` in both functions
     # because it is really slow for large models with many shards.
     # TODO: find a less hacky way to do this.
@@ -114,7 +119,7 @@ def _validate_publication_state(state):
     return {"schema_version": 1, **{key: state[key] for key in keys}}
 
 
-def _read_publication_state(args, iteration):
+def _read_publication_state(args, iteration, checkpoint=None):
     if (
         get_load_checkpoint_path_by_args is None
         or args.finetune
@@ -124,7 +129,7 @@ def _read_publication_state(args, iteration):
         logger.warning("Publication state is unknown outside persistent torch_dist checkpoint loading")
         return None
     try:
-        checkpoint = Path(get_load_checkpoint_path_by_args(args))
+        checkpoint = Path(get_load_checkpoint_path_by_args(args)) if checkpoint is None else Path(checkpoint)
         if checkpoint.name != f"iter_{iteration:07d}":
             raise ValueError("Selected checkpoint path does not match the loaded model iteration")
         common = load_common_state_dict(str(checkpoint))
@@ -151,7 +156,7 @@ def save_checkpoint(iteration, model, *rest, **kwargs):
     return _native_save(iteration, model, *rest, **kwargs)
 
 
-def _lora_load_context(args, models):
+def _lora_load_context(args, models, selected=None):
     from slime_plugins.peft.checkpoint import load_models
     from slime_plugins.peft.provider import base_weights_only
 
@@ -159,7 +164,8 @@ def _lora_load_context(args, models):
         return base_weights_only(models, args)
     if get_load_checkpoint_path_by_args is None:
         raise RuntimeError("This Megatron version cannot resolve LoRA checkpoints")
-    selected = get_load_checkpoint_path_by_args(args)
+    if selected is None:
+        selected = get_load_checkpoint_path_by_args(args)
     saved = load_common_state_dict(str(selected)).get("args")
 
     def load_base(path):
@@ -173,7 +179,11 @@ def _lora_load_context(args, models):
     return load_models(args, models, saved, load_base)
 
 
-def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt):
+def load_checkpoint(
+    ddp_model, optimizer, opt_param_scheduler, checkpointing_context, skip_load_to_model_and_opt, *, expected_iteration=None
+):
+    from contextlib import nullcontext
+
     # ref: how megatron `load_checkpoint` gets directory
     args = get_args()
     load_path = args.load
@@ -182,33 +192,62 @@ def load_checkpoint(ddp_model, optimizer, opt_param_scheduler, checkpointing_con
         load_path
     ), f"{args.load=} does not exist or is an empty directory. Did you specify the wrong folder?"
 
+    native_checkpoint = _is_megatron_checkpoint(load_path)
+    selected_checkpoint = None
+    if expected_iteration is not None:
+        if not native_checkpoint or args.finetune or skip_load_to_model_and_opt:
+            raise ValueError("Managed resume requires native checkpoint loading without finetuning or skipping model state")
+        if get_loaded_iteration is None or set_loaded_iteration is None or get_load_checkpoint_path_by_args is None:
+            raise ValueError("Managed resume cannot verify the native loaded checkpoint iteration")
+        selected_checkpoint = Path(get_load_checkpoint_path_by_args(args))
+        if selected_checkpoint.name != f"iter_{expected_iteration:07d}":
+            raise ValueError(f"Managed resume expected checkpoint iteration {expected_iteration}, got {selected_checkpoint.name}")
+
     restore_publication = (
         getattr(ddp_model[0], "role", None) == "actor" and not args.finetune and not skip_load_to_model_and_opt
     )
     if restore_publication:
         args._restored_publication_state = None
 
-    from contextlib import nullcontext
-
-    context = _lora_load_context(args, ddp_model) if getattr(args, "actor_lora_rank", 0) else nullcontext(ddp_model)
+    context = (
+        _lora_load_context(args, ddp_model, selected_checkpoint)
+        if getattr(args, "actor_lora_rank", 0)
+        else nullcontext(ddp_model)
+    )
     with context as load_models:
-        if _is_megatron_checkpoint(load_path):
-            result = _load_checkpoint_megatron(
+        if not native_checkpoint:
+            return _load_checkpoint_hf(
                 ddp_model=load_models,
                 optimizer=optimizer,
-                opt_param_scheduler=opt_param_scheduler,
-                checkpointing_context=checkpointing_context,
-                skip_load_to_model_and_opt=skip_load_to_model_and_opt,
+                args=args,
+                load_path=load_path,
             )
-            if restore_publication:
-                args._restored_publication_state = _read_publication_state(args, result[0])
-            return result
-        return _load_checkpoint_hf(
-            ddp_model=ddp_model,
+        if expected_iteration is not None:
+            # LoRA can load the frozen base first. A missing actor checkpoint
+            # must not reuse that iteration marker, even for iteration zero.
+            set_loaded_iteration(None)
+        result = _load_checkpoint_megatron(
+            ddp_model=load_models,
             optimizer=optimizer,
-            args=args,
-            load_path=load_path,
+            opt_param_scheduler=opt_param_scheduler,
+            checkpointing_context=checkpointing_context,
+            skip_load_to_model_and_opt=skip_load_to_model_and_opt,
         )
+        if expected_iteration is not None:
+            loaded_iteration = get_loaded_iteration()
+            if (
+                args.finetune
+                or loaded_iteration != expected_iteration
+                or result[0] != expected_iteration
+                or Path(get_load_checkpoint_path_by_args(args)) != selected_checkpoint
+            ):
+                raise ValueError(
+                    f"Managed resume checkpoint identity was not preserved: expected iteration {expected_iteration}, "
+                    f"native selected {loaded_iteration} and returned {result[0]}, or load mode/path changed"
+                )
+        if restore_publication:
+            args._restored_publication_state = _read_publication_state(args, result[0], selected_checkpoint)
+        return result
 
 
 def _is_megatron_checkpoint(path: str | Path) -> bool:

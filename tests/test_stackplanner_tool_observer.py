@@ -271,11 +271,38 @@ def test_observation_keeps_only_whitelisted_evidence_and_does_not_mutate_input()
             "native_status",
             "exit_code",
             "conflict_count",
+            "observed_seconds",
+            "timing_source",
         }
         for key in ("episode_hash", "task_hash", "call_hash"):
             assert re.fullmatch("[0-9a-f]{64}", call[key])
     snapshot["calls"][0]["tool_name"] = "PRIVATE_MUTATION"
     assert observer.snapshot()["calls"][0]["tool_name"] == "bash"
+
+
+def test_native_elapsed_time_handles_buffering_replay_and_overlapping_tools():
+    observer = ToolObserver("episode")
+    for task, name, start, end in (("first", "web_fetch", 1, 5), ("second", "read_file", 3, 6)):
+        sent, received = native_events([request(name=name), result(name=name)], task_id=task)
+        observer.observe(dict(received, occurred_at=f"2025-01-01T00:00:0{end}Z"))
+        observer.observe(dict(sent, occurred_at=f"2025-01-01T00:00:0{start}+00:00"))
+        observer.observe(dict(received, occurred_at="2025-01-01T00:00:09Z"))
+    snapshot = observer.snapshot()
+    assert sorted(call["observed_seconds"] for call in snapshot["calls"]) == [3, 4]
+    assert snapshot["observed_tool_seconds"] == 5
+    assert "2025-01-01" not in json.dumps(snapshot)
+
+
+@pytest.mark.parametrize("stamp", [None, 1, "invalid", "2025-01-01T00:00:03", "2025-01-01T00:00:01Z"])
+def test_incomplete_or_reversed_timing_is_not_zero(stamp):
+    observer = ToolObserver("episode")
+    sent, received = native_events([request(), result()])
+    observer.observe(dict(sent, occurred_at="2025-01-01T00:00:02Z"))
+    observer.observe(dict(received, occurred_at=stamp))
+    snapshot = observer.snapshot()
+    assert snapshot["counts"]["paired"] == 1
+    assert snapshot["calls"][0]["observed_seconds"] is None
+    assert snapshot["observed_tool_seconds"] is None
 
 
 def test_episode_domains_keep_identical_task_and_call_ids_separate():

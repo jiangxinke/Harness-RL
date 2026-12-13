@@ -15,13 +15,15 @@ def environment(monkeypatch):
 
 
 @pytest.mark.parametrize("selector", [None, ""])
-def test_unset_selector_preserves_existing_sp_and_path_inheritance(environment, selector):
+def test_unset_selector_inherits_runtime_paths_and_metrics_without_harness_settings(environment, selector):
     environment.update(
         PATH="/runtime/bin",
         PYTHONPATH="/runtime/python",
         DEER_FLOW_CONFIG_PATH="/runtime/config.yaml",
         SP_TRAINING_RUN_ID="existing-run",
-        SP_EMPTY="",
+        SP_PRIVATE_TOKEN="driver-only",
+        SLIME_METRICS_JSONL="metrics.jsonl",
+        SLIME_RUN_ID="native-run",
         PROJECT_ROOT="/unselected/project",
         UNRELATED_SECRET="must-not-propagate",
     )
@@ -31,8 +33,8 @@ def test_unset_selector_preserves_existing_sp_and_path_inheritance(environment, 
     assert utils.add_default_ray_env_vars() == utils.RAY_DEFAULT_ENV_VARS | {
         "PATH": "/runtime/bin",
         "PYTHONPATH": "/runtime/python",
-        "DEER_FLOW_CONFIG_PATH": "/runtime/config.yaml",
-        "SP_TRAINING_RUN_ID": "existing-run",
+        "SLIME_METRICS_JSONL": "metrics.jsonl",
+        "SLIME_RUN_ID": "native-run",
     }
 
 

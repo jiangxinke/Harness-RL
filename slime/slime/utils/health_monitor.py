@@ -17,7 +17,7 @@ class RolloutHealthMonitor:
     - start(): Start the monitor thread (called once during initialization)
     - pause(): Pause health checking (called when offloading engines)
     - resume(): Resume health checking (called when onloading engines)
-    - stop(): Stop the monitor thread completely (called during dispose)
+    - stop(): Request shutdown and wait for a bounded interval (called during dispose)
     """
 
     def __init__(self, server_group, args):
@@ -33,15 +33,15 @@ class RolloutHealthMonitor:
         self._is_checking_enabled = False  # Track if health checking should be active
 
     def start(self) -> bool:
-        """Start the health monitor thread. Called once during initialization.
+        """Start the health monitor thread unless a previous thread is still alive.
 
         Returns:
-            True if the monitor was started, False if there are no engines to monitor.
+            True if a monitor thread exists, False if there are no engines to monitor.
         """
         if not self._server_group.all_engines:
             return False
 
-        if self._thread is not None:
+        if self._thread is not None and self._thread.is_alive():
             logger.warning("Health monitor thread is already running.")
             return True
 
@@ -49,6 +49,7 @@ class RolloutHealthMonitor:
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._pause_event.set()  # Start in paused state until resume() is called
+        self._is_checking_enabled = False
         self._thread = threading.Thread(
             target=self._health_monitor_loop,
             name="RolloutHealthMonitor",
@@ -59,13 +60,14 @@ class RolloutHealthMonitor:
         return True
 
     def stop(self) -> None:
-        """Stop the health monitor thread completely. Called during dispose."""
+        """Request shutdown without discarding a thread that outlives the bounded wait."""
         if not self._thread:
             return
 
         logger.info("Stopping RolloutHealthMonitor...")
         assert self._stop_event is not None
         self._stop_event.set()
+        self._is_checking_enabled = False
         # Also clear pause to let the thread exit
         if self._pause_event:
             self._pause_event.clear()
@@ -73,6 +75,7 @@ class RolloutHealthMonitor:
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
             logging.warning("Rollout health monitor thread did not terminate within %.1fs", timeout)
+            return
         else:
             logger.info("RolloutHealthMonitor stopped.")
 
@@ -92,6 +95,8 @@ class RolloutHealthMonitor:
     def resume(self) -> None:
         """Resume health checking. Called when engines are onloaded."""
         if self._pause_event is None:
+            return
+        if self._stop_event is not None and self._stop_event.is_set():
             return
         logger.info("Resuming health monitor...")
         self._need_first_wait = True  # Need to wait after each resume
@@ -150,6 +155,9 @@ class RolloutHealthMonitor:
         try:
             ray.get(engine.health_generate.remote(timeout=self._check_timeout))
         except Exception as e:
+            if self._stop_event is not None and self._stop_event.is_set():
+                logger.debug("Ignoring health check failure after monitor shutdown was requested.")
+                return
             logger.error(
                 f"Health check failed for rollout engine {rollout_engine_id} (ray timeout or error). Killing actor. Exception: {e}"
             )

@@ -334,3 +334,29 @@ python scripts/evaluate_predictions.py \
   year    = {2026}
 }
 ```
+
+### Actor and critic checkpoint directories
+
+PPO runs that save checkpoints require distinct effective actor and critic
+`save` directories in the existing Megatron role configuration. Shared initial
+`load` checkpoints remain supported. The launcher rejects save-directory aliases
+before creating training actors; it does not migrate an existing layout.
+
+### Rollout health-monitor shutdown
+
+Health-monitor shutdown waits for a bounded interval. A check that outlives that
+wait retains its thread and events until it exits; restarting cannot overlap
+that thread, and resuming cannot re-enable a stopping monitor. A health failure
+observed after stop is requested does not shut down or kill an engine. Active
+failure handling and the existing offload pause policy remain unchanged. The
+bounded wait does not guarantee that a remote request has completed, or make
+concurrent shutdown and engine termination atomic.
+
+### Optional HF checkpoint export
+
+Full-model training exports Hugging Face weights by default. Bridge LoRA
+saves compact checkpoints and requires `--lora-export-hf` to export a merged
+model. Leave global HF export enabled when requesting that extra copy. Set `export_hf_checkpoint: false`
+or pass `--no-export-hf-checkpoint` to omit the additional HF copy when saving
+full native checkpoints. This does not change native optimizer, RNG, or source
+save settings, or disk-based rollout weight publication.

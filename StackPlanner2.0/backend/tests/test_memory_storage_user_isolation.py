@@ -8,6 +8,16 @@ import pytest
 from deerflow.agents.memory.storage import FileMemoryStorage, create_empty_memory
 
 
+@pytest.fixture(autouse=True)
+def isolated_memory_config():
+    """Keep per-user storage tests independent of the loaded app config."""
+    from deerflow.config.memory_config import MemoryConfig
+
+    config = MemoryConfig(enabled=False, injection_enabled=False, storage_path="")
+    with patch("deerflow.agents.memory.storage.get_memory_config", return_value=config):
+        yield
+
+
 @pytest.fixture
 def base_dir(tmp_path: Path) -> Path:
     return tmp_path

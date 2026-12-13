@@ -55,20 +55,22 @@ omits the local interpreter, checkout path, and environment. It masks argument v
 including custom hook parameters. Use the original arguments to launch training.
 
 For an existing Ray cluster, its daemons may predate the job's environment.
-The native actor helper forwards runtime paths and existing `SP_*` settings.
-Any Harness can explicitly select additional variables without adding its names
-to the core:
+The native actor helper forwards runtime paths and the optional local metrics
+settings `SLIME_METRICS_JSONL` and `SLIME_RUN_ID`. The StackPlanner launcher
+sets both from its run configuration and keeps the existing `SP_METRICS_JSONL`
+and `SP_TRAINING_RUN_ID` aliases for its hooks. For direct native launches,
+use the generic names for metrics and select the variables your hooks need.
 
 ```bash
 export SLIME_RAY_INHERITED_ENV_VARS=HARNESS_STATE_DIR,HARNESS_PROJECT_ROOT,TMPDIR
 ```
 
-Only selected, nonempty values present in the driver environment are copied;
-the selector also reaches nested actors. Names must be comma-separated shell
-variable names. Explicit actor `env_vars` overrides take precedence. An unset
-selector retains existing behavior. Selected filesystem paths must already be
-usable on the worker hosts; forwarding a name does not copy files or create
-directories. The helper does not print environment values.
+The selector reaches nested actors. Use comma-separated shell variable names.
+Only nonempty driver values are copied. Explicit actor `env_vars` overrides
+take precedence. The helper no longer forwards every variable prefixed with
+`SP_`. The StackPlanner launcher declares its own worker settings and adds any
+names you select. Use shared file paths for credentials and keep raw secrets
+out of the selector. Worker hosts must already have access to the files.
 
 ## Native single-agent example
 
@@ -124,6 +126,7 @@ rollout-manager host. The wrapper does not start those services or run SP's spec
 export PYTHONPATH="$PWD/StackPlanner2.0/backend/packages/harness${PYTHONPATH:+:$PYTHONPATH}"
 export SP_TRAINING_RESOLVED_CONFIG="$PWD/configs/experiment_a_central.yaml"
 export SP_TRAINING_RUN_ID=generic-sp-a
+export SLIME_RAY_INHERITED_ENV_VARS="SP_TRAINING_RESOLVED_CONFIG,SP_TRAINING_RUN_ID,DEER_FLOW_CONFIG_PATH${SLIME_RAY_INHERITED_ENV_VARS:+,$SLIME_RAY_INHERITED_ENV_VARS}"
 export DEER_FLOW_CONFIG_PATH="$PWD/configs/deerflow_search_r1_only.yaml"
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 source slime/scripts/models/qwen2.5-3B.sh

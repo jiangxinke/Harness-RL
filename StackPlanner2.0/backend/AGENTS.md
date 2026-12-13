@@ -410,6 +410,11 @@ Proxied through nginx: `/api/langgraph/*` → Gateway LangGraph-compatible runti
 
 ### Subagent System (`packages/harness/deerflow/subagents/`)
 
+The task tool uses the executor's existing `step_observer` to record monotonic
+capture times separately from parent-poll delivery timestamps. The additive
+`message_observed_at` event field measures capture spans, including scheduling;
+it does not measure exact tool execution time. Keep actual timing records private.
+
 **Built-in Agents**: `general-purpose` (all tools except `task`) and `bash` (command specialist)
 **Execution**: Dual thread pool - `_scheduler_pool` (3 workers) + `_execution_pool` (3 workers)
 **Concurrency**: `MAX_CONCURRENT_SUBAGENTS = 3` enforced by `SubagentLimitMiddleware` (truncates excess tool calls in `after_model`); default subagent timeout `subagents.timeout_seconds=1800` (30 min) and built-in `general-purpose` `max_turns=150` (raised from 100/15-min so deep-research subtasks stop hitting `GraphRecursionError` out of the box)
@@ -929,3 +934,27 @@ See `docs/` directory for detailed documentation:
 - [PATH_EXAMPLES.md](docs/PATH_EXAMPLES.md) - Path types and usage
 - [summarization.md](docs/summarization.md) - Context summarization
 - [plan_mode_usage.md](docs/plan_mode_usage.md) - Plan mode with TodoList
+
+
+Native SP `DR2SPExecutorProvider` step events include `message_observed_at`
+from the same-process monotonic capture clock. Preserve the original message
+payload, indices and UTC chronology. Test producer events in
+`tests/test_sp_delegate_timing.py` without importing the training framework.
+
+Disabled-memory cleanup must also run at the model-call boundary: resuming a
+checkpoint at `model` skips `before_agent`. Reuse `_without_disabled_memory`
+for both request messages and a copied request state. Publish persisted removals
+through a separate `ExtendedModelResponse` command, after native history repair,
+and repeat pure cleanup in sync/async `after_agent` for terminal error fallbacks.
+Do not mutate caller state, model responses, structured output or other commands.
+Unfinished graphs keep their checkpoint; every subsequent model attempt filters
+it again. Regression tests use real checkpoint resume and denied transports.
+
+
+Static detector tooling resolves the nearest complete backend workspace
+(`backend/pyproject.toml`, `backend/packages/harness/pyproject.toml`, and
+`backend/app`) before falling back to a Git root. Keep Git diff paths and
+merge-base contents relative to that workspace, including when nested in a
+larger repository. Regression tests assert that the supported workspace's
+default scan directories exist and cover standalone Git, nested Git, worktree files and
+source archives without invoking external services.

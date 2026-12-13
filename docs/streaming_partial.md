@@ -8,6 +8,8 @@ the corresponding SGLang server option. The modes must match.
 `max_new_tokens` is the total response budget. Each streaming call copies the
 sampling parameters and subtracts the existing `sample.response_length` once.
 Resumed text requests send the retained token prefix as input IDs.
+Both native generation paths reject [multimodal prefix continuation](partial_rollout.md)
+before issuing a request that would lose the generated context.
 
 Each complete SSE event is validated before its state is published to the
 sample. Cumulative tokens, log probabilities, and text must preserve their

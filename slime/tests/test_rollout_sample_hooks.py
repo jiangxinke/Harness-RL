@@ -40,6 +40,28 @@ def test_rollout_sample_hooks_preserve_nested_shape_and_filter_kwargs():
 
 
 @pytest.mark.unit
+def test_eval_scope_preserves_prefetched_training_id_on_the_shared_loop():
+    from slime.rollout.sample_hooks import evaluation_rollout
+    from slime.utils.async_utils import run
+
+    args = types.SimpleNamespace(marker="seen", rollout_sample_hook_path=[f"{__name__}.sync_hook"])
+
+    def hook_id(evaluation):
+        sample = run(apply_rollout_sample_hooks(args, Sample(metadata={}), evaluation=evaluation))
+        return sample.metadata["sync_hook"][1]
+
+    set_current_rollout_id(4)
+    try:
+        with pytest.raises(RuntimeError, match="failed"), evaluation_rollout(3):
+            assert hook_id(True) == 3
+            assert hook_id(False) == 4
+            raise RuntimeError("failed")
+        assert hook_id(False) == hook_id(True) == 4
+    finally:
+        set_current_rollout_id(None)
+
+
+@pytest.mark.unit
 def test_rollout_sample_hook_rejects_invalid_return_type():
     args = types.SimpleNamespace(rollout_sample_hook_path=[f"{__name__}.invalid_hook"])
 

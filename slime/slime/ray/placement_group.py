@@ -1,6 +1,7 @@
 import copy
 import logging
 import socket
+from pathlib import Path
 
 import ray
 from ray.util.placement_group import placement_group
@@ -160,12 +161,21 @@ def allocate_train_group(
     )
 
 
-def create_actor_model(args, pgs, rollout_manager, actor_cls=None):
-    actor_args = args
+def _training_model_args(args, role):
     if args.megatron_config_path is not None:
         from slime.utils.arguments import parse_megatron_role_args
 
-        actor_args = parse_megatron_role_args(args, args.megatron_config_path, role="actor")
+        return parse_megatron_role_args(args, args.megatron_config_path, role=role)
+    if role == "actor":
+        return args
+    role_args = copy.deepcopy(args)
+    role_args.disable_param_buffers_cpu_backup = False
+    return role_args
+
+
+def create_actor_model(args, pgs, rollout_manager, actor_cls=None, *, actor_args=None):
+    if actor_args is None:
+        actor_args = _training_model_args(args, "actor")
 
     actor_model_kwargs = {}
     if actor_cls is not None:
@@ -184,20 +194,23 @@ def create_actor_model(args, pgs, rollout_manager, actor_cls=None):
 
 
 def create_training_models(args, pgs, rollout_manager, actor_cls=None):
-    actor_model, actor_start_rollout_ids = create_actor_model(args, pgs, rollout_manager, actor_cls=actor_cls)
+    actor_args = _training_model_args(args, "actor")
+    critic_args = _training_model_args(args, "critic") if args.use_critic else None
+    if args.use_critic:
+        if (
+            (getattr(args, "save_interval", None) is not None or getattr(args, "release_train", False))
+            and actor_args.save is not None
+            and critic_args.save is not None
+            and Path(actor_args.save).expanduser().resolve() == Path(critic_args.save).expanduser().resolve()
+        ):
+            raise ValueError("Actor and critic checkpoint writers require role-specific save directories in the Megatron config")
+
+    actor_model, actor_start_rollout_ids = create_actor_model(
+        args, pgs, rollout_manager, actor_cls=actor_cls, actor_args=actor_args
+    )
 
     critic_model = None
     if args.use_critic:
-        from slime.utils.arguments import parse_megatron_role_args
-
-        critic_args = (
-            parse_megatron_role_args(args, args.megatron_config_path, role="critic")
-            if args.megatron_config_path is not None
-            else copy.deepcopy(args)
-        )
-        if args.megatron_config_path is None:
-            critic_args.disable_param_buffers_cpu_backup = False
-
         critic_model = allocate_train_group(
             args=critic_args,
             num_nodes=args.critic_num_nodes,
@@ -214,6 +227,17 @@ def create_training_models(args, pgs, rollout_manager, actor_cls=None):
         start_rollout_ids = actor_start_rollout_ids
 
     assert len(set(start_rollout_ids)) == 1
+
+    expected = getattr(args, "expected_checkpoint_iteration", None)
+    if expected is not None:
+        if args.start_rollout_id is not None and args.start_rollout_id != expected + 1:
+            raise ValueError(f"Managed resume expected rollout start {expected + 1}, got {args.start_rollout_id}")
+        required = [("critic", critic_start_rollout_ids)] if args.use_critic else []
+        if not args.use_critic or expected >= args.num_critic_only_steps:
+            required.append(("actor", actor_start_rollout_ids))
+        for role, loaded_starts in required:
+            if any(start != expected + 1 for start in loaded_starts):
+                raise ValueError(f"Managed resume expected {role} checkpoint iteration {expected}, but loaded starts are {loaded_starts}")
 
     if args.start_rollout_id is None:
         args.start_rollout_id = start_rollout_ids[0]
@@ -236,18 +260,30 @@ def create_rollout_manager(args, pg):
         rollout_manager_options["enable_tensor_transport"] = True
     rollout_manager = RolloutManager.options(**rollout_manager_options).remote(args, pg)
 
-    # calculate num_rollout from num_epoch
-    num_rollout_per_epoch = None
-    if args.num_rollout is None:
-        num_rollout_per_epoch = ray.get(rollout_manager.get_num_rollout_per_epoch.remote())
-        args.num_rollout = num_rollout_per_epoch * args.num_epoch
-        assert args.num_rollout > 0
+    try:
+        # calculate num_rollout from num_epoch
+        num_rollout_per_epoch = None
+        if args.num_rollout is None:
+            num_rollout_per_epoch, args.num_rollout = ray.get(
+                rollout_manager.get_num_rollout_per_epoch.remote(include_total=True)
+            )
+            # A complete batch may span several short dataset epochs.
+            num_rollout_per_epoch = num_rollout_per_epoch or None
+            assert args.num_rollout > 0
 
-    if args.check_weight_update_equal:
-        ray.get(rollout_manager.check_weights.remote(action="snapshot"))
-        ray.get(rollout_manager.check_weights.remote(action="reset_tensors"))
+        if args.check_weight_update_equal:
+            ray.get(rollout_manager.check_weights.remote(action="snapshot"))
+            ray.get(rollout_manager.check_weights.remote(action="reset_tensors"))
 
-    if args.offload_rollout:
-        ray.get(rollout_manager.offload.remote())
+        if args.offload_rollout:
+            ray.get(rollout_manager.offload.remote())
+    except BaseException:
+        try:
+            # The caller cannot dispose this handle until the factory returns.
+            # Bound waiting here without cancelling in-flight rollout work.
+            ray.get(rollout_manager.dispose.remote(), timeout=40)
+        except Exception:
+            logger.exception("Rollout manager cleanup failed after setup error")
+        raise
 
     return rollout_manager, num_rollout_per_epoch

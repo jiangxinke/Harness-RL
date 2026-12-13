@@ -414,5 +414,148 @@ def test_optional_loss_masks_must_align_with_samples():
         )
 
 
+@pytest.mark.parametrize("cp_size,cap", [(1, 8), (2, 4)])
+def test_singletons_report_why_the_step_cannot_align(cp_size, cap):
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=cap)
+    with pytest.raises(ValueError, match=r"step 0.*samples=3.*bins=3.*alignment=2.*target=4.*10.*cap=8"):
+        build_dp_schedule(
+            args, make_tp(dp_size=2, cp_size=cp_size), [5, 5, 5], global_batch_size=2, rollout_indices=[0, 0, 1]
+        )
+
+
+def test_odd_fanout_can_align_without_extra_tokens():
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+    partitions, mbi, nmb, gbs = build_dp_schedule(
+        args, make_tp(dp_size=2), [5, 5, 5], global_batch_size=2, rollout_indices=[0, 0, 1]
+    )
+    assert (partitions, mbi, nmb, gbs) == ([[0, 1], [2]], [[[0, 1]], [[0]]], [1], [2])
+
+
+@pytest.mark.parametrize("balance", [False, True])
+def test_repack_only_the_blocked_group_preserves_real_indices(balance):
+    # First-fit groups the two short samples and needs five bins; VPP would
+    # require eight. Pairing each short sample with a long one needs only four.
+    lengths = [1, 4, 1, 4, 3, 4, 3, 4, 3, 3]
+    keys = ["a" if length != 4 else "b" for length in lengths]
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=4, balance_data=balance)
+    tp = make_tp(dp_size=2, vpp_size=2, microbatch_group_size_per_vp_stage=2)
+    partitions, mbi, nmb, gbs = build_dp_schedule(
+        args, tp, lengths, global_batch_size=2, rollout_indices=[0] * 5 + [1] * 5, sample_group_keys=keys
+    )
+    assert (nmb, gbs) == ([4], [2])
+    assert sorted(i for rank in partitions for i in rank) == list(range(len(lengths)))
+    for partition, batches in zip(partitions, mbi, strict=True):
+        assert [{keys[partition[i]] for i in batch} for batch in batches] == [{"a"}, {"a"}, {"b"}, {"b"}]
+        assert all(0 < sum(lengths[partition[i]] for i in batch) <= 4 for batch in batches)
+
+
+def test_small_plugin_group_cannot_borrow_from_another_route():
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=16)
+    with pytest.raises(ValueError, match=r"group 'a'.*samples=1.*alignment=2"):
+        build_dp_schedule(
+            args, make_tp(dp_size=2), [1] * 4, global_batch_size=4,
+            rollout_indices=list(range(4)), sample_group_keys=["a", "b", "b", "b"],
+        )
+
+
+def test_workload_balancing_does_not_assign_a_whole_route_to_one_rank():
+    partitions, _, _, _ = build_dp_schedule(
+        make_args(balance_data=True), make_tp(dp_size=2), [1, 4, 2, 3],
+        global_batch_size=4, rollout_indices=list(range(4)), sample_group_keys=["a", "a", "b", "b"],
+    )
+    assert all([i // 2 for i in rank] == [0, 1] for rank in partitions)
+
+
+@pytest.mark.parametrize("key", ["rollout_indices", "sample_group_keys"])
+def test_reject_incomplete_sample_columns_before_partitioning(key):
+    options = dict(rollout_indices=[0, 1], sample_group_keys=[None, None])
+    options[key] = options[key][:1]
+    with pytest.raises(ValueError, match=key):
+        build_dp_schedule(make_args(), make_tp(), [5, 5], global_batch_size=1, **options)
+
+
+@pytest.mark.parametrize("cap", [None, 0, -1])
+def test_dynamic_budget_must_be_positive(cap):
+    with pytest.raises(ValueError, match="max_tokens_per_gpu"):
+        build_dp_schedule(
+            make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=cap),
+            make_tp(),
+            [3],
+            global_batch_size=1,
+            rollout_indices=[0],
+        )
+
+
+def test_invalid_pipeline_alignment_has_actionable_error():
+    with pytest.raises(ValueError, match="pipeline group size"):
+        build_dp_schedule(
+            make_args(),
+            make_tp(vpp_size=2, microbatch_group_size_per_vp_stage=0),
+            [3],
+            global_batch_size=1,
+            rollout_indices=[0],
+        )
+
+
+@pytest.mark.parametrize("dp_size", [2, 3, 4])
+@pytest.mark.parametrize("balance", [False, True])
+def test_dense_padding_only_adds_missing_sync_slots(dp_size, balance):
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=8, balance_data=balance)
+    args.pad_dp_microbatches = True
+    count = 2 * dp_size + 1
+    lengths = [9 + i for i in range(count)] + [7] * dp_size
+    rollout_ids = [0] * (count - 1) + [1, 2] + [3] * (dp_size - 1)
+    parts, batches, counts, sizes = build_dp_schedule(
+        args, make_tp(dp_size), lengths, global_batch_size=2, rollout_indices=rollout_ids
+    )
+    assert counts == [3, 1] and sizes == [2, 2]
+    assert_invariants(parts, batches, counts, dp_size=dp_size,
+                      expected_global_sample_indices=range(len(lengths)), total_lengths=lengths)
+    assert sum(not mb for rank in batches for mb in rank) == dp_size - 1
+    for part, rank in zip(parts, batches, strict=True):
+        assert rank[0] and rank[1] and rank[3]
+        assert all(part[i] < count for mb in rank[:3] for i in mb)
+        assert all(part[i] >= count for i in rank[3])
+
+
+@pytest.mark.parametrize("extra", [
+    {"num_experts": 4}, {"enable_mtp_training": True}, {"use_critic": True},
+    {"custom_megatron_train_batch_hook_path": "plugin.transform"}, {"pipeline_model_parallel_size": 2},
+])
+def test_padding_excludes_auxiliary_losses_and_routing_hooks(extra):
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=8)
+    args.pad_dp_microbatches = True
+    vars(args).update(extra)
+    with pytest.raises(ValueError, match="two shortest"):
+        build_dp_schedule(args, make_tp(2), [6] * 3, global_batch_size=2, rollout_indices=[0, 0, 1])
+
+
+def test_custom_loss_must_explicitly_allow_skipping_dp_slots(monkeypatch):
+    import sys
+
+    def plugin():
+        pass
+
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=8)
+    args.pad_dp_microbatches = True
+    args.loss_type = "custom_loss"
+    args.custom_loss_function_path = "plugin.loss"
+    loader = SimpleNamespace(load_function={"plugin.loss": plugin}.__getitem__)
+    monkeypatch.setitem(sys.modules, "slime.utils.misc", loader)
+
+    def schedule():
+        return build_dp_schedule(args, make_tp(2), [6] * 3, global_batch_size=2, rollout_indices=[0, 0, 1])
+
+    for flag in (None, False, "true"):
+        plugin.supports_dp_padding = flag
+        with pytest.raises(ValueError, match="two shortest"):
+            schedule()
+    plugin.supports_dp_padding = True
+    assert schedule()[2] == [2]
+    args.num_experts = 4
+    with pytest.raises(ValueError, match="two shortest"):
+        schedule()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

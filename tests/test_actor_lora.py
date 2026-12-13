@@ -26,6 +26,8 @@ def test_native_entry(method, joint, tmp_path):
         assert command[command.index("--actor-lora-rank") + 1] == "4"
         assert float(command[command.index("--actor-lora-alpha") + 1]) == 8
         (tmp_path / "latest_checkpointed_iteration.txt").write_text("3")
+        (tmp_path / "rollout").mkdir()
+        (tmp_path / "rollout/global_dataset_state_dict_3.pt").touch()
         cfg.resume_from = str(tmp_path)
         resumed = build_slime_command(cfg)
         assert "--finetune" not in resumed and "--use-checkpoint-opt-param-scheduler" in resumed

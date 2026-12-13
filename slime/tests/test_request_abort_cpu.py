@@ -8,6 +8,7 @@ from types import MethodType, SimpleNamespace
 import httpx
 import pytest
 
+from slime.rollout import rm_hub
 from slime.rollout import sglang_rollout as rollout
 from slime.rollout import sglang_streaming_rollout as streaming
 from slime.rollout.data_source import RolloutDataSourceWithBuffer
@@ -85,6 +86,103 @@ def append(args, sample, token=11, finish="stop"):
         meta_info={"finish_reason": {"type": finish}} if finish else {},
     )
     return sample
+
+
+@pytest.mark.parametrize("group_rm", [False, True])
+@pytest.mark.parametrize("delta", [-1, 0, 1, None])
+def test_segmented_reward_alignment(context, monkeypatch, group_rm, delta):
+    args, _, functions, _, _ = context
+    args.group_rm = group_rm
+    leaves = [Sample(index=i, status=Sample.Status.COMPLETED) for i in range(3)]
+    leaves[0].reward = 9.0
+
+    async def generate(args, sample, sampling_params):
+        return leaves
+
+    async def score(args, samples):
+        assert samples == (leaves if group_rm else leaves[1:])
+        if delta is None:
+            return [0.0] * (len(samples) - 1) + [None]
+        return range(1, len(samples) + 1 + delta)
+
+    functions["segments"] = generate
+    monkeypatch.setattr(rollout, "batched_async_rm", score)
+    group = [Sample(generate_function_path="segments")]
+    result = rollout.generate_and_rm_group(args, group, {})
+    if delta != 0:
+        with pytest.raises(ValueError, match="rewards, received|Missing reward"):
+            asyncio.run(result)
+        assert [s.reward for s in leaves] == [9.0, None, None]
+    else:
+        assert asyncio.run(result) == [leaves]
+        assert [s.reward for s in leaves] == ([9.0, 2, 3] if group_rm else [9.0, 1, 2])
+
+
+def test_scored_segments_skip_empty_reward_call(context, monkeypatch):
+    args, _, functions, _, _ = context
+    leaves = [Sample(status=Sample.Status.COMPLETED, reward=0.0)]
+
+    async def generate(args, sample, sampling_params):
+        return leaves
+
+    functions["segments"] = generate
+    monkeypatch.setattr(rollout, "batched_async_rm", lambda *_: pytest.fail("unexpected reward call"))
+    sample = Sample(generate_function_path="segments")
+    assert asyncio.run(rollout.generate_and_rm(args, sample, {})) == leaves
+    assert asyncio.run(rm_hub.batched_async_rm(SimpleNamespace(custom_rm_path="unused"), [])) == []
+
+
+def test_reward_failure_drains_siblings_before_returning(monkeypatch):
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    async def score(args, sample):
+        if sample.index == 0:
+            await started.wait()
+            raise ValueError("scoring failed")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            closed.set()
+
+    monkeypatch.setattr(rm_hub, "async_rm", score)
+
+    async def exercise():
+        samples = [Sample(index=i) for i in range(2)]
+        with pytest.raises(ValueError, match="scoring failed"):
+            await asyncio.wait_for(rm_hub.batched_async_rm(SimpleNamespace(custom_rm_path=None), samples), 2)
+        assert closed.is_set()
+
+    asyncio.run(exercise())
+
+
+def test_group_failure_drains_other_generators_before_returning(context):
+    args, state, functions, rewards, server_aborts = context
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    async def generate(args, sample, sampling_params):
+        if sample.index == 0:
+            await started.wait()
+            raise ValueError("malformed continuation")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            closed.set()
+
+    generate.abort_mode = "request"
+    functions["request"] = generate
+    group = [Sample(index=i, generate_function_path="request") for i in range(2)]
+
+    async def exercise():
+        with pytest.raises(ValueError, match="malformed continuation"):
+            await asyncio.wait_for(rollout.generate_and_rm_group(args, group, {}), 2)
+        assert closed.is_set()
+        assert not state.cancellable_tasks and not rewards and not server_aborts
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -306,6 +404,38 @@ def test_pending_result_cannot_implicitly_restart_tools(context, fresh_result):
     assert not rewards
 
 
+@pytest.mark.parametrize("retained", [False, True])
+def test_continuous_retry_masks_only_tokens_present_on_admission(context, monkeypatch, retained):
+    from slime.rollout import fully_async_rollout as continuous
+
+    args, state, functions, rewards, _ = context
+    monkeypatch.setattr(continuous, "GenerateState", lambda args: state)
+    tools = []
+    original_args = args
+
+    async def generate(args, sample, sampling_params):
+        assert args is original_args and args.mask_offpolicy_in_partial_rollout
+        if not sample.metadata.get("tool_done"):
+            tools.append("once")
+            sample.metadata["tool_done"] = True
+            append(args, sample, token=11, finish=None)
+            sample.append_response_tokens(args, tokens=[12], trainable=False)
+            sample.status = Sample.Status.ABORTED
+            return sample
+        return append(args, sample, token=13)
+
+    generate.resume_mode = "turn_boundary"
+    functions["tools"] = generate
+    sample = Sample(generate_function_path="tools")
+    if retained:
+        append(args, sample, token=10, finish="abort")
+    worker = continuous.AsyncRolloutWorker(args, SimpleNamespace(), concurrency=1)
+    [result] = asyncio.run(worker._generate_group([sample]))
+    assert result.loss_mask == ([0] if retained else []) + [1, 0, 1]
+    assert tools == ["once"] and rewards == [result]
+    assert args.mask_offpolicy_in_partial_rollout is True
+
+
 def test_explicit_resumption_continues_tool_episode_without_replay(context):
     args, state, functions, rewards, server_aborts = context
     tools = []
@@ -431,6 +561,55 @@ def test_abort_cannot_buffer_an_implicit_tool_restart(context, nested, response_
     asyncio.run(exercise())
     assert not rewards
     assert not server_aborts
+
+
+@pytest.mark.parametrize("failure", ["source", "generation", "filter"])
+def test_failed_rollout_drains_other_groups_and_allows_the_next_batch(context, failure):
+    args, state, functions, rewards, server_aborts = context
+    args.rollout_global_dataset = True
+    args.rollout_batch_size = args.n_samples_per_prompt = 1
+    args.over_sampling_batch_size = 2
+    args.dynamic_sampling_filter_path = "filter"
+    args.rollout_sample_filter_path = args.rollout_all_samples_process_path = None
+    args.custom_generate_function_path = "generate"
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    async def generate(args, sample, sampling_params):
+        if sample.index == 1:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                closed.set()
+        if sample.index == 0:
+            await started.wait()
+            if failure == "generation":
+                raise RuntimeError("generation failed")
+        return append(args, sample)
+
+    def filter_group(args, group):
+        if failure == "filter" and group[0].index == 0:
+            raise RuntimeError("filter failed")
+        return True
+
+    generate.abort_mode = "request"
+    functions.update(generate=generate, filter=filter_group)
+    first_batch = [] if failure == "source" else [[Sample(index=0)], [Sample(index=1)]]
+    batches = iter([first_batch, [[Sample(index=2)]]])
+
+    async def exercise():
+        with pytest.raises(RuntimeError, match=failure):
+            await asyncio.wait_for(rollout.generate_rollout_async(args, 0, lambda count: next(batches)), 2)
+        if failure != "source":
+            assert closed.is_set()
+        assert not state.pendings and not state.cancellable_tasks and not state.aborted
+        assert state.remaining_batch_size == 0
+        output, retained = await rollout.generate_rollout_async(args, 1, lambda count: next(batches))
+        assert output.samples[0][0].index == 2 and not retained
+        assert not server_aborts
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("partial_rollout", [False, True])
@@ -590,6 +769,88 @@ def test_zero_token_aborted_group_reuses_prompt_ids_and_scores_once(context, cus
     assert source.sample_index == 1
     assert source.get_buffer_length() == 0
     assert not server_aborts
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("blocked", ["before_group", "semaphore", "completed_sibling"])
+def test_queued_tools_keep_first_dispatch_and_completed_siblings_across_abort(context, partial, blocked):
+    args, state, functions, rewards, server_aborts = context
+    args.partial_rollout = partial
+    args.custom_generate_function_path = "tools"
+    args.rollout_global_dataset = True
+    args.prompt_data = args.buffer_filter_path = None
+    args.rollout_shuffle = False
+    args.n_samples_per_prompt = 2 if blocked == "completed_sibling" else 1
+    source = RolloutDataSourceWithBuffer(args)
+    group = source.get_samples(1)[0]
+    calls = []
+
+    async def tools(args, sample, sampling_params):
+        calls.append(sample.index)
+        return [append(args, sample)]
+
+    functions["tools"] = tools  # No resume contract: invoking twice would replay effects.
+
+    async def exercise():
+        if blocked == "completed_sibling":
+            group[0] = await rollout.generate_and_rm(args, group[0], {})
+        state.semaphore = asyncio.Semaphore(0)
+        state.submit_generate_tasks([group])
+        if blocked != "before_group":
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert group[-1].session_id is not None
+        asyncio.get_running_loop().call_soon(state.semaphore.release)
+        retained = await rollout.abort(args, 1)
+        assert len(retained) == 1 and retained[0][-1] is group[-1]
+        assert group[-1].status == Sample.Status.PENDING
+        assert not getattr(group[-1], "_generation_started", False)
+        assert calls == ([0] if blocked == "completed_sibling" else [])
+        source.add_samples(retained)
+        state.reset()
+        restored = RolloutDataSourceWithBuffer(args)
+        restored.load_state_dict(source.state_dict())
+        result = await rollout.generate_and_rm_group(args, restored.get_samples(1)[0], {})
+        assert restored.get_buffer_length() == 0
+        assert restored.sample_index == len(group)
+        assert [s.index for s in rollout.iter_samples(result)] == list(range(len(group)))
+
+    asyncio.run(exercise())
+    assert calls == [s.index for s in rewards] == list(range(len(group)))
+    assert not server_aborts
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_queued_sibling_never_authorizes_restarting_started_zero_token_tool(context, partial):
+    args, state, functions, rewards, server_aborts = context
+    args.partial_rollout = partial
+    args.custom_generate_function_path = "tools"
+    state.semaphore = asyncio.Semaphore(1)
+    started = asyncio.Event()
+    calls = []
+
+    async def tools(args, sample, sampling_params):
+        calls.append(sample.index)
+        started.set()
+        await asyncio.Event().wait()
+
+    tools.abort_mode = "request"
+    functions["tools"] = tools
+
+    async def exercise():
+        group = [Sample(index=0), Sample(index=1)]
+        state.submit_generate_tasks([group])
+        await asyncio.wait_for(started.wait(), 2)
+        if partial:
+            with pytest.raises(RuntimeError, match="resume_mode"):
+                await rollout.abort(args, 1)
+        else:
+            assert await rollout.abort(args, 1) == []
+        assert group[0].status == Sample.Status.ABORTED and group[0].response_length == 0
+        assert group[1].status == Sample.Status.PENDING
+
+    asyncio.run(exercise())
+    assert calls == [0] and not rewards and not server_aborts
 
 
 def test_partial_drain_keeps_completed_segments_and_unstarted_sibling(context):
@@ -774,3 +1035,89 @@ def test_streaming_dispatch_resumes_full_prefix_and_deducts_budget_once(context,
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("resumable,chunk", [(False, 2), (True, 2), (False, 3)])
+def test_standard_refill_does_not_start_unrecoverable_surplus(context, monkeypatch, partial, resumable, chunk):
+    args, state, functions, rewards, server_aborts = context
+    args.partial_rollout = partial
+    args.rollout_global_dataset = True
+    args.rollout_batch_size = args.n_samples_per_prompt = 2
+    args.over_sampling_batch_size = chunk
+    args.rollout_sample_filter_path = args.rollout_all_samples_process_path = None
+    args.dynamic_sampling_filter_path = "reject_first"
+    args.custom_generate_function_path = "tools"
+    requests, tool_calls = [], []
+    interrupted = asyncio.Event()
+
+    def source(count):
+        start = sum(requests)
+        requests.append(count)
+        return [
+            [Sample(group_index=g, index=2 * g + i) for i in range(2)]
+            for g in range(start, start + count)
+        ]
+
+    async def abort_servers(urls):
+        server_aborts.append(urls)
+        interrupted.set()
+
+    async def tools(args, sample, sampling_params):
+        tool_calls.append(sample.index)
+        if resumable:
+            return append(args, sample)
+        if sample.group_index == 3:
+            await interrupted.wait()
+            return [append(args, sample, finish="abort")]
+        return [append(args, sample)]
+
+    if resumable:
+        tools.resume_mode = "token_prefix"
+    functions["tools"] = tools
+    functions["reject_first"] = lambda args, group: next(rollout.iter_samples(group)).group_index != 0
+    monkeypatch.setattr(rollout, "abort_servers_until_idle", abort_servers)
+
+    async def exercise():
+        return await asyncio.wait_for(rollout.generate_rollout_async(args, 0, source), 2)
+
+    output, retained = asyncio.run(exercise())
+    expected = [3] if chunk == 3 else ([2, 2] if resumable else [2, 1])
+    assert requests == expected
+    assert not server_aborts and not state.pendings
+    assert sorted(tool_calls) == list(range(2 * sum(expected)))
+    assert sorted(sample.index for sample in rewards) == sorted(tool_calls)
+    assert len(output.samples) == 2
+    assert len(retained) == sum(expected) - 3
+    groups = [list(rollout.iter_samples(group)) for group in output.samples + retained]
+    assert sorted([s.index for s in group] for group in groups) == [[2 * g, 2 * g + 1] for g in range(1, sum(expected))]
+
+
+def test_mixed_drain_does_not_abort_the_shared_server(context):
+    args, state, functions, _, server_aborts = context
+    active = set()
+    ready = asyncio.Event()
+
+    async def generate(args, sample, params):
+        active.add(sample.index)
+        if len(active) == 2:
+            ready.set()
+        while not state.aborted:
+            await asyncio.sleep(0)
+        return append(args, sample)
+
+    async def tools(*args):
+        return await generate(*args)
+
+    tools.abort_mode = "drain"
+    functions.update(tools=tools, simple=generate)
+
+    async def exercise():
+        state.submit_generate_tasks([[Sample(index=i, generate_function_path=path)]
+                                     for i, path in enumerate(("tools", "simple"))])
+        await asyncio.wait_for(ready.wait(), 2)
+        retained = await asyncio.wait_for(rollout.abort(args, 1), 2)
+        assert sorted(group[0].index for group in retained) == [0, 1]
+        assert not server_aborts and not state.active_drains
+
+    asyncio.run(exercise())

@@ -222,6 +222,55 @@ async def _no_sleep(_: float) -> None:
     return None
 
 
+@pytest.mark.parametrize("race", ["before_capture", "during_delivery"])
+def test_task_tool_preserves_executor_capture_time_before_parent_polling(monkeypatch, race):
+    messages = [{"type": "ai", "id": "assistant"}, {"type": "tool", "id": "result"}]
+    events = []
+    clock = iter([1.0, 6.0])
+
+    holder = _make_result(FakeSubagentStatus.RUNNING, ai_messages=messages[:1], result="done")
+    observer = None
+
+    class DummyExecutor:
+        def __init__(self, **kwargs):
+            nonlocal observer
+            observer = kwargs["step_observer"]
+
+        def execute_async(self, prompt, task_id=None):
+            if race == "during_delivery":
+                observer(messages[0], 1)
+            return task_id
+
+    def finish():
+        holder.ai_messages.append(messages[1])
+        observer(messages[1], 2)
+        holder.status = FakeSubagentStatus.COMPLETED
+
+    def writer(event):
+        events.append(event)
+        if race == "during_delivery" and event.get("message_index") == 1:
+            finish()
+
+    async def poll(_):
+        assert race == "before_capture"
+        observer(messages[0], 1)
+        finish()
+
+    monkeypatch.setattr(task_tool_module, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
+    monkeypatch.setattr(task_tool_module, "SubagentExecutor", DummyExecutor)
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _: _make_subagent_config())
+    monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda _: holder)
+    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: writer)
+    monkeypatch.setattr(task_tool_module.asyncio, "sleep", poll)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
+    output = _run_task_tool(runtime=_make_runtime(), description="work", prompt="work", subagent_type="general-purpose", tool_call_id="task")
+    assert _task_tool_message(output).additional_kwargs[SUBAGENT_STATUS_KEY] == "completed"
+    steps = [event for event in events if event["type"] == "task_running"]
+    assert [event["message_observed_at"] for event in steps] == [1.0, 6.0]
+    assert all("message_observed_at" not in message for message in messages)
+
+
 class _DummyScheduledTask:
     def add_done_callback(self, _callback):
         return None
@@ -287,11 +336,13 @@ def test_task_tool_forwards_channel_user_id_to_executor(monkeypatch):
 
 
 def test_task_tool_rejects_bash_subagent_when_host_bash_disabled(monkeypatch):
-    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _: _make_subagent_config())
-    monkeypatch.setattr(task_tool_module, "is_host_bash_allowed", lambda: False)
+    app_config = SimpleNamespace(sandbox=SimpleNamespace(use="deerflow.sandbox.local:LocalSandboxProvider", allow_host_bash=False))
+    # Keep a known agent visible so the real host-bash policy gates execution.
+    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **kwargs: ["bash"])
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _, **kwargs: _make_subagent_config(name="bash"))
 
     result = _run_task_tool(
-        runtime=_make_runtime(),
+        runtime=_make_runtime(app_config=app_config),
         description="执行任务",
         prompt="run commands",
         subagent_type="bash",
@@ -1648,3 +1699,65 @@ def test_subagent_usage_cache_is_cleared_when_polling_raises(monkeypatch):
         )
 
     assert task_tool_module.pop_cached_subagent_usage("tc-error") is None
+
+
+def test_buffered_task_observation_with_real_delayed_capture(monkeypatch):
+    """A delayed synthetic stream uses real clocks while the parent is polling."""
+    import threading
+    import time
+
+    messages = []
+    events = []
+    first_poll = threading.Event()
+    completed = threading.Event()
+    worker = None
+
+    class DelayedExecutor:
+        def __init__(self, **kwargs):
+            self.observer = kwargs["step_observer"]
+
+        def execute_async(self, prompt, task_id=None):
+            nonlocal worker
+
+            def produce():
+                assert first_poll.wait(timeout=5)
+                sent = {"type": "ai", "tool_calls": [{"id": "call", "name": "web_fetch"}]}
+                messages.append(sent)
+                self.observer(sent, 1)
+                time.sleep(0.15)
+                returned = {"type": "tool", "tool_call_id": "call", "name": "web_fetch", "exit_code": 0}
+                messages.append(returned)
+                self.observer(returned, 2)
+                completed.set()
+
+            worker = threading.Thread(target=produce, daemon=True)
+            worker.start()
+            return task_id
+
+    def result(_task_id):
+        if not first_poll.is_set():
+            snapshot = _make_result(FakeSubagentStatus.RUNNING)
+            first_poll.set()
+            return snapshot
+        status = FakeSubagentStatus.COMPLETED if completed.is_set() else FakeSubagentStatus.RUNNING
+        return _make_result(status, ai_messages=list(messages), result="done" if completed.is_set() else None)
+
+    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
+    monkeypatch.setattr(task_tool_module, "SubagentExecutor", DelayedExecutor)
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _: _make_subagent_config())
+    monkeypatch.setattr(task_tool_module, "get_background_task_result", result)
+    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: events.append)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
+
+    async def poll(_):
+        assert await asyncio.to_thread(completed.wait, timeout=5)
+
+    monkeypatch.setattr(task_tool_module.asyncio, "sleep", poll)
+    output = _run_task_tool(runtime=_make_runtime(), description="synthetic work", prompt="synthetic work", subagent_type="general-purpose", tool_call_id="task")
+    assert _task_tool_message(output).additional_kwargs[SUBAGENT_STATUS_KEY] == "completed"
+    assert worker is not None
+    worker.join(timeout=1)
+    assert not worker.is_alive()
+    steps = [event for event in events if event["type"] == "task_running"]
+    assert [event["message"] for event in steps] == messages
+    assert steps[1]["message_observed_at"] - steps[0]["message_observed_at"] >= 0.1

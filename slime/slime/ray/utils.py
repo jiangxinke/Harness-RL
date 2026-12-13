@@ -1,10 +1,13 @@
 # Adapted from https://github.com/OpenRLHF/OpenRLHF/blob/10c733694ed9fbb78a0a2ff6a05efc7401584d46/openrlhf/trainer/ray/utils.py#L1
+import logging
 import os
 import re
 
 import ray
 import torch
 from slime.ray.ray_actor import RayActor
+
+logger = logging.getLogger(__name__)
 
 # Refer to
 # https://github.com/ray-project/ray/blob/161849364a784442cc659fb9780f1a6adee85fce/python/ray/_private/accelerators/nvidia_gpu.py#L95-L96
@@ -45,7 +48,8 @@ RAY_INHERITED_ENV_VARS = (
     "CFLAGS",
     "CXXFLAGS",
     "LDFLAGS",
-    "DEER_FLOW_CONFIG_PATH",
+    "SLIME_METRICS_JSONL",
+    "SLIME_RUN_ID",
     "TENSORBOARD_DIR",
 )
 
@@ -53,7 +57,6 @@ RAY_INHERITED_ENV_VARS = (
 def add_default_ray_env_vars(env_vars: dict[str, str] | None = None) -> dict[str, str]:
     """Copy runtime paths and names selected by SLIME_RAY_INHERITED_ENV_VARS."""
     inherited = {name: value for name in RAY_INHERITED_ENV_VARS if (value := os.environ.get(name))}
-    inherited.update((name, value) for name, value in os.environ.items() if name.startswith("SP_") and value)
     selector_name = "SLIME_RAY_INHERITED_ENV_VARS"
     selector = (env_vars or {}).get(selector_name, os.environ.get(selector_name, ""))
     if selector:
@@ -73,6 +76,31 @@ def get_physical_gpu_id():
     device = torch.cuda.current_device()
     props = torch.cuda.get_device_properties(device)
     return str(props.uuid)
+
+
+def set_current_gpu_numa_affinity() -> None:
+    """Bind to the GPU selected by CUDA, including remapped Ray assignments."""
+    if torch.version.hip is not None:
+        return
+
+    try:
+        import pynvml
+
+        # Rank and rollout capacity cannot identify a physical device. CUDA
+        # ordinals can also differ from NVML indices on the same node.
+        uuid = get_physical_gpu_id()
+        if not uuid.startswith(("GPU-", "MIG-")):
+            uuid = f"GPU-{uuid}"
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByUUID(uuid.encode("ascii"))
+            pynvml.nvmlDeviceSetCpuAffinity(handle)
+        finally:
+            pynvml.nvmlShutdown()
+    except ImportError:
+        logger.info("Skipping NUMA affinity because pynvml is unavailable")
+    except Exception as exc:
+        logger.warning("Could not set NUMA affinity for the current GPU (%s)", type(exc).__name__)
 
 
 @ray.remote

@@ -105,20 +105,10 @@ def deterministic_reward(outcome: EpisodeOutcome, config: dict[str, Any] | None 
 
 
 def normalize_by_episode(args: Any, samples: list[Any]) -> tuple[list[float], list[float]]:
-    """Use slime's GRPO normalizer while counting a fanned-out episode once."""
+    """Keep the existing hook path for saved StackPlanner configurations."""
+    from slime.rollout.reward_normalization import post_process_rewards
 
-    from slime.rollout.reward_normalization import normalize_group_rewards_by_rollout
-
-    raw_rewards = [sample.get_reward_value(args) for sample in samples]
-    if args.advantage_estimator in {"grpo", "gspo", "cispo", "reinforce_plus_plus_baseline"} and args.rewards_normalization:
-        normalized = normalize_group_rewards_by_rollout(
-            samples,
-            raw_rewards,
-            n_samples_per_prompt=args.n_samples_per_prompt,
-            normalize_std=(args.advantage_estimator in {"grpo", "gspo", "cispo"} and args.grpo_std_normalization),
-        )
-        return raw_rewards, normalized
-    return raw_rewards, raw_rewards
+    return post_process_rewards(args, samples)
 
 
 def load_jsonl_fixture(path: str | Path) -> list[dict[str, Any]]:

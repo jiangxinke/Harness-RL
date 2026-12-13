@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from slime.agent.adapters import common
 from slime.agent.adapters.openai import OpenAIAdapter
@@ -40,7 +42,7 @@ class _Tokenizer:
 
 
 @asynccontextmanager
-async def _adapter(prompts, responses, *, annotator=None):
+async def _adapter(prompts, responses, *, annotator=None, signal_terminal_sessions=False):
     requests = []
     turns = []
     queue = iter(responses)
@@ -60,6 +62,7 @@ async def _adapter(prompts, responses, *, annotator=None):
             tokenizer=_Tokenizer(prompts),
             sglang_url=str(upstream.make_url("")),
             turn_annotator=annotator,
+            signal_terminal_sessions=signal_terminal_sessions,
             debug_callback=lambda *args: turns.append(args[-1]),
         )
         adapter.open_session("sid")
@@ -86,6 +89,44 @@ async def _finish(adapter):
         reward=1.0,
         extra_metadata={"model_version": "/checkpoint/not-a-served-version"},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", ["write_headers", "write_eof", None])
+async def test_response_flush_precedes_trajectory_recording(monkeypatch, stream, failure):
+    generate = AsyncMock(return_value=TurnRecord([10], [20], "stop", [-0.1]))
+    monkeypatch.setattr(common, "call_sglang_generate", generate)
+    adapter = OpenAIAdapter(tokenizer=_Tokenizer([[10]]), sglang_url="http://unused.invalid")
+    adapter.open_session("sid")
+    writer = Mock(write_headers=AsyncMock(), write=AsyncMock(), write_eof=AsyncMock(), length=None)
+    if failure:
+        getattr(writer, failure).side_effect = ConnectionResetError("disconnected")
+
+    def request():
+        body = json.dumps({"messages": [_USER], "stream": stream}).encode()
+        return make_mocked_request(
+            "POST",
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer sid", "Content-Type": "application/json"},
+            payload=Mock(readany=AsyncMock(side_effect=[body, b""])),
+            writer=writer,
+        )
+
+    response = await adapter._run_turn(request())
+    if failure:
+        assert response.status == 499
+        assert not adapter.manager.has_session("sid")
+        assert (await adapter._run_turn(request())).status == 503
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await _finish(adapter)
+    else:
+        assert response.status == 200
+        writer.write_headers.assert_awaited_once()
+        writer.write_eof.assert_awaited_once()
+        [sample] = await _finish(adapter)
+        assert sample.rollout_log_probs == [-0.1]
+    generate.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -202,22 +243,40 @@ async def test_clipping_omits_versions_without_retained_training_tokens():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish", [_ABSENT, None, {}, {"type": None}, {"type": "abort"}, {"type": "other"}, "stop"])
-async def test_incomplete_native_turn_closes_whole_episode_without_replay(finish):
+@pytest.mark.parametrize("signal,first,late", [(False, 500, 503), (True, 410, 410)])
+async def test_incomplete_native_turn_closes_whole_episode_without_replay(finish, signal, first, late):
     incomplete = _response([30], "1")
     if finish is _ABSENT:
         incomplete["meta_info"].pop("finish_reason")
     else:
         incomplete["meta_info"]["finish_reason"] = finish
-    async with _adapter([[10], [10, 20, 90]], [_response([20], 0), incomplete]) as ctx:
+    async with _adapter([[10], [10, 20, 90]], [_response([20], 0), incomplete], signal_terminal_sessions=signal) as ctx:
         adapter, client, requests, _ = ctx
         reply = await _post(client, [_USER])
         messages = [_USER, reply, {"role": "tool", "tool_call_id": "done", "content": "side effect done"}]
-        await _post(client, messages, status=500)
+        await _post(client, messages, status=first)
         with pytest.raises(RuntimeError, match="interrupted"):
             await _finish(adapter)
         assert not adapter.manager.has_session("sid")
-        await _post(client, messages, status=503)
+        await _post(client, messages, status=late)
         assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_terminal_signal_preserves_http_validation_and_turn_cap():
+    async with _adapter([[10]], [_response([20])], signal_terminal_sessions=True) as ctx:
+        adapter, client, requests, _ = ctx
+        adapter.max_turns_per_sid = 0
+        await _post(client, [_USER], status=429)
+        assert "sid" not in adapter.closed
+        adapter.max_turns_per_sid = None
+        await _post(client, [_USER])
+        assert len(requests) == 1
+        await _post(client, "invalid", status=400)
+        await _post(client, [_USER], status=410)
+        assert len(requests) == 1
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await _finish(adapter)
 
 
 @pytest.mark.asyncio
@@ -284,6 +343,25 @@ def test_response_id_must_match_the_actual_request():
         common._turn_from_sglang_response([10], response, rid="actual-call")
 
 
+@pytest.mark.parametrize("logprob", [True, None, "0", float("inf"), float("nan")])
+def test_adapter_rejects_invalid_rollout_probabilities(logprob):
+    response = _response([20], 0)
+    response["meta_info"]["output_token_logprobs"][0][0] = logprob
+    with pytest.raises(RuntimeError, match="invalid log probability"):
+        common._turn_from_sglang_response([10], response)
+
+
+@pytest.mark.parametrize("ids", [[21], [20, 21], [True]])
+def test_adapter_checks_independent_token_ids(ids):
+    with pytest.raises(RuntimeError):
+        common._turn_from_sglang_response([10], _response([20], 0) | {"output_ids": ids})
+
+
+def test_adapter_never_exports_an_aborted_turn():
+    with pytest.raises(RuntimeError, match="finish_reason"):
+        common._turn_from_sglang_response([10], _response([20], 0, finish="abort"))
+
+
 @pytest.mark.parametrize("version", [True, [], {}, "", 1.5])
 def test_native_version_must_be_an_explicit_scalar_identifier(version):
     with pytest.raises(RuntimeError, match="weight_version"):
@@ -320,3 +398,50 @@ def test_manager_rejects_nonterminal_records_and_drops_prior_prefix(finish):
             "sid", turn=TurnRecord([10, 20], [30], finish), prompt_messages=[_USER], response_message=None
         )
     assert manager.get_trajectory("sid", base_sample=Sample(index=4)) == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_finish_keeps_the_upstream_abort_owned_until_drop(monkeypatch):
+    started, aborting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def generate(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            events.append("abort")
+            aborting.set()
+            await release.wait()
+            events.append("released")
+            raise
+
+    monkeypatch.setattr(common, "call_sglang_generate", generate)
+    adapter = OpenAIAdapter(tokenizer=_Tokenizer([[10]]), sglang_url="http://unused.invalid",
+                            signal_terminal_sessions=True)
+    adapter.open_session("sid")
+    request = Mock(headers={"Authorization": "Bearer sid"}, json=AsyncMock(return_value={"messages": [_USER]}))
+    turn = asyncio.create_task(adapter._run_turn(request))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        finish = asyncio.create_task(_finish(adapter))
+        await asyncio.sleep(0)
+        assert "sid" in adapter.closed
+        finish.cancel("episode cancelled")
+        with pytest.raises(asyncio.CancelledError, match="episode cancelled"):
+            await finish
+        await asyncio.wait_for(aborting.wait(), timeout=2)
+        drop = asyncio.create_task(adapter.drop_session("sid", wait_timeout=0))
+        await asyncio.sleep(0)
+        assert not drop.done() and "sid" in adapter.store
+        assert (await adapter._run_turn(request)).status == 410
+        release.set()
+        await asyncio.wait_for(drop, timeout=2)
+        assert events == ["abort", "released"]
+        assert turn.cancelled() and "sid" not in adapter.inflight and "sid" not in adapter.store
+        assert not adapter.manager.has_session("sid")
+    finally:
+        release.set()
+        if not turn.done():
+            turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)

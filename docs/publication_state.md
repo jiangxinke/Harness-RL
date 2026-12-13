@@ -46,6 +46,12 @@ a rank's counter. The save check runs before issuing any actor's native save RPC
 causes zero model/common-state writes. Save does not change publication state and needs no second
 post-save check. Auxiliary reference/teacher loading and critic state do not supply actor history.
 
+Managed strict recovery reads publication metadata from the model directory
+whose selection was verified before and after the native load. A subsequent
+advance of the latest tracker does not redirect that metadata read. This does
+not make model and metadata bytes an atomic transaction; a missing or invalid
+snapshot in that same directory still reports unknown history.
+
 For `release_train`, the surviving actor group retains the current state across actor destruction.
 Its state takes precedence over the older on-disk snapshot when recreating actors. This relies on the
 existing release contract that the recreated training model is the model saved before its export;

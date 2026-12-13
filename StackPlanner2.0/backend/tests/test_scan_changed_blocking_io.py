@@ -3,8 +3,10 @@ from __future__ import annotations
 import textwrap
 from pathlib import Path
 
+import pytest
 from support.detectors import blocking_io_changed as changed
 from support.detectors import blocking_io_static as static
+from support.detectors.repo_root import resolve_repo_root
 
 
 def _write_python(path: Path, source: str) -> Path:
@@ -173,3 +175,41 @@ def test_format_report_empty_warns_about_cross_file_blind_spot() -> None:
     report = changed.format_report([], base="origin/main")
     assert "No blocking-IO candidates" in report
     assert "defined in another file" in report
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_real_git_diff_and_base_contents_use_project_relative_paths(tmp_path: Path, nested):
+    import os
+    import subprocess
+
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    project = repository / "nested" if nested else repository
+    source = project / "backend/app/probe.py"
+    source.parent.mkdir(parents=True)
+    for relative in ("backend/pyproject.toml", "backend/packages/harness/pyproject.toml"):
+        marker = project / relative
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    original = "from pathlib import Path\n\ndef read(path: Path):\n    return path.read_text()\n"
+    updated = original + "\nasync def route():\n    return read(Path('synthetic'))\n"
+    source.write_text(original)
+    environment = dict(os.environ, GIT_AUTHOR_NAME="Synthetic", GIT_AUTHOR_EMAIL="synthetic@example.invalid", GIT_COMMITTER_NAME="Synthetic", GIT_COMMITTER_EMAIL="synthetic@example.invalid")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repository), *args], env=environment, capture_output=True, text=True, check=True).stdout.strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Initial synthetic source")
+    base = git("rev-parse", "HEAD")
+    source.write_text(updated)
+    git("add", ".")
+    git("-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Expose synthetic helper to async")
+    resolved = resolve_repo_root(source)
+    assert resolved == project
+    lines = changed.changed_python_lines(base, repo_root=resolved)
+    assert set(lines) == {"backend/app/probe.py"}
+    assert changed.base_python_contents(base, list(lines), repo_root=resolved) == {"backend/app/probe.py": original}
+    findings = changed.find_changed_blocking_io(base, repo_root=resolved)
+    assert any(f["location"]["path"] == "backend/app/probe.py" and f["blocking_call"]["symbol"] == "path.read_text" for f in findings)

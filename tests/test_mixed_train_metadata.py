@@ -10,9 +10,10 @@ import numpy as np
 import pytest
 import torch
 
-from slime.rollout.reward_normalization import normalize_group_rewards_by_rollout
+from slime.rollout.reward_normalization import excluded_from_actor_loss, post_process_rewards
 from slime.utils import data as data_module
 from slime.utils.dp_schedule import build_dp_schedule
+from slime.utils.local_metrics import measure_phase
 from slime.utils.misc import Box
 from slime.utils.types import Sample
 
@@ -48,11 +49,13 @@ def manager():
         torch=torch,
         np=np,
         time=time,
+        measure_phase=measure_phase,
         Path=Path,
         Any=object,
         build_dp_schedule=build_dp_schedule,
         get_source=data_module.get_source,
-        normalize_group_rewards_by_rollout=normalize_group_rewards_by_rollout,
+        excluded_from_actor_loss=excluded_from_actor_loss,
+        post_process_rewards=post_process_rewards,
         Box=Box,
         ray=SimpleNamespace(put=copy.deepcopy),
         set_current_rollout_id=lambda rollout_id: None,
@@ -114,6 +117,22 @@ def test_conversion_preserves_mixed_metadata_order_and_unknown_entries(manager, 
     assert converted["tokens"] == [row.tokens for row in samples]
     assert converted["rewards"] == converted["raw_reward"] == [row.reward for row in samples]
     assert converted["loss_masks"] == [[1, 1]] * len(samples)
+
+
+def test_failure_metadata_alone_excludes_segment_from_loss_and_episode_denominator(manager):
+    manager.args.rewards_normalization = True
+    manager.args.grpo_std_normalization = False
+    manager.args.n_samples_per_prompt = 2
+    samples = [sample(index, None) for index in range(3)]
+    samples[1].metadata = {"infrastructure_failure": {"kind": "timeout"}}
+    assert not samples[1].remove_sample
+
+    converted = manager._convert_samples_to_train_data(samples)
+
+    assert converted["loss_masks"] == [[1, 1], [0, 0], [1, 1]]
+    assert converted["rollout_mask_sums"] == [2, 2, 2]
+    assert converted["rewards"] == [-1.0, 0.0, 1.0]
+    assert converted["raw_reward"] == [0.0, 1.0, 2.0]
 
 
 def test_r3_missing_first_sample_cannot_discard_other_routes(manager):
@@ -226,6 +245,43 @@ def test_manager_rejects_empty_step_before_ray_put_and_retains_raw_dump(manager,
     assert [item.loss_mask for item in samples] == [[0, 0] if remove else [1, 1] for remove in removed]
 
 
+@pytest.mark.parametrize("option", ["use_rollout_logprobs", "use_tis", "get_mismatch_metrics"])
+def test_behavior_probs_reject_missing_or_incomplete_action_rows(manager, option):
+    setattr(manager.args, option, True)
+    rows = [sample(i, None) for i in range(2)]
+    rows[0].remove_sample = True
+    for invalid in (None, [-1.0]):
+        rows[1].rollout_log_probs = invalid
+        with pytest.raises(ValueError, match="rollout_log_probs"):
+            manager._convert_samples_to_train_data(rows)
+
+
+@pytest.mark.parametrize("missing_active", [False, True])
+def test_behavior_coverage_is_uniform_before_dp_split(manager, monkeypatch, missing_active):
+    manager.train_parallel_config = dict(dp_size=2, cp_size=1, vpp_size=1, microbatch_group_size_per_vp_stage=1)
+    monkeypatch.setattr(data_module.ray, "get", lambda value: value)
+    rows = [sample(i, None) for i in range(4)]
+    for i, row in enumerate(rows):
+        row.rollout_id = i
+        row.remove_sample = i % 2 == 0
+        if not row.remove_sample:
+            row.rollout_log_probs = [-float(i), -0.5]
+    if missing_active:
+        rows[-1].rollout_log_probs = None
+    else:
+        manager.args.use_rollout_logprobs = True
+    refs = manager._split_train_data_by_dp(manager._convert_samples_to_train_data(rows))
+    assert [ref.inner["partition"] for ref in refs] == [[0, 2], [1, 3]]
+    for rank in range(2):
+        data = data_module.process_rollout_data(manager.args, refs, rank, 2)
+        assert ("rollout_log_probs" in data) is not missing_active
+        if not missing_active:
+            for pos, idx in enumerate(data["sample_indices"]):
+                assert data["loss_masks"][pos].tolist() == [rank, rank]
+                assert data["rollout_log_probs"][pos].tolist() == (rows[idx].rollout_log_probs or [0.0, 0.0])
+    assert rows[0].rollout_log_probs is None
+
+
 def test_manager_keeps_equal_reward_valid_tokens_with_masked_other_rank(manager):
     samples = [sample(index, None) for index in range(4)]
     for index, item in enumerate(samples):
@@ -246,3 +302,25 @@ def test_manager_keeps_equal_reward_valid_tokens_with_masked_other_rank(manager)
     assert all(not mask.any() for mask in references[0].inner["loss_masks"])
     assert all(mask.any() for mask in references[1].inner["loss_masks"])
     assert all(reference.inner["global_batch_sizes"] == [4] for reference in references)
+
+
+@pytest.mark.parametrize("missing", [0, 1, None])
+def test_round_metrics_require_complete_metadata(manager, missing):
+    rows = [sample(i, None) for i in range(2)]
+    for i, row in enumerate(rows):
+        row.metadata = None if i == missing else {"round_number": i}
+    data = manager._convert_samples_to_train_data(rows)
+    if missing is None:
+        assert data["round_number"] == [0, 1]
+    else:
+        assert "round_number" not in data
+
+
+def test_mixed_raw_reward_uses_the_selected_scalar_for_unannotated_rows(manager):
+    manager.args.reward_key = "score"
+    rows = [sample(i, None) for i in range(2)]
+    for row in rows:
+        row.reward = {"score": 0.5}
+    rows[0].metadata = {"raw_reward": 1.0}
+    data = manager._convert_samples_to_train_data(rows)
+    assert data["raw_reward"] == [1.0, 0.5]

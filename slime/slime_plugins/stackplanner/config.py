@@ -12,6 +12,24 @@ from typing import Any
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 
+_MANAGED_SLIME_OPTIONS = {
+    "--actor-lora-rank", "--actor-lora-alpha", "--actor-lora-type", "--actor-lora-targets",
+    "--actor-lora-dropout", "--actor-lora-sync",
+    "--expected-checkpoint-iteration",
+    "--export-hf-checkpoint", "--no-export-hf-checkpoint",
+    "--actor-num-nodes", "--actor-num-gpus-per-node", "--num-gpus-per-node",
+    "--rollout-num-gpus", "--rollout-num-gpus-per-engine", "--colocate",
+    "--tensor-model-parallel-size", "--pipeline-model-parallel-size",
+    "--context-parallel-size", "--expert-model-parallel-size", "--expert-tensor-parallel-size",
+    "--sglang-router-ip", "--sglang-router-port", "--sglang-engine-port-base",
+    "--sglang-pp-size", "--sglang-dp-size", "--sglang-enable-dp-attention",
+    "--sglang-config", "--rollout-external-engine-addrs", "--train-backend",
+    "--megatron-config-path", "--critic-megatron-config-path",
+    "--debug-rollout-only", "--debug-train-only", "--load-debug-rollout-data",
+    "--tokenizer-model", "--tokenizer-type", "--global-batch-size", "--num-steps-per-rollout", "--num-rollout",
+    "--hf-checkpoint", "--ref-load", "--load", "--save", "--save-hf", "--prompt-data",
+}
+
 
 class TrainingMode(str, enum.Enum):
     CENTRAL_ONLY = "central-only"
@@ -71,6 +89,7 @@ class TrainingConfig:
     clip_epsilon: float = 0.2
     optimizer: str = "adam"
     save_interval: int = 20
+    export_hf_checkpoint: bool = True
     eval_interval: int = 0
     # Optional OLE prompt-group selection; defaults match ../OLE.
     ole_enabled: bool = False
@@ -92,6 +111,7 @@ class TrainingConfig:
     # Zero asks the rollout worker to bind an ephemeral local port. This is the
     # safe default when several colocated rollout workers share one host.
     adapter_port: int = 0
+    actor_request_concurrency: int = 0
     sglang_router_host: str = "127.0.0.1"
     sglang_router_port: int = 30000
     # Independent RolloutManagers on one node must use disjoint 1024-port
@@ -195,6 +215,8 @@ class TrainingConfig:
             raise ValueError("run_id must not be empty")
         if self.train_steps < 1:
             raise ValueError("train_steps must be positive")
+        if not isinstance(self.export_hf_checkpoint, bool):
+            raise ValueError("export_hf_checkpoint must be a boolean")
         if self.finetune_method not in ("full", "lora"):
             raise ValueError("finetune_method must be full or lora")
         from slime_plugins.peft.config import validate_options
@@ -204,6 +226,8 @@ class TrainingConfig:
         if type(self.lora_export_hf) is not bool:
             raise ValueError("lora_export_hf must be boolean")
         if self.finetune_method == "lora":
+            if self.lora_export_hf and not self.export_hf_checkpoint:
+                raise ValueError("lora_export_hf requires export_hf_checkpoint=true")
             if self.lora_sync == "adapter" and (
                 self.fully_async or self.effective_rollout_tp != 1 or self.effective_rollout_nodes != 1
                 or self.num_nodes != 1 or self.custom_generate_function != "slime_plugins.stackplanner.generate.generate"
@@ -263,31 +287,17 @@ class TrainingConfig:
             raise ValueError("colocate requires identical actor and rollout nodes and GPU counts")
         if self.fully_async and self.colocate:
             raise ValueError("fully_async requires colocate=false")
-        reserved = {
-            "--actor-lora-rank", "--actor-lora-alpha", "--actor-lora-type", "--actor-lora-targets",
-            "--actor-lora-dropout", "--actor-lora-sync",
-            "--actor-num-nodes", "--actor-num-gpus-per-node", "--num-gpus-per-node",
-            "--rollout-num-gpus", "--rollout-num-gpus-per-engine", "--colocate",
-            "--tensor-model-parallel-size", "--pipeline-model-parallel-size",
-            "--context-parallel-size", "--expert-model-parallel-size", "--expert-tensor-parallel-size",
-            "--sglang-router-ip", "--sglang-router-port", "--sglang-engine-port-base",
-            "--sglang-pp-size", "--sglang-dp-size", "--sglang-enable-dp-attention",
-            "--sglang-config", "--rollout-external-engine-addrs", "--train-backend",
-            "--megatron-config-path", "--critic-megatron-config-path",
-            "--debug-rollout-only", "--debug-train-only", "--load-debug-rollout-data",
-            "--tokenizer-model", "--tokenizer-type", "--global-batch-size", "--num-steps-per-rollout",
-            "--hf-checkpoint", "--ref-load", "--load", "--save", "--save-hf", "--prompt-data",
-        }
         options = [arg.split("=", 1)[0].replace("_", "-") for arg in self.extra_slime_args if arg.startswith("--")]
-        if self.finetune_method == "lora":
-            reserved.add("--finetune")
-        if any(any(managed.startswith(option) for managed in reserved) for option in options):
+        managed = self._managed_slime_options
+        if any(name.startswith(option) for option in options for name in managed):
             raise ValueError("extra_slime_args cannot override managed topology, placement, router, model/data/output paths, tokenizer, or batch options")
         engine_port_limit = self.sglang_engine_port_base + 1024
         if self.sglang_engine_port_base < 1024 or engine_port_limit > 65536:
             raise ValueError("sglang_engine_port_base must reserve a complete 1024-port block within 1024..65535")
         if self.sglang_engine_port_base <= self.sglang_router_port < engine_port_limit:
             raise ValueError("sglang_router_port must not overlap this run's reserved SGLang engine-port block")
+        if type(self.actor_request_concurrency) is not int or self.actor_request_concurrency < 0:
+            raise ValueError("actor_request_concurrency must be a nonnegative integer")
         if self.max_parallel_delegates < 1:
             raise ValueError("max_parallel_delegates must be positive")
         if self.data_start < 0 or self.data_limit < 0:
@@ -349,6 +359,27 @@ class TrainingConfig:
             from .capability.contracts import require_capability_runtime
 
             require_capability_runtime(self)
+
+    @property
+    def bridge_lora(self) -> bool:
+        return self.finetune_method == "lora" and self.lora_type != "legacy"
+
+    @property
+    def _managed_slime_options(self) -> set[str]:
+        if self.finetune_method == "lora":
+            return _MANAGED_SLIME_OPTIONS | {"--finetune"}
+        return _MANAGED_SLIME_OPTIONS
+
+    @property
+    def protected_custom_config_keys(self) -> set[str]:
+        """Use the same owned options for CLI and custom YAML overrides."""
+        keys = {option[2:].replace("-", "_") for option in self._managed_slime_options}
+        keys.update(("data_parallel_size", "start_rollout_id"))
+        if self.resume_from:
+            keys.update(("ckpt_step", "non_persistent_ckpt_type"))
+        if self.ole_enabled:
+            keys.update(("rollout_function_path", "rollout_data_postprocess_path", "data_source_path", "rollout_global_dataset"))
+        return keys
 
     def as_dict(self) -> dict[str, Any]:
         raw = dataclasses.asdict(self)

@@ -18,6 +18,8 @@ _SYSTEM_REMINDER_TAG = "<system-reminder>"
 
 
 def _make_middleware(**kwargs) -> DynamicContextMiddleware:
+    # These rendering tests supply mocked memory; do not inherit deployment flags.
+    kwargs.setdefault("app_config", SimpleNamespace(memory=SimpleNamespace(enabled=True, injection_enabled=True)))
     return DynamicContextMiddleware(**kwargs)
 
 

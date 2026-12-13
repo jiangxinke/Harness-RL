@@ -454,3 +454,19 @@ def test_experiment_c_is_blocked_without_readable_probe_evidence():
                 "capability_gradient_router_function": "plugin.route",
             }
         )
+
+
+def test_joint_lora_keeps_export_and_resume_options_managed():
+    from slime_plugins.stackplanner.cli import build_slime_command
+
+    settings = {"run_id": "joint", "experiment": "D", "mode": "shared-all-agents", "finetune_method": "lora"}
+    config = TrainingConfig.from_mapping(settings)
+    assert {"actor_lora_rank", "actor_lora_targets", "finetune"} <= config.protected_custom_config_keys
+    assert "--save-hf" not in build_slime_command(config)
+    exported = TrainingConfig.from_mapping(dict(settings, lora_export_hf=True))
+    assert build_slime_command(exported).count("--save-hf") == 1
+    with pytest.raises(ValueError, match="lora_export_hf"):
+        TrainingConfig.from_mapping(dict(settings, lora_export_hf=True, export_hf_checkpoint=False))
+    for flag in ("--actor_lora_rank=4", "--finetun"):
+        with pytest.raises(ValueError, match="managed"):
+            TrainingConfig.from_mapping(dict(settings, extra_slime_args=[flag]))

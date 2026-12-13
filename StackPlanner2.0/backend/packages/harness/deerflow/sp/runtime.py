@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -372,6 +373,7 @@ class DR2SPExecutorProvider:
                             "task_id": stream_task_id,
                             "message": message,
                             "message_index": skill_step_offset + message_index,
+                            "message_observed_at": time.monotonic(),
                             "subagent_type": task.subagent_type,
                             "occurred_at": utc_now_iso(),
                         }

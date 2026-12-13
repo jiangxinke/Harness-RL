@@ -331,6 +331,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--fully-async-max-ahead-groups",
+                type=int,
+                default=None,
+                help=(
+                    "Limit extra prompt groups beyond the driver's current request. Zero keeps driver "
+                    "prefetch but prevents speculative tool calls. By default only the pool and run length apply."
+                ),
+            )
+            parser.add_argument(
                 "--rollout-function-path",
                 type=str,
                 default="slime.rollout.sglang_rollout.generate_rollout",
@@ -436,12 +445,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=None,
                 help=(
-                    "This defines the granularity of the sampling batch in the rollout function. "
-                    "When the number of available samples falls below the target, a sampling "
-                    "operation of size over_sampling_batch_size will be triggered. "
-                    "Regardless of whether partial rollout is used or filters are applied, "
-                    "the sampling granularity is always determined by this value. "
-                    "If this value is None, rollout_batch_size will be used as the default over_sampling_batch_size."
+                    "Prompt groups per sampling round. Defaults to rollout_batch_size. "
+                    "At that size, a custom generator without resumption refills only missing groups. "
+                    "Larger values explicitly request surplus groups on each round."
                 ),
             )
             parser.add_argument(
@@ -690,6 +696,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "otherwise will be set to 0, meaning training from start."
                 ),
             )
+            parser.add_argument(
+                "--expected-checkpoint-iteration",
+                type=int,
+                default=None,
+                help="Require the loaded training checkpoint to match this iteration before restoring its datasource.",
+            )
 
             # batch sizes
             parser.add_argument(
@@ -749,6 +761,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
 
             parser.add_argument(
+                "--pad-dp-microbatches",
+                action="store_true",
+                help="Allow zero-loss scheduling slots for otherwise unalignable dynamic dense actor batches.",
+            )
+
+            parser.add_argument(
                 "--use-dynamic-batch-size",
                 action="store_true",
                 default=False,
@@ -787,8 +805,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
                 help=(
-                    "Path to the eval generation function."
-                    "If not set, we will use rollout_function_path as the default. "
+                    "Path to the eval generation function. "
+                    "Defaults to the rollout function, except continuous fully-async training uses SGLang evaluation."
                 ),
             )
 
@@ -1752,6 +1770,9 @@ def slime_validate_args(args):
 
     if getattr(args, "fully_async_group_prefetch_factor", 1) <= 0:
         raise ValueError("--fully-async-group-prefetch-factor must be positive")
+    ahead = getattr(args, "fully_async_max_ahead_groups", None)
+    if ahead is not None and ahead < 0:
+        raise ValueError("--fully-async-max-ahead-groups must be non-negative")
 
     if args.kl_coef != 0 or args.use_kl_loss:
         if not os.path.exists(args.ref_load):
@@ -1795,6 +1816,7 @@ def slime_validate_args(args):
         if args.opd_teacher_load is not None:
             raise ValueError("--opd-teacher-load is set but --use-opd is not enabled. Please add --use-opd flag.")
 
+    requested_finetune = args.finetune
     load_is_megatron = (
         args.load is not None
         and os.path.exists(args.load)
@@ -1942,7 +1964,12 @@ def slime_validate_args(args):
         args.disable_param_buffers_cpu_backup = True
 
     if args.eval_function_path is None:
-        args.eval_function_path = args.rollout_function_path
+        # The continuous worker only consumes training groups. Keep held-out
+        # inputs on the native eval path without advancing the training queue.
+        if args.rollout_function_path == "slime.rollout.fully_async_rollout.generate_rollout_fully_async":
+            args.eval_function_path = "slime.rollout.sglang_rollout.generate_rollout"
+        else:
+            args.eval_function_path = args.rollout_function_path
 
     if args.num_steps_per_rollout is not None:
         global_batch_size = args.rollout_batch_size * args.n_samples_per_prompt // args.num_steps_per_rollout
@@ -1989,10 +2016,33 @@ def slime_validate_args(args):
     if args.custom_config_path:
         with open(args.custom_config_path) as f:
             data = yaml.safe_load(f) or {}
+        if protected := os.environ.get("SLIME_PROTECTED_CUSTOM_CONFIG_KEYS"):
+            if not isinstance(data, dict) or not all(isinstance(key, str) for key in data):
+                raise ValueError("Custom config must be a mapping with string keys")
+            # Replacing the namespace dictionary would also replace protected arguments.
+            conflicts = sorted(data.keys() & {*protected.split(), "__dict__"})
+            if conflicts:
+                raise ValueError("Custom config cannot override managed argument keys: " + ", ".join(conflicts))
         for k, v in data.items():
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
+        requested_finetune = data.get("finetune", requested_finetune)
+
+    if getattr(args, "expected_checkpoint_iteration", None) is not None:
+        if (
+            requested_finetune
+            or not args.rollout_global_dataset
+            or args.data_source_path != "slime.rollout.data_source.RolloutDataSourceWithBuffer"
+        ):
+            args.expected_checkpoint_iteration = None
+        elif not load_is_megatron:
+            raise ValueError("Managed resume requires the selected Megatron checkpoint; refusing automatic finetune fallback")
+
+    if getattr(args, "expected_checkpoint_iteration", None) is not None and getattr(args, "check_weight_update_equal", False):
+        raise ValueError(
+            "Managed full resume cannot use --check-weight-update-equal: it compares against initial HF weights; remove this diagnostic when resuming"
+        )
 
     if args.eval_max_context_len is None:
         logger.info(

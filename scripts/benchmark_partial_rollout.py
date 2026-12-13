@@ -203,7 +203,7 @@ def fully_async(args, source, metrics, close_http):
                 if len(selected) < target:
                     if not worker.running:
                         raise RuntimeError("Worker stopped before the entire finite workload completed")
-                    time.sleep(worker.poll_interval)
+                    worker.wait_for_output(1.0)
             metrics.deliver([gid for gid, _ in selected], time.perf_counter() - started, before, worker.queue_size())
             delivered += len(selected)
         if source.remaining or worker.queue_size():

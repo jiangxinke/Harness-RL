@@ -24,7 +24,7 @@ Actor world size must equal `num_nodes * gpus_per_node = TP * PP * CP * DP`. All
 
 Rollout capacity is independent: `rollout_num_nodes * rollout_gpus_per_node`, with `rollout_tensor_parallel_size` GPUs per engine. Omitted values retain the actor GPU count/TP for colocated runs; separate rollout defaults to one host. This bounded implementation supports engines contained within a host, so rollout TP must divide rollout GPUs per host. Colocation requires matching actor and rollout hosts and GPU counts. `fully_async` requires separate resources.
 
-`actor_node_ips` and `rollout_node_ips` accept IPs or resolvable hostnames. Without explicit lists, preflight selects live hosts deterministically from the cluster. Separate rollout uses distinct hosts; it never silently borrows actor GPUs. One constrained Ray placement group reserves the resources using Ray's existing `node:<IP>` resources. The original slime GPU discovery remains in use, and bundle ordering keeps the actor ranks together before the rollout bundles, including when host IP ordering differs from role ordering. The rollout manager runs on the first rollout host. The native placement helper accepts only a GPU total and uses PACK followed by global IP/GPU sorting; it exposes no actor/rollout node selectors or rollout-manager affinity setting. The CLI therefore adapts that helper and manager creation inside the checked trainer subprocess, using existing Ray placement resources and native InfoActor discovery. Default single-node runs bypass this adaptation. The actor group still creates global ranks, the rank-zero rendezvous address, and Megatron distributed initialization through the existing `RayTrainGroup` and `TrainRayActor`.
+`actor_node_ips` and `rollout_node_ips` accept IPs or resolvable hostnames. Without explicit lists, preflight selects live hosts deterministically from the cluster. Separate rollout selects distinct hosts by default. When both role lists are explicit, they may share hosts while reserving separate GPU bundles. Preflight adds both roles' GPU and CPU requirements on a shared host, including one headroom CPU per role; colocated and single-role layouts are counted once. It never silently borrows actor GPUs. One constrained Ray placement group reserves the resources using Ray's existing `node:<IP>` resources. The original slime GPU discovery remains in use, and bundle ordering keeps the actor ranks together before the rollout bundles, including when host IP ordering differs from role ordering. The rollout manager runs on the first rollout host. The native placement helper accepts only a GPU total and uses PACK followed by global IP/GPU sorting; it exposes no actor/rollout node selectors or rollout-manager affinity setting. The CLI therefore adapts that helper and manager creation inside the checked trainer subprocess, using existing Ray placement resources and native InfoActor discovery. Default single-node runs bypass this adaptation. The actor group still creates global ranks, the rank-zero rendezvous address, and Megatron distributed initialization through the existing `RayTrainGroup` and `TrainRayActor`.
 
 Use a routable IPv4 hostname/address for `adapter_host` on the first rollout host in a multihost run. This existing setting is both the bind address and the address advertised by the episode factory; `0.0.0.0` cannot be advertised. Port zero allocates an ephemeral adapter port there. No separate adapter service is introduced. Search-R1 and frozen-model URLs must also be routable from the rollout manager. `configs/multinode_services.yaml` provides service configuration fields; replace example addresses with caller-supplied routable endpoints.
 
@@ -91,3 +91,33 @@ The reused implementation is the repository's existing `slime/train.py` /
 `train_async.py`, `slime/ray/placement_group.py`, `actor_group.py`, `train_actor.py`
 and `rollout.py`. The scheduling/launch adaptation lives in the plugin CLI;
 no trainer, collective implementation, framework or service is replaced.
+
+## When a rollout produces several training segments
+
+The global batch counts rollouts. Each routing group within a step needs an
+equal number of nonempty micro-batches on every data-parallel rank. With
+virtual pipeline parallelism, each rank also needs a multiple of the pipeline
+group size. FLOPs balancing distributes work within each route.
+
+For dynamic batching, the scheduler splits packed bins to reach the next
+aligned count. If that would require more bins than segments, it retries
+first-fit once in decreasing length order, using the same token budget.
+It never repeats or drops a segment to fill a rank.
+
+For a dense text actor with ordinary policy loss, TP and DP only, an
+unalignable dynamic step can opt into `--pad-dp-microbatches`. Each rank
+still needs real work. A missing final slot runs a short masked forward
+and a zero-gradient backward for synchronization. It adds no rollout, log
+probability, training token or reporting weight. This fallback does not
+apply to routed batches, MoE, MTP, critics or custom training batch hooks.
+A custom loss can opt in with `loss.supports_dp_padding = True` if it is
+importable on the rollout owner, has no DP collectives and can skip a slot
+without changing native metric reduction. All other restrictions still apply.
+
+For example, three lengths of five tokens cannot fit into two nonempty
+micro-batches under a budget of eight. The error reports the required
+alignment and the combined length of the two shortest segments. Compare
+this with the effective budget (`max_tokens_per_gpu * CP`) and check memory
+before raising the limit. If a route itself has fewer samples than the
+alignment multiple, adjust the group size or parallel layout instead.
+A failed greedy retry does not prove that no other packing exists.

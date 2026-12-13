@@ -346,6 +346,43 @@ def test_cancel_one_request_leaves_other_request_running(setup_stream):
     assert first.closed and second.closed
 
 
+@pytest.mark.parametrize("incremental", [False, True])
+def test_plain_events_append_deltas_and_keep_last_valid_prefix(setup_stream, monkeypatch, incremental):
+    args, _, _, install = setup_stream
+    args.sglang_incremental_streaming_output = incremental
+    previous = Sample(
+        prompt="hi", tokens=[1, 2, 10], response="a", response_length=1, rollout_log_probs=[-0.1],
+        loss_mask=[0], weight_versions=["base"], status=Sample.Status.ABORTED,
+    )
+    sizes = []
+    append = Sample.append_response_tokens
+
+    def record(self, *args, **kwargs):
+        sizes.append(len(kwargs["tokens"]))
+        return append(self, *args, **kwargs)
+
+    monkeypatch.setattr(Sample, "append_response_tokens", record)
+    events = []
+    for i in range(1, 9):
+        tokens = [10 + i] if incremental else list(range(11, 11 + i))
+        events.append(chunk(tokens, i, "x" * len(tokens), weight_version="new" if i > 1 else None))
+    wire = WireStream(events, tail=[httpx.ReadError("disconnected")])
+
+    async def exercise():
+        async with install(wire):
+            with pytest.raises(httpx.ReadError):
+                await streaming.generate_streaming(args, previous, {"max_new_tokens": 12})
+
+    asyncio.run(exercise())
+    assert sizes == [1] * len(events)
+    assert previous.tokens == [1, 2, *range(10, 19)]
+    assert previous.loss_mask == [0] + [1] * 8
+    assert previous.response == "a" + "x" * 8
+    assert previous.weight_versions == ["base", "new"]
+    assert previous.rollout_log_probs == [-i / 100 for i in range(10, 19)]
+    assert previous.status == Sample.Status.ABORTED
+
+
 def test_state_abort_keeps_observed_prefix(setup_stream):
     args, state, requests, install = setup_stream
     state.aborted = True
@@ -373,6 +410,54 @@ def test_zero_budget_and_completed_sibling_are_unchanged(setup_stream):
         asyncio.run(streaming.generate_streaming(args, partial, {"max_new_tokens": 1})).status
         == Sample.Status.TRUNCATED
     )
+    assert not requests
+
+
+@pytest.mark.parametrize("use_stream", [False, True])
+def test_image_abort_cannot_silently_drop_generated_prefix(setup_stream, monkeypatch, use_stream):
+    args, state, requests, install = setup_stream
+    if not use_stream:
+        args.custom_generate_function_path = None
+    monkeypatch.setattr(sglang_rollout, "encode_image_for_rollout_engine", lambda image: "encoded")
+    aborted = chunk([11], 1, "partial", "abort")
+
+    async def post(url, payload, **kwargs):
+        requests.append(payload)
+        return aborted
+
+    monkeypatch.setattr(sglang_rollout, "post", post)
+    sample = Sample(prompt="<image> question", multimodal_inputs={"images": ["fixture"]})
+    params = {"max_new_tokens": 3}
+
+    async def exercise():
+        async with install(WireStream([aborted])):
+            await sglang_rollout.generate_and_rm(args, sample, params)
+            assert sample.status == Sample.Status.ABORTED
+            before = copy.deepcopy(sample)
+            with pytest.raises(RuntimeError, match="multimodal token-prefix"):
+                await sglang_rollout.generate_and_rm(args, sample, params)
+            assert sample == before
+            generate = streaming.generate_streaming if use_stream else sglang_rollout.generate
+            exhausted = await generate(args, sample, {"max_new_tokens": 1})
+            assert exhausted.status == Sample.Status.TRUNCATED
+
+    asyncio.run(exercise())
+    assert len(requests) == 1
+    assert requests[0]["text"] == sample.prompt
+    assert requests[0]["image_data"] == ["encoded"]
+    assert sample.tokens == [1, 2, 11]
+    assert sample.loss_mask == [1]
+    assert params == {"max_new_tokens": 3}
+
+
+@pytest.mark.parametrize("generate", [sglang_rollout.generate, streaming.generate_streaming])
+def test_invalid_prefix_is_rejected_before_request(setup_stream, generate):
+    args, state, requests, install = setup_stream
+    sample = Sample(prompt="question", response="partial", response_length=1, status=Sample.Status.ABORTED)
+    with pytest.raises(ValueError, match="retained response token IDs"):
+        asyncio.run(generate(args, sample, {"max_new_tokens": 2}))
+    with pytest.raises(ValueError, match="max_new_tokens"):
+        asyncio.run(generate(args, sample, {"max_new_tokens": 0}))
     assert not requests
 
 

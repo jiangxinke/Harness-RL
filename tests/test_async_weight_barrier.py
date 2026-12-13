@@ -7,6 +7,7 @@ for complete local episodes. AST loading removes imports/decorators, not method 
 import ast
 import asyncio
 import copy
+import json
 import logging
 import threading
 from collections import Counter
@@ -18,6 +19,7 @@ import pytest
 import torch
 
 from slime.rollout import fully_async_rollout
+from slime.utils.local_metrics import measure_phase
 from slime.utils.types import Sample
 
 NUM_GPUS = 0
@@ -101,9 +103,10 @@ def make_manager(worker=None, consumers=True):
         "slime/slime/ray/rollout.py",
         "RolloutManager",
         {"pause_rollout_admission", "resume_rollout_admission"},
-        {},
+        {"measure_phase": measure_phase},
     )
     manager = manager_type()
+    manager.rollout_id = 7
     manager.data_source = SimpleNamespace()
     if consumers:
         manager.data_source.consumers = {} if worker is None else {"fully_async": worker}
@@ -151,6 +154,7 @@ def make_actor(
         engine_weight.fill_(1.0)
 
     namespace = dict(
+        measure_phase=measure_phase,
         ray=SimpleNamespace(get=lambda value: value),
         dist=SimpleNamespace(get_rank=lambda: rank, barrier=lambda **kwargs: events.append(("barrier",))),
         get_gloo_group=lambda: None,
@@ -416,3 +420,32 @@ def test_live_episode_finishes_before_weight_publication_without_tool_replay(mon
         if updater.ident is not None:
             updater.join(2)
         worker.close()
+
+
+def test_phase_timing_separates_drain_and_failed_backend_without_changing_admission(tmp_path, monkeypatch):
+    path = tmp_path / "metrics.jsonl"
+    monkeypatch.setenv("SLIME_METRICS_JSONL", str(path))
+    worker = Worker([])
+    actor, _, _, _ = make_actor(worker, error=RuntimeError("updater failed"))
+    actor.weight_updater.weight_version = 4
+    with pytest.raises(RuntimeError, match="updater failed"):
+        actor.update_weights()
+    assert not worker.paused
+
+    drain, backend = [json.loads(line)["metrics"] for line in path.read_text().splitlines()]
+    assert drain["phase/generation_id"] == 7
+    assert drain["perf/weight_drain_time"] >= 0
+    assert backend["phase/prior_weight_version"] == 4
+    assert backend["perf/weight_backend_time"] >= 0
+    assert backend["perf/weight_backend_failed"] == 1
+
+
+def test_phase_log_write_error_preserves_original_weight_failure(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLIME_METRICS_JSONL", str(tmp_path))
+    error = RuntimeError("updater failed")
+    worker = Worker([])
+    actor, _, _, _ = make_actor(worker, error=error)
+    with pytest.raises(RuntimeError) as caught:
+        actor.update_weights()
+    assert caught.value is error
+    assert not worker.paused

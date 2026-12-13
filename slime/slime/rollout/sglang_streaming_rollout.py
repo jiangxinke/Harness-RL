@@ -11,16 +11,14 @@ spans represent metadata not received for a partial prefix.
 """
 
 import asyncio
-import copy
 import json
-import math
 from argparse import Namespace
 from dataclasses import dataclass, field
 from typing import Any
 
-from slime.rollout.sglang_rollout import GenerateState, _prepare_prompt_ids
+from slime.backends.sglang_utils.response import unpack_token_logprobs
+from slime.rollout.sglang_rollout import GenerateState, _copy_response, _prepare_generate_payload
 from slime.utils import http_utils
-from slime.utils.processing_utils import encode_image_for_rollout_engine
 from slime.utils.trace_utils import build_sglang_meta_trace_attrs, trace_span
 from slime.utils.types import Sample, _extract_rollout_top_p_token_data
 
@@ -65,24 +63,12 @@ class _StreamAccumulator:
         length = meta.get("output_token_logprobs_length")
         if type(length) is not int or length < 0:
             raise ValueError("SGLang streaming responses must include a non-negative output_token_logprobs_length.")
-        pairs = meta.get("output_token_logprobs") or []
-        if not isinstance(pairs, list) or any(
-            not isinstance(pair, list)
-            or len(pair) < 2
-            or type(pair[1]) is not int
-            or type(pair[0]) not in (int, float)
-            or not math.isfinite(pair[0])
-            for pair in pairs
-        ):
-            raise ValueError("SGLang output_token_logprobs must contain finite log probabilities and integer tokens.")
-        tokens = [pair[1] for pair in pairs]
-        log_probs = [pair[0] for pair in pairs]
+        pairs = meta.get("output_token_logprobs")
+        tokens, log_probs = unpack_token_logprobs(chunk, [] if pairs is None else pairs)
         previous_length = len(self.tokens)
         expected = previous_length + len(tokens) if self.incremental else len(tokens)
         if length != expected or length < previous_length:
             raise ValueError("SGLang streaming output has inconsistent output_token_logprobs_length or output mode.")
-        if "output_ids" in chunk and chunk["output_ids"] != tokens:
-            raise ValueError("SGLang output_ids disagree with output_token_logprobs.")
         if not self.incremental:
             if tokens[:previous_length] != self.tokens or log_probs[:previous_length] != self.log_probs:
                 raise ValueError("SGLang cumulative stream changed the observed token/logprob prefix.")
@@ -103,8 +89,6 @@ class _StreamAccumulator:
         top_p = _extract_rollout_top_p_token_data(meta)
         if top_p is not None:
             ids, offsets = (value.tolist() for value in top_p)
-            if any(left > right for left, right in zip(offsets, offsets[1:], strict=False)):
-                raise ValueError("SGLang top-p token offsets must be monotonic.")
             if len(offsets) == length + 1:
                 self.top_p_ids, self.top_p_offsets = ids, offsets
             elif len(offsets) == len(tokens) + 1:
@@ -130,14 +114,26 @@ class _StreamAccumulator:
         return meta
 
 
-def _copy_response(sample):
-    result = copy.copy(sample)
-    for key in ("tokens", "loss_mask", "rollout_log_probs", "weight_versions", "spec_info", "prefix_cache_info"):
-        setattr(result, key, copy.copy(getattr(sample, key)))
-    return result
+def _apply_stream(args, sample, base, stream, meta, tokenizer, sampling_params):
+    # After the first validated snapshot, plain text deltas need no prefix
+    # copy. Keep the snapshot path for terminal accounting and replay metadata
+    # that can replace earlier spans or fail validation.
+    offset = sample.response_length - base.response_length
+    if (
+        offset > 0
+        and not meta.get("finish_reason")
+        and not stream.decode_text
+        and stream.top_p_offsets is None
+        and sample.rollout_top_p_token_offsets is None
+        and "routed_experts" not in meta
+        and sample.rollout_routed_experts is None
+    ):
+        sample.append_response_tokens(tokens=stream.tokens[offset:], log_probs=stream.log_probs[offset:])
+        sample.response = (base.response or "") + stream.text
+        if stream.weight_version is not None and len(sample.weight_versions) == len(base.weight_versions):
+            sample.weight_versions.append(stream.weight_version)
+        return
 
-
-def _apply_stream(args, base, stream, meta, tokenizer, sampling_params):
     result = _copy_response(base)
     meta = dict(meta)
     meta.pop("weight_version", None)
@@ -167,7 +163,7 @@ def _apply_stream(args, base, stream, meta, tokenizer, sampling_params):
     )
     if stream.weight_version is not None:
         result.weight_versions.append(stream.weight_version)
-    return result
+    sample.__dict__.update(result.__dict__)
 
 
 async def generate_streaming(args: Namespace, sample: Sample, sampling_params: dict[str, Any]) -> Sample:
@@ -176,29 +172,12 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
     ``max_new_tokens`` is the total response budget, including any prefix.
     Caller-owned sampling parameters are preserved across resumed calls.
     """
-    if args.ci_test:
-        assert isinstance(sample.prompt, str)
     state = GenerateState(args)
-    assert sample.status in (Sample.Status.PENDING, Sample.Status.ABORTED), f"Sample status is {sample.status}"
-    sample._validate_response_metadata_lengths()
-    sampling_params = dict(sampling_params)
-    sampling_params["max_new_tokens"] -= sample.response_length
-    assert sampling_params["max_new_tokens"] >= 0, "max_new_tokens is smaller than the existing response length"
-    if sampling_params["max_new_tokens"] == 0:
-        sample.status = Sample.Status.TRUNCATED
+    payload = _prepare_generate_payload(args, sample, sampling_params, state)
+    if payload is None:
         return sample
-    prompt_ids = _prepare_prompt_ids(sample, state.tokenizer, state.processor)
-    payload = {"sampling_params": sampling_params, "return_logprob": True, "stream": True}
-    if args.use_rollout_routing_replay:
-        payload["return_routed_experts"] = True
-    images = sample.multimodal_inputs.get("images") if sample.multimodal_inputs else None
-    if images:
-        payload["image_data"] = [encode_image_for_rollout_engine(image) for image in images]
-        payload["text"] = sample.prompt
-    else:
-        payload["input_ids"] = list(prompt_ids)
-    if not sample.tokens:
-        sample.tokens = list(prompt_ids)
+    payload["stream"] = True
+    sampling_params = payload["sampling_params"]
     headers = None
     if sample.session_id and getattr(args, "router_policy", None) == "consistent_hashing":
         headers = {"X-SMG-Routing-Key": sample.session_id}
@@ -218,8 +197,7 @@ async def generate_streaming(args: Namespace, sample: Sample, sampling_params: d
                     meta = stream.add(chunk)
                     if len(stream.tokens) > sampling_params["max_new_tokens"]:
                         raise ValueError("SGLang streaming response exceeded max_new_tokens.")
-                    update = _apply_stream(args, base, stream, meta, state.tokenizer, sampling_params)
-                    sample.__dict__.update(update.__dict__)
+                    _apply_stream(args, sample, base, stream, meta, state.tokenizer, sampling_params)
                     terminal = bool(meta.get("finish_reason"))
                     if terminal:
                         span.update(build_sglang_meta_trace_attrs(meta))

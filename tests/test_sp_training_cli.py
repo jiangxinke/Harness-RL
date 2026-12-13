@@ -9,18 +9,32 @@ from slime.ray.utils import add_default_ray_env_vars
 from slime_plugins.stackplanner.cli import (
     _checkpoint_next_rollout_id,
     _discover_policy_roles,
+    _harness_environment,
     _port_check,
     _read_mapping,
     _redacted_command,
     _search_r1_identity,
+    _worker_environment,
     build_parser,
     build_plan,
     execute,
     resolve_config,
 )
-from slime_plugins.stackplanner.config import TrainingMode
+from slime_plugins.stackplanner.config import TrainingConfig, TrainingMode
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_actor_request_cap_is_independent_of_rollout_admission():
+    config, forwarded, _ = resolve_config(
+        ["--run-id", "test", "--actor-request-concurrency", "2", "--sglang-server-concurrency", "8"]
+    )
+    assert config.as_dict()["actor_request_concurrency"] == 2
+    assert forwarded == ["--sglang-server-concurrency", "8"]
+    assert TrainingConfig().actor_request_concurrency == 0
+    for value in (-1, True, 2.5):
+        with pytest.raises(ValueError, match="actor_request_concurrency"):
+            TrainingConfig.from_mapping({"run_id": "test", "actor_request_concurrency": value})
 
 
 def test_ephemeral_adapter_port_is_valid_for_parallel_workers() -> None:
@@ -262,6 +276,8 @@ def test_launcher_uses_slime_native_stackplanner_hooks() -> None:
     assert plan.environment["SP_METRICS_JSONL"] == str(
         config.run_dir / "metrics/metrics.jsonl"
     )
+    assert plan.environment["SLIME_METRICS_JSONL"] == plan.environment["SP_METRICS_JSONL"]
+    assert plan.environment["SLIME_RUN_ID"] == plan.environment["SP_TRAINING_RUN_ID"] == config.run_id
     assert plan.environment["TENSORBOARD_DIR"] == str(
         config.run_dir / "metrics/tensorboard"
     )
@@ -334,23 +350,40 @@ def test_central_only_preflight_requires_independent_frozen_endpoint(
 
 
 def test_ray_actor_runtime_env_inherits_training_paths(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("PYTHONPATH", "/opt/Megatron-LM:/workspace/slime")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/cuda/lib")
     monkeypatch.setenv("LIBRARY_PATH", "/opt/cuda/lib:/opt/cuda/lib/stubs")
-    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", "/workspace/config.yaml")
-    monkeypatch.setenv("SP_TRAINING_RUN_ID", "run-1")
+    monkeypatch.setenv("SLIME_RAY_INHERITED_ENV_VARS", "EXTRA_HOOK_SETTING")
+    monkeypatch.setenv("EXTRA_HOOK_SETTING", "my-hook")
+    monkeypatch.setenv("SP_PRIVATE_TOKEN", "driver-only")
     monkeypatch.setenv("UNRELATED_SECRET", "must-not-propagate")
+    config = TrainingConfig.from_mapping({"run_id": "run-1", "output_root": str(tmp_path)})
+    launched = _harness_environment(config)
+    preflight = _worker_environment(launched)
+    for name, value in launched.items():
+        monkeypatch.setenv(name, value)
+    actor = add_default_ray_env_vars({"PYTHONPATH": "explicit"})
+    assert actor["PYTHONPATH"] == "explicit"
+    for inherited in (preflight, _worker_environment({}), actor):
+        assert inherited["LD_LIBRARY_PATH"] == "/opt/cuda/lib"
+        assert inherited["LIBRARY_PATH"] == "/opt/cuda/lib:/opt/cuda/lib/stubs"
+        assert inherited["DEER_FLOW_CONFIG_PATH"] == launched["DEER_FLOW_CONFIG_PATH"]
+        assert inherited["SP_TRAINING_RUN_ID"] == "run-1"
+        assert inherited["SP_TRAINING_RESOLVED_CONFIG"] == launched["SP_TRAINING_RESOLVED_CONFIG"]
+        assert inherited["EXTRA_HOOK_SETTING"] == "my-hook"
+        assert "SP_PRIVATE_TOKEN" not in inherited
+        assert "UNRELATED_SECRET" not in inherited
 
-    inherited = add_default_ray_env_vars({"PYTHONPATH": "explicit"})
+    # A nested worker has the same run identity without importing this plugin.
+    from slime.utils.local_metrics import append_local_metrics
 
-    assert inherited["PYTHONPATH"] == "explicit"
-    assert inherited["LD_LIBRARY_PATH"] == "/opt/cuda/lib"
-    assert inherited["LIBRARY_PATH"] == "/opt/cuda/lib:/opt/cuda/lib/stubs"
-    assert inherited["DEER_FLOW_CONFIG_PATH"] == "/workspace/config.yaml"
-    assert inherited["SP_TRAINING_RUN_ID"] == "run-1"
-    assert "UNRELATED_SECRET" not in inherited
+    monkeypatch.setattr("os.environ", actor)
+    assert add_default_ray_env_vars() == actor
+    append_local_metrics({"train/loss": 0.5}, "train/step")
+    record = json.loads(Path(launched["SP_METRICS_JSONL"]).read_text())
+    assert record["run_id"] == config.run_id
 
 
 def test_resume_checkpoint_replaces_base_actor_load(tmp_path: Path) -> None:
@@ -358,6 +391,9 @@ def test_resume_checkpoint_replaces_base_actor_load(tmp_path: Path) -> None:
     resume = tmp_path / "resumed-torch-dist"
     resume.mkdir()
     (resume / "latest_checkpointed_iteration.txt").write_text("19\n")
+    source_state = resume / "rollout/global_dataset_state_dict_19.pt"
+    source_state.parent.mkdir()
+    source_state.touch()
     raw.update(
         {
             "run_id": "resume-command",

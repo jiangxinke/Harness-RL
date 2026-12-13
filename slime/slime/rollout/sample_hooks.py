@@ -1,12 +1,25 @@
 from __future__ import annotations
 
 import inspect
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from slime.utils.misc import load_function
 from slime.utils.types import Sample
 
 _current_rollout_id: int | None = None
+_eval_rollout_id: ContextVar[int | None] = ContextVar("eval_rollout_id", default=None)
+
+
+@contextmanager
+def evaluation_rollout(rollout_id: int):
+    """Only the eval call and its async children inherit this ID."""
+    token = _eval_rollout_id.set(rollout_id)
+    try:
+        yield
+    finally:
+        _eval_rollout_id.reset(token)
 
 
 def set_current_rollout_id(rollout_id: int | None) -> None:
@@ -42,7 +55,8 @@ async def apply_rollout_sample_hooks(args, value, **kwargs):
     paths = getattr(args, "rollout_sample_hook_path", None) or []
     if not paths:
         return value
-    kwargs.setdefault("rollout_id", _current_rollout_id)
+    eval_id = _eval_rollout_id.get() if kwargs.get("evaluation") else None
+    kwargs.setdefault("rollout_id", _current_rollout_id if eval_id is None else eval_id)
     if isinstance(value, Sample):
         return await _apply_to_sample(args, value, paths, **kwargs)
     if isinstance(value, list):

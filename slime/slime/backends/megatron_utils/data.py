@@ -54,6 +54,17 @@ def get_batch(
 
     assert "tokens" in keys
     batch = data_iterator.get_next(keys)
+    if not batch["tokens"]:
+        # An empty schedule entry is only a synchronization slot. Materialize
+        # it here, after advantages, normalization and rollout accounting.
+        template = data_iterator.rollout_data
+        batch.update(
+            dp_padding=True,
+            tokens=[template["tokens"][0].new_zeros(2)],
+            loss_masks=[template["loss_masks"][0].new_zeros(1)],
+            total_lengths=[2],
+            response_lengths=[1],
+        )
 
     tokens = batch["tokens"]
     # use 0 as the pad token id should be fine?
@@ -279,6 +290,7 @@ def log_rollout_data(
         for key, val in rollout_data.items():
             if key in [
                 "tokens",
+                "partition",
                 "multimodal_train_inputs",
                 "loss_masks",
                 "sample_indices",
@@ -288,6 +300,7 @@ def log_rollout_data(
                 "rollout_top_p_token_offsets",
                 "rollout_routed_experts",
                 "global_batch_sizes",
+                "passrate_rewards",
                 "num_microbatches",
                 "micro_batch_indices",
                 "source_names",
@@ -346,6 +359,79 @@ def log_rollout_data(
             else:
                 raise ValueError(f"Unsupported type: {type(val)} for key: {key}")
 
+        if args.log_correct_samples:
+            def quantile(total_value, n_quantiles, data) -> dict:
+                import math
+
+                assert n_quantiles > 1, f"n_quantiles({n_quantiles}) must be greater than 1."
+
+                quantiles = [((i + 1) / n_quantiles) for i in range(n_quantiles)]
+                cut_points = [total_value * q for q in quantiles]
+                cut_points[-1] = total_value
+
+                count = [0] * n_quantiles
+                for d in data:
+                    for i, point in enumerate(cut_points):
+                        if d <= point:
+                            count[i] += 1
+                            break
+
+                total = sum(count) + 1e-9
+                percentile = [c / total for c in count]
+
+                percentile = {f"p{min(math.ceil(q*100),100)}": p for q, p in zip(quantiles, percentile, strict=True)}
+                return percentile
+
+            partition = rollout_data.get("partition", range(len(response_lengths)))
+            raw_rewards = [rollout_data["raw_reward"][i] for i in partition]
+            # Additional metrics for correct cases are calculated separately below.
+            correct_response_lengths = []
+            correct_total_lengths = []
+            correct_loss_masks = []
+            correct_entropy = []
+            log_probs = rollout_data.get("log_probs")
+            for i, raw_reward in enumerate(raw_rewards):
+                if raw_reward == 1:
+                    correct_response_lengths.append(response_lengths[i])
+                    correct_total_lengths.append(total_lengths[i])
+                    correct_loss_masks.append(loss_masks[i])
+                    if log_probs is not None:
+                        correct_entropy.append(-log_probs[i])
+            num_correct_responses = len(correct_total_lengths)
+            rollout_data["correct_response_lengths"] = correct_response_lengths
+            correct_response_length_percentile = quantile(
+                args.rollout_max_response_len, 4, rollout_data["correct_response_lengths"]
+            )
+            for p, val in correct_response_length_percentile.items():
+                rollout_data[f"correct_length/{p}"] = [val] * num_correct_responses
+            if len(correct_entropy) > 0:
+                # NOTE: per-sample-mean over the correct subset, not per-rollout.
+                # A rollout's siblings may not all be correct, and slicing
+                # ``rollout_mask_sums`` here would leave a denom that still
+                # includes incorrect siblings — meaningless for a "correct-only"
+                # entropy report. Per-sample-mean over the filtered subset is
+                # the cleanest semantic.
+                sum_of_sample_mean = get_sum_of_sample_mean(
+                    correct_total_lengths, correct_response_lengths, correct_loss_masks, sample_denoms=None
+                )
+                correct_entropy = sum_of_sample_mean(torch.cat(correct_entropy, dim=0))
+                entropy_sum = correct_entropy.item()
+            else:
+                entropy_sum = 0.0
+            # Reuse the existing weighted DP/CP reduction; do not add another
+            # collective. Every rank emits the same keys, even with no matches.
+            log_dict["correct_response_lengths"] = (sum(correct_response_lengths), num_correct_responses)
+            for p, val in correct_response_length_percentile.items():
+                log_dict[f"correct_length/{p}"] = (val * num_correct_responses, num_correct_responses)
+            entropy_count = num_correct_responses if log_probs is not None else 0
+            log_dict["correct_entropy"] = (entropy_sum * cp_size, entropy_count)
+            log_dict["correct_entropy_available"] = (entropy_count, num_correct_responses)
+            # This diagnostic is sampled negative recomputed log-probability.
+            # If recomputation was skipped, its zero-weight entry is unknown,
+            # not a measured zero or a substitute behavior-policy entropy.
+            if log_probs is not None:
+                rollout_data["correct_entropy"] = [entropy_sum / max(num_correct_responses, 1)] * num_correct_responses
+
         reduced_log_dict = gather_log_data("rollout", args, rollout_id, log_dict)
         if args.ci_test and reduced_log_dict is not None:
             # This is an initial actor/ref zero-KL check. R3 replays rollout
@@ -372,69 +458,6 @@ def log_rollout_data(
     if args.log_passrate:
         log_passrate(rollout_id, args, rollout_data)
 
-    if args.log_correct_samples:
-        if mpu.get_tensor_model_parallel_rank() == 0 and mpu.is_pipeline_last_stage():
-            cp_size = mpu.get_context_parallel_world_size()
-            log_dict = {}
-            response_lengths = rollout_data["response_lengths"]
-            loss_masks = rollout_data["loss_masks"]
-            total_lengths = rollout_data["total_lengths"]
-
-            def quantile(total_value, n_quantiles, data) -> dict:
-                import math
-
-                assert n_quantiles > 1, f"n_quantiles({n_quantiles}) must be greater than 1."
-
-                quantiles = [((i + 1) / n_quantiles) for i in range(n_quantiles)]
-                cut_points = [total_value * q for q in quantiles]
-                cut_points[-1] = total_value
-
-                count = [0] * n_quantiles
-                for d in data:
-                    for i, point in enumerate(cut_points):
-                        if d <= point:
-                            count[i] += 1
-                            break
-
-                total = sum(count) + 1e-9
-                percentile = [c / total for c in count]
-
-                percentile = {f"p{min(math.ceil(q*100),100)}": p for q, p in zip(quantiles, percentile, strict=True)}
-                return percentile
-
-            raw_rewards = rollout_data["raw_reward"]
-            # Additional metrics for correct cases are calculated separately below.
-            correct_response_lengths = []
-            correct_total_lengths = []
-            correct_loss_masks = []
-            correct_entropy = []
-            for i, raw_reward in enumerate(raw_rewards):
-                if raw_reward == 1:
-                    correct_response_lengths.append(response_lengths[i])
-                    correct_total_lengths.append(total_lengths[i])
-                    correct_loss_masks.append(loss_masks[i])
-                    correct_entropy.append(-rollout_data["log_probs"][i])
-            num_correct_responses = len(correct_total_lengths)
-            rollout_data["correct_response_lengths"] = correct_response_lengths
-            correct_response_length_percentile = quantile(
-                args.rollout_max_response_len, 4, rollout_data["correct_response_lengths"]
-            )
-            for p, val in correct_response_length_percentile.items():
-                rollout_data[f"correct_length/{p}"] = [val] * num_correct_responses
-            if len(correct_entropy) > 0:
-                # NOTE: per-sample-mean over the correct subset, not per-rollout.
-                # A rollout's siblings may not all be correct, and slicing
-                # ``rollout_mask_sums`` here would leave a denom that still
-                # includes incorrect siblings — meaningless for a "correct-only"
-                # entropy report. Per-sample-mean over the filtered subset is
-                # the cleanest semantic.
-                sum_of_sample_mean = get_sum_of_sample_mean(
-                    correct_total_lengths, correct_response_lengths, correct_loss_masks, sample_denoms=None
-                )
-                correct_entropy = sum_of_sample_mean(torch.cat(correct_entropy, dim=0))
-                rollout_data["correct_entropy"] = [correct_entropy.item()] * num_correct_responses
-            else:
-                rollout_data["correct_entropy"] = [0] * num_correct_responses
 
 
 def log_multi_turn_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -> None:
@@ -461,9 +484,7 @@ def log_multi_turn_data(rollout_id: int, args: Namespace, rollout_data: RolloutB
                     )
 
                     # Vectorized sum calculation using torch - stay on GPU
-                    wo_obs_response_lengths = torch.tensor(
-                        [v.sum().item() for v in val], dtype=torch.float32, device=device
-                    )
+                    wo_obs_response_lengths = torch.stack([v.sum() for v in val]).to(dtype=torch.float32)
                     log_dict["wo_obs_response_length/response_length_mean"] = wo_obs_response_lengths.mean().item()
                     log_dict["wo_obs_response_length/response_length_max"] = wo_obs_response_lengths.max().item()
                     log_dict["wo_obs_response_length/response_length_min"] = wo_obs_response_lengths.min().item()
@@ -478,10 +499,10 @@ def log_multi_turn_data(rollout_id: int, args: Namespace, rollout_data: RolloutB
 
 def log_passrate(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -> None:
     """
-    Compute pass@k metrics from `raw_reward` groups and log the results.
+    Compute global pass@k from the pre-DP episode reward projection.
 
-    `raw_reward` is reshaped to `[group_number, group_size]`, then pass@k is
-    estimated per problem and averaged.
+    Legacy custom payloads without the projection retain the strict ordinary
+    single-Sample raw-reward grouping contract.
     """
     if mpu.get_tensor_model_parallel_rank() == 0 and mpu.is_pipeline_last_stage():
         log_dict = {}
@@ -490,7 +511,7 @@ def log_passrate(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -
                 continue
 
             log_dict |= compute_pass_rate(
-                flat_rewards=val,
+                flat_rewards=rollout_data.get("passrate_rewards", val),
                 group_size=args.n_samples_per_prompt,
                 num_groups=args.rollout_batch_size,
             )
