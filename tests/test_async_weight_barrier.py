@@ -44,6 +44,35 @@ def remote(callback):
     return SimpleNamespace(remote=callback)
 
 
+@pytest.mark.parametrize("r3", [False, True])
+def test_replay_has_routes_before_training_with_rollout_logprobs(r3):
+    stages = []
+    env = {}
+
+    def step(*args):
+        stages.append(env["ROUTING_REPLAY_STAGE"])
+        raise StopIteration
+
+    actor = load_methods(
+        "slime/slime/backends/megatron_utils/actor.py", "MegatronTrainRayActor", {"train_actor"},
+        dict(RolloutBatch=dict, get_data_iterator=lambda _: [], timer=lambda _: nullcontext(),
+             inverse_timer=lambda _: nullcontext(), os=SimpleNamespace(environ=env),
+             compute_advantages_and_returns=lambda *_: None, log_rollout_data=lambda *_: None, train=step),
+    )()
+    actor.args = SimpleNamespace(use_rollout_routing_replay=r3, use_routing_replay=True,
+        compute_advantages_and_returns=True, keep_old_actor=False, use_rollout_logprobs=True,
+        get_mismatch_metrics=False, use_critic=False, kl_coef=0, loss_type="policy_loss")
+    actor.weights_backuper = SimpleNamespace(backup_tags=set())
+    actor._active_model_tag = "actor"
+    actor._switch_model = lambda _: None
+    actor.rollout_data_postprocess = actor.model = actor.optimizer = actor.opt_param_scheduler = None
+    actor.fill_routing_replay = lambda *_: stages.append("rollout")
+    actor.compute_log_prob = lambda *a, **kw: stages.append(env["ROUTING_REPLAY_STAGE"]) or {}
+    with pytest.raises(StopIteration):
+        actor.train_actor(0, {"num_microbatches": [1], "global_batch_sizes": [1]})
+    assert stages == ["rollout" if r3 else "record", "replay_backward"]
+
+
 class Worker:
     def __init__(self, events, paused=False, error=None):
         self.events = events

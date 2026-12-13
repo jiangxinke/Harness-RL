@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import math
 import time
 import uuid
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from aiohttp import web
 
 from slime.agent.parsing import parse_model_output
 from slime.agent.trajectory import TrajectoryManager, TurnRecord
+from slime.utils.types import Sample
 
 
 __all__ = ["TurnRecord"]
@@ -146,6 +148,7 @@ class BaseAdapter:
         *,
         tokenizer,
         sglang_url,
+        rollout_args: Any = None,
         tool_parser=None,
         reasoning_parser=None,
         max_turns_per_sid: int | None = None,
@@ -154,6 +157,12 @@ class BaseAdapter:
         turn_annotator: Callable[..., dict[str, list[Any]]] | None = None,
     ) -> None:
         self.tokenizer = tokenizer
+        self.rollout_args = rollout_args
+        if getattr(rollout_args, "use_rollout_routing_replay", False):
+            for name in ("num_layers", "moe_router_topk"):
+                value = getattr(rollout_args, name, None)
+                if type(value) is not int or value <= 0:
+                    raise ValueError(f"R3 requires positive {name}")
         self.sglang_url = sglang_url.rstrip("/") if isinstance(sglang_url, str) else sglang_url
         self.tool_parser = tool_parser
         self.reasoning_parser = reasoning_parser
@@ -490,7 +499,7 @@ async def call_sglang_generate(
     adapter: BaseAdapter,
     session_id: str | None = None,
 ) -> TurnRecord:
-    """POST one turn to sglang /generate and pack the reply into a TurnRecord.
+    """Generate one turn, continuing interrupted R3 requests only with partial rollout.
 
     Module-level (not a method) so tests can monkeypatch it.
     """
@@ -511,33 +520,67 @@ async def call_sglang_generate(
         sp["max_new_tokens"] = min(int(sp.get("max_new_tokens", remaining_context)), remaining_context)
 
     sglang_url = adapter.sglang_url
-    rid = uuid.uuid4().hex
+    rid = None
     headers = {"X-SMG-Routing-Key": session_id} if session_id and session_id != "default" else None
     timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
+    # R3 subset of THUDM/slime 2f4280e3. A continuation is part of this
+    # invocation, never a replay of the agent graph or its tool calls.
+    r3 = getattr(adapter.rollout_args, "use_rollout_routing_replay", False)
+    partial_rollout = r3 and getattr(adapter.rollout_args, "partial_rollout", False)
+    captured = Sample(tokens=list(prompt_ids))
+    max_new_tokens = int(sp["max_new_tokens"])
+    metadata = {}
+    finish = "length"
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as sess, sess.post(
-            f"{sglang_url}/generate",
-            json={
-                "rid": rid,
-                "input_ids": prompt_ids,
-                "sampling_params": sp,
-                "return_logprob": True,
-            },
-            headers=headers,
-        ) as r:
-            if r.status >= 400:
-                text = await r.text()
-                logger.warning(
-                    "[%s] sid=%s rid=%s sglang upstream %d: %.200s",
-                    adapter.log_prefix,
-                    session_id,
-                    rid,
-                    r.status,
-                    text,
-                )
-                raise RuntimeError(f"sglang upstream {r.status}: {text[:400]}")
-            data = await r.json(content_type=None)
-        turn = _turn_from_sglang_response(prompt_ids, data, rid=rid)
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            while captured.response_length < max_new_tokens:
+                rid = uuid.uuid4().hex
+                remaining = max_new_tokens - captured.response_length
+                payload = {
+                    "rid": rid,
+                    "input_ids": captured.tokens,
+                    "sampling_params": {**sp, "max_new_tokens": remaining},
+                    "return_logprob": True,
+                }
+                if r3:
+                    payload["return_routed_experts"] = True
+                    if captured.response_length:
+                        start = len(captured.rollout_routed_experts)
+                        if start != len(captured.tokens) - 1:
+                            raise ValueError("R3 continuation must preserve every historical routing row")
+                        payload["routed_experts_start_len"] = start
+                async with sess.post(f"{sglang_url}/generate", json=payload, headers=headers) as r:
+                    if r.status >= 400:
+                        text = await r.text()
+                        logger.warning("[%s] sid=%s rid=%s sglang upstream %d: %.200s",
+                                       adapter.log_prefix, session_id, rid, r.status, text)
+                        raise RuntimeError(f"sglang upstream {r.status}: {text[:400]}")
+                    data = await r.json(content_type=None)
+                turn = _turn_from_sglang_response(captured.tokens, data, rid=rid, allow_abort=partial_rollout)
+                if not r3:
+                    return turn
+                if len(turn.output_ids) > remaining:
+                    raise ValueError("SGLang output exceeds the remaining turn budget")
+                meta = data["meta_info"]
+                start = payload.get("routed_experts_start_len", 0)
+                if meta.setdefault("routed_experts_start_len", start) != start:
+                    raise ValueError("SGLang routed_experts_start_len differs from the request")
+                finish = turn.finish_reason
+                if turn.output_ids:
+                    if meta.get("routed_experts") is None:
+                        raise ValueError("SGLang must return routed_experts for R3")
+                    captured.append_response_tokens(
+                        adapter.rollout_args, tokens=turn.output_ids, log_probs=turn.output_log_probs, meta_info=meta
+                    )
+                    for key, values in turn.output_token_metadata.items():
+                        metadata.setdefault(key, []).extend(values)
+                if finish != "abort":
+                    break
+                if captured.response_length >= max_new_tokens:
+                    finish = "length"
+                    break
+                if not turn.output_ids:
+                    await asyncio.sleep(0.1)
     except (asyncio.CancelledError, aiohttp.ClientError, asyncio.TimeoutError) as e:
         # free the sglang slot eagerly on client cancel/timeout, else the
         # orphaned generation keeps occupying KV until its own length cap
@@ -549,10 +592,21 @@ async def call_sglang_generate(
             pass
         raise
 
-    return turn
+    routes = captured.rollout_routed_experts
+    return TurnRecord(
+        prompt_ids=list(prompt_ids),
+        output_ids=captured.tokens[len(prompt_ids):],
+        finish_reason=finish,
+        output_log_probs=captured.rollout_log_probs or [],
+        output_token_metadata=metadata,
+        replay={"rollout_routed_experts": routes} if routes is not None else None,
+        weight_versions=captured.weight_versions,
+    )
 
 
-def _turn_from_sglang_response(prompt_ids: list[int], data: Any, *, rid: str | None = None) -> TurnRecord:
+def _turn_from_sglang_response(
+    prompt_ids: list[int], data: Any, *, rid: str | None = None, allow_abort: bool = False
+) -> TurnRecord:
     """Validate one ``/generate`` response before it enters a trajectory.
 
     The adapter requests exact rollout log probabilities.  Treat a missing or
@@ -574,7 +628,7 @@ def _turn_from_sglang_response(prompt_ids: list[int], data: Any, *, rid: str | N
         if not isinstance(pair, (list, tuple)) or len(pair) < 2:
             raise RuntimeError(f"sglang output_token_logprobs[{position}] must contain logprob and token id")
         logprob, token_id = pair[0], pair[1]
-        if isinstance(token_id, bool) or not isinstance(token_id, int):
+        if isinstance(token_id, bool) or not isinstance(token_id, int) or token_id < 0:
             raise RuntimeError(f"sglang output_token_logprobs[{position}] has invalid token id {token_id!r}")
         try:
             output_log_probs.append(float(logprob))
@@ -584,11 +638,18 @@ def _turn_from_sglang_response(prompt_ids: list[int], data: Any, *, rid: str | N
             ) from exc
         output_ids.append(token_id)
 
+    for count_key in ("completion_tokens", "output_token_logprobs_length"):
+        if count_key in meta and int(meta[count_key]) != len(output_ids):
+            raise ValueError(f"SGLang {count_key} does not match the captured output token count")
+    if data.get("output_ids") is not None and data["output_ids"] != output_ids:
+        raise ValueError("SGLang output_ids do not match the token IDs paired with logprobs")
+    if not all(math.isfinite(lp) for lp in output_log_probs):
+        raise ValueError("SGLang returned non-finite logprobs")
     finish_reason = meta.get("finish_reason")
     if not isinstance(finish_reason, dict):
         raise RuntimeError("sglang meta_info.finish_reason must be an object")
     finish = finish_reason.get("type")
-    if finish not in ("stop", "length"):
+    if finish not in ("stop", "length") and not (allow_abort and finish == "abort"):
         raise RuntimeError(f"sglang response has incomplete or unsupported finish_reason {finish!r}")
     response_rid = meta.get("id")
     if response_rid is not None:

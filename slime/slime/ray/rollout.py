@@ -839,7 +839,23 @@ class RolloutManager:
             train_data["rollout_top_p_token_ids"] = [sample.rollout_top_p_token_ids for sample in samples]
             train_data["rollout_top_p_token_offsets"] = [sample.rollout_top_p_token_offsets for sample in samples]
 
-        if samples[0].rollout_routed_experts is not None:
+        if getattr(self.args, "use_rollout_routing_replay", False):
+            template = next((s.rollout_routed_experts for s in samples if s.rollout_routed_experts is not None), None)
+            if template is None:
+                raise ValueError("R3 batch is missing routed_experts")
+            routes = []
+            for sample in samples:
+                experts = sample.rollout_routed_experts
+                if experts is None:
+                    if not sample.remove_sample:
+                        raise ValueError(f"R3 sample {sample.index} is missing routed_experts")
+                    # Removed infrastructure failures are masked padding, not model calls.
+                    experts = torch.arange(template.shape[-1], dtype=template.dtype).expand(
+                        len(sample.tokens) - 1, *template.shape[1:]
+                    ).contiguous()
+                routes.append(experts)
+            train_data["rollout_routed_experts"] = routes
+        elif samples[0].rollout_routed_experts is not None:
             train_data["rollout_routed_experts"] = [sample.rollout_routed_experts for sample in samples]
 
         if any(sample.train_metadata is not None for sample in samples):

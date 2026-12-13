@@ -144,10 +144,22 @@ settings. Use a new run ID. B and C retain their existing CAPO contracts.
 ```bash
 python train_stackplanner.py --config configs/experiment_a_central.yaml \
   --experiment D --mode shared-all-agents --run-id d-baseline \
-  --dry-run
+  --partial-rollout --dry-run
 ```
 
 Registered policy roles share the actor; non-policy helpers stay frozen.
+With `--partial-rollout`, started SP episodes finish before the batch drains.
+Completed segments are reused and queued siblings start once in the next batch.
+This may wait for a slow episode; it does not resume a cancelled tool session.
+For continuous scheduling on separate GPUs see [the scheduler guide](docs/generic_training.md#batch-prefetch-and-the-continuous-scheduler).
+
+Only for a configured MoE model: use `--use-routing-replay` (R2, records
+routes during a training forward) **or** `--use-rollout-routing-replay`
+(R3, requires full SGLang expert IDs for each request). R3 uses a separate
+sample per model call with the original rollout ID; repeated prompt tokens
+are context only. Budget for additional prompt processing. Neither replay
+flag is needed for a dense model. A dry run does not verify GPU routing.
+
 The templates use relative repository paths and start in dry-run mode. Edit the
 model paths and hardware topology, inspect the resolved command, then set
 `dry_run` to `false`.

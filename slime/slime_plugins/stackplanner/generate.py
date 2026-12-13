@@ -298,12 +298,15 @@ class _WorkerAdapterService:
     app_handle: Any
 
 
-_SERVICES: dict[tuple[str, int], _WorkerAdapterService] = {}
+_SERVICES: dict[tuple, _WorkerAdapterService] = {}
 _SERVICES_LOCK = threading.Lock()
 
 
 def _adapter_service(args: Any, config: TrainingConfig) -> _WorkerAdapterService:
-    key = (str(args.sglang_router_ip), int(args.sglang_router_port))
+    replay_key = None
+    if getattr(args, "use_rollout_routing_replay", False):
+        replay_key = (args.num_layers, args.moe_router_topk, getattr(args, "partial_rollout", False))
+    key = (str(args.sglang_router_ip), int(args.sglang_router_port), replay_key)
     with _SERVICES_LOCK:
         existing = _SERVICES.get(key)
         if existing is not None:
@@ -320,6 +323,7 @@ def _adapter_service(args: Any, config: TrainingConfig) -> _WorkerAdapterService
         adapter = OpenAIAdapter(
             tokenizer=tokenizer,
             sglang_url=f"http://{args.sglang_router_ip}:{args.sglang_router_port}",
+            rollout_args=args,
             tool_parser=getattr(args, "sglang_tool_call_parser", None) or None,
             reasoning_parser=getattr(args, "sglang_reasoning_parser", None) or None,
             turn_annotator=turn_annotator,
@@ -550,3 +554,7 @@ async def generate(
     finally:
         if search_failure_token is not None:
             SEARCH_R1_FAILURES.reset(search_failure_token)
+
+
+# Stateful tools must finish once; an interrupted graph cannot replay a token prefix.
+generate.abort_mode = "drain"

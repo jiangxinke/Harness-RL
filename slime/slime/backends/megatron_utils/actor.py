@@ -445,6 +445,8 @@ class MegatronTrainRayActor(TrainRayActor):
 
         if self.args.use_rollout_routing_replay:
             self.fill_routing_replay(data_iterator, num_microbatches, rollout_data)
+        elif self.args.use_routing_replay and not self.args.compute_advantages_and_returns:
+            raise ValueError("R2 needs the policy forward pass; enable compute_advantages_and_returns")
 
         with inverse_timer("train_wait"), timer("train"):
             if self.args.compute_advantages_and_returns:
@@ -486,9 +488,13 @@ class MegatronTrainRayActor(TrainRayActor):
                     and (not self.args.use_routing_replay or self.args.use_rollout_routing_replay)
                     and self.args.advantage_estimator != "gspo"
                 )
-                if (
-                    not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics
-                ) and not can_reuse_log_probs_in_loss:
+                # R2 must record routes even when the loss uses rollout logprobs.
+                # R3 already has the served routes.
+                record_routes = self.args.use_routing_replay and not self.args.use_rollout_routing_replay
+                if record_routes or (
+                    (not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics)
+                    and not can_reuse_log_probs_in_loss
+                ):
                     if self.args.use_routing_replay:
                         if self.args.use_rollout_routing_replay:
                             os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"

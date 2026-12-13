@@ -320,6 +320,9 @@ async def generate_and_rm(
     # generate
     async with state.semaphore:
         if state.aborted:
+            if args.partial_rollout and getattr(generate_func, "abort_mode", None) == "drain":
+                # No request was submitted; this root can still start normally.
+                return sample
             sample.status = Sample.Status.ABORTED
             return sample
 
@@ -332,6 +335,8 @@ async def generate_and_rm(
 
             if getattr(generate_func, "abort_mode", None) == "request":
                 sample = await _run_request_abortable_generate(state, sample, generate_call)
+            elif args.partial_rollout and getattr(generate_func, "abort_mode", None) == "drain":
+                sample = await generate_call
             else:
                 sample = await _run_server_abort_generate(state, generate_call)
 
@@ -460,6 +465,19 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
             ]
             if not unfinished:
                 raise RuntimeError("Abort drain returned samples without a supported terminal or resumable status.")
+            if all(
+                _is_finished(root)
+                or (
+                    isinstance(root, Sample)
+                    and root.status == Sample.Status.PENDING
+                    and not root.response_length
+                    and not getattr(root, "_generation_started", False)
+                )
+                for root in group
+            ):
+                aborted_samples.append(group)
+                count += len(leaves)
+                continue
             if any(isinstance(sample, list) for sample in group):
                 raise RuntimeError("Segmented interrupted output requires a live episode; cannot buffer a tool replay.")
             for sample in unfinished:

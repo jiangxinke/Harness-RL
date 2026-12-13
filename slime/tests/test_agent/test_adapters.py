@@ -14,11 +14,15 @@ removed symbols and a dropped ``/v1/responses`` endpoint).
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -28,7 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 from tests.test_agent._fakes import FakeSGLangServer, FakeTokenizer  # noqa: E402
 
 from slime.agent.adapters import anthropic, openai  # noqa: E402
-from slime.agent.adapters.common import _turn_from_sglang_response  # noqa: E402
+from slime.agent.adapters.common import Session, _turn_from_sglang_response, call_sglang_generate  # noqa: E402
 from slime.agent.parsing import parse_model_output, parse_xml_tool_uses  # noqa: E402
 from slime.utils.types import Sample  # noqa: E402
 
@@ -288,6 +292,121 @@ def test_openai_chat_completions_nonstream_records_token_segments():
         assert len(samples) == 1 and samples[0].tokens[-1] == 201 and samples[0].loss_mask[-1] == 1
 
     asyncio.run(run_case())
+
+
+def test_r3_collects_routes_for_the_exact_prompt_and_generated_tokens():
+    class ExpertServer(FakeSGLangServer):
+        async def _handle(self, request):
+            payload = await request.json()
+            assert payload["return_routed_experts"] is True
+            routes = [[0, 1]] * len(payload["input_ids"]) + [[1, 0]]
+            return web.json_response({"meta_info": {
+                "output_token_logprobs": [[-0.1, 201], [-0.2, 202]],
+                "finish_reason": {"type": "stop"},
+                "routed_experts": routes,
+            }})
+
+    async def run_case():
+        async with ExpertServer([]) as server:
+            adapter = openai.OpenAIAdapter(
+                tokenizer=FakeTokenizer(outputs={(201, 202): "hello"}),
+                sglang_url=server.url,
+                rollout_args=SimpleNamespace(use_rollout_routing_replay=True, num_layers=1, moe_router_topk=2),
+            )
+            adapter.open_session("r3")
+            async with TestClient(TestServer(adapter.app)) as client:
+                response = await client.post(
+                    "/v1/chat/completions", headers={"Authorization": "Bearer r3"},
+                    json={"model": "m", "messages": [{"role": "user", "content": "hi?"}]},
+                )
+                assert response.status == 200
+                await response.read()
+            [sample] = await _drain(adapter, "r3")
+            assert sample.rollout_routed_experts.shape == (len(sample.tokens) - 1, 1, 2)
+            assert sample.rollout_routed_experts[-1].tolist() == [[1, 0]]
+            assert sample.loss_mask == [1, 1]
+
+    asyncio.run(run_case())
+
+
+def _r3_capture(*, partial=True, budget=3, bad_chunk=None, override=None, encoded=False):
+    """R3 cases from THUDM/slime tests/test_agent/test_sampler_replay.py (#2474)."""
+    async def run():
+        requests = []
+
+        async def reply(request):
+            payload = await request.json()
+            index = len(requests)
+            requests.append(payload)
+            assert request.headers["X-SMG-Routing-Key"] == "kept-sandbox"
+            assert payload["return_routed_experts"]
+            assert payload["input_ids"] == [51, 52, 53] + [101] * (index == 2)
+            assert payload["sampling_params"]["max_new_tokens"] == budget - (index == 2)
+            assert payload.get("routed_experts_start_len", 0) == (3 if index == 2 else 0)
+            tokens = [] if index == 0 and partial else [100 + index]
+            meta = {
+                "finish_reason": {"type": "stop" if index == 2 else "abort"},
+                "completion_tokens": len(tokens),
+                "output_token_logprobs": [[-0.2, t] for t in tokens],
+                "weight_version": str(index),
+            }
+            if tokens:
+                routes = np.full(4 if index == 2 else 12, index, dtype="<i4")
+                meta["routed_experts"] = base64.b64encode(routes.tobytes()).decode() if encoded else routes.tolist()
+            if index == bad_chunk:
+                del meta["routed_experts"]
+                meta.update(override)
+            return web.json_response({"output_ids": tokens, "meta_info": meta})
+
+        app = web.Application()
+        app.router.add_post("/generate", reply)
+        async with TestServer(app) as server:
+            adapter = openai.OpenAIAdapter(
+                tokenizer=FakeTokenizer(), sglang_url=str(server.make_url("")),
+                rollout_args=SimpleNamespace(
+                    use_rollout_routing_replay=True, num_layers=2, moe_router_topk=2, partial_rollout=partial,
+                ),
+            )
+            turn = await asyncio.wait_for(call_sglang_generate(
+                [51, 52, 53], Session(sampling_defaults={"max_new_tokens": budget}), {},
+                adapter=adapter, session_id="kept-sandbox",
+            ), 5)
+            return turn, requests, adapter.manager
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_r3_continues_same_generation_with_exact_routes_and_policy_versions(encoded):
+    if encoded:
+        pytest.importorskip("pybase64")
+    turn, requests, manager = _r3_capture(encoded=encoded)
+    assert len(requests) == len({r["rid"] for r in requests}) == 3
+    assert turn.output_ids == [101, 102] and turn.finish_reason == "stop"
+    assert turn.output_log_probs == [-0.2, -0.2]
+    assert turn.weight_versions == ["1", "2"]
+    manager.record_turn("s", turn=turn, prompt_messages=[{"role": "user", "content": "fix"}],
+                        response_message={"role": "assistant", "content": "fixed"})
+    [sample] = manager.get_trajectory("s", base_sample=Sample(index=4, group_index=2), reward=1)
+    assert sample.rollout_routed_experts.tolist() == [[[1, 1], [1, 1]]] * 3 + [[[2, 2], [2, 2]]]
+    assert sample.train_metadata["generation_call_id"] == [r["rid"] for r in requests[1:]]
+    assert sample.weight_versions == ["1", "2"]
+    assert sample.loss_mask == [1, 1] and sample.rollout_id == 4 and sample.reward == 1
+
+
+@pytest.mark.parametrize("chunk,metadata", [
+    (1, {}), (1, {"routed_experts": [0]}), (1, {"routed_experts_start_len": 1, "routed_experts": [0] * 8}),
+    (2, {}), (2, {"routed_experts": None}), (2, {"routed_experts_start_len": 0, "routed_experts": [0] * 16}),
+])
+def test_r3_rejects_incomplete_routes(chunk, metadata):
+    with pytest.raises(ValueError, match="routed_experts"):
+        _r3_capture(bad_chunk=chunk, override=metadata)
+
+
+def test_r3_continuation_respects_opt_in_and_remaining_budget():
+    with pytest.raises(RuntimeError, match="abort"):
+        _r3_capture(partial=False)
+    turn, requests, _ = _r3_capture(budget=1)
+    assert len(requests) == 2 and turn.finish_reason == "length" and turn.output_ids == [101]
 
 
 def test_openai_length_finish_exports_truncated_sample_status():

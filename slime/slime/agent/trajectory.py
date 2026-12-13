@@ -41,6 +41,8 @@ class TurnRecord:
     output_token_metadata: dict[str, list[Any]] = dataclasses.field(default_factory=dict)
     ill_formed: bool = False
     weight_versions: list[str | int] = dataclasses.field(default_factory=list)
+    # THUDM/slime 2f4280e3: sampler snapshots are separate from per-output annotations.
+    replay: dict[str, Any] | None = None
 
     def validate_finish(self) -> None:
         if self.finish_reason not in ("stop", "length", "tool_calls"):
@@ -175,6 +177,7 @@ class _SampleBuilder:
         self.token_metadata: dict[str, list[Any]] = {}
         self.last_response_start_idx: int | None = None
         self.leading_prompt_len: int = 0
+        self.replay: dict[str, Any] | None = None
 
     def classify_token_drift(self, turn: TurnRecord) -> DriftKind:
         """Decide how this builder should absorb ``turn``'s prompt.
@@ -187,6 +190,15 @@ class _SampleBuilder:
         early to absorb). With no drift the turn is handled the CLEAN way -- a
         plain prefix extension.
         """
+        # R3 includes prompt routes, which can differ even for identical token
+        # prefixes. Routing snapshots must remain separate model invocations.
+        held_replay, new_replay = self.replay or {}, turn.replay or {}
+        if (
+            "rollout_routed_experts" in held_replay
+            or "rollout_routed_experts" in new_replay
+            or held_replay.keys() != new_replay.keys()
+        ):
+            return DriftKind.FORK
         realign_at = _common_prefix_len(self.tokens, turn.prompt_ids)
         drift = len(self.tokens) - realign_at
 
@@ -225,6 +237,7 @@ class _SampleBuilder:
 
         if is_first_turn:
             self.leading_prompt_len = len(turn.prompt_ids)
+            self.replay = turn.replay
 
     def _align_to_prompt(self, prompt_ids: list[int]) -> None:
         """Heal REALIGN drift by overwriting the most-recent response span with
@@ -292,7 +305,7 @@ class _SampleBuilder:
                 weight_versions.append(version)
                 seen_calls.add(call_id)
         md = dict(extra_metadata or {})
-        return Sample(
+        sample = Sample(
             index=base_sample.index,
             group_index=base_sample.group_index,
             rollout_id=base_sample.rollout_id if base_sample.rollout_id is not None else base_sample.index,
@@ -308,6 +321,9 @@ class _SampleBuilder:
             train_metadata=train_metadata or None,
             weight_versions=weight_versions,
         )
+        if self.replay is not None and "rollout_routed_experts" in self.replay:
+            sample.rollout_routed_experts = self.replay["rollout_routed_experts"][: max(0, len(tokens) - 1)]
+        return sample
 
 
 # ===========================================================================
@@ -472,6 +488,7 @@ class TrajectoryManager:
         if (
             rewritten_node.children
             or rewritten_node.turn is None
+            or "rollout_routed_experts" in (rewritten_node.turn.replay or {})
             or len(rewritten_node.turn.output_ids) >= self._fork_threshold
         ):
             return node, depth

@@ -592,6 +592,38 @@ def test_zero_token_aborted_group_reuses_prompt_ids_and_scores_once(context, cus
     assert not server_aborts
 
 
+def test_partial_drain_keeps_completed_segments_and_unstarted_sibling(context):
+    args, state, functions, rewards, server_aborts = context
+    calls = []
+    started = asyncio.Event()
+
+    async def tools(args, sample, sampling_params):
+        calls.append(sample.index)
+        started.set()
+        if sample.index == 0:
+            while not state.aborted:
+                await asyncio.sleep(0)
+        return [Sample(index=sample.index, response="done", reward=1.0, status=Sample.Status.COMPLETED)]
+
+    tools.abort_mode = "drain"
+    functions["tools"] = tools
+    args.custom_generate_function_path = "tools"
+
+    async def exercise():
+        state.semaphore = asyncio.Semaphore(1)
+        state.submit_generate_tasks([[Sample(index=0), Sample(index=1)]])
+        await started.wait()
+        [group] = await asyncio.wait_for(rollout.abort(args, 9), 2)
+        assert calls == [0] and group[1].status == Sample.Status.PENDING
+        state.reset()
+        result = await rollout.generate_and_rm_group(args, group, {})
+        assert [branch[0].index for branch in result] == [0, 1]
+
+    asyncio.run(exercise())
+    assert calls == [0, 1]
+    assert not server_aborts and not rewards
+
+
 def test_waiting_generation_is_aborted_without_starting_or_replaying_tools(context):
     args, state, functions, rewards, server_aborts = context
     calls = []

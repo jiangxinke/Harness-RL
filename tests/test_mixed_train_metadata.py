@@ -116,6 +116,19 @@ def test_conversion_preserves_mixed_metadata_order_and_unknown_entries(manager, 
     assert converted["loss_masks"] == [[1, 1]] * len(samples)
 
 
+def test_r3_missing_first_sample_cannot_discard_other_routes(manager):
+    manager.args.use_rollout_routing_replay = True
+    samples = [sample(i, None) for i in range(2)]
+    samples[1].rollout_routed_experts = torch.ones((8, 1, 2), dtype=torch.int32)
+    with pytest.raises(ValueError, match="routed_experts"):
+        manager._convert_samples_to_train_data(samples)
+    samples[0].remove_sample = True
+    data = manager._convert_samples_to_train_data(samples)
+    assert data["loss_masks"][0] == [0, 0]
+    assert data["rollout_routed_experts"][0].shape == (4, 1, 2)
+    assert data["rollout_routed_experts"][1] is samples[1].rollout_routed_experts
+
+
 def test_all_unknown_metadata_retains_omitted_field_behavior(manager):
     converted = manager._convert_samples_to_train_data([sample(index, None) for index in range(4)])
     assert "metadata" not in converted
