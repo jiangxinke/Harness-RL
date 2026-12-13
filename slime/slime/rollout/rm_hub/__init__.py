@@ -6,6 +6,7 @@ import aiohttp
 
 logger = logging.getLogger(__name__)
 
+from slime.utils.async_utils import gather_or_cancel
 from slime.utils.misc import load_function
 from slime.utils.types import Sample
 
@@ -101,10 +102,10 @@ async def batched_async_rm(
     samples: list[Sample],
     **kwargs,
 ) -> list[int | float]:
+    if not samples:
+        return []
     if args.custom_rm_path is not None:
         # Ensure the custom reward function is implemented in batch mode
         rm_function = load_function(args.custom_rm_path)
         return await rm_function(args, samples, **kwargs)
-    tasks = [async_rm(args, sample, **kwargs) for sample in samples]
-    rewards = await asyncio.gather(*tasks)
-    return rewards
+    return await gather_or_cancel(async_rm(args, sample, **kwargs) for sample in samples)

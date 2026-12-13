@@ -1,0 +1,4 @@
+# Optional: only the canonical/fused Megatron actor needs Bridge.
+# Use a copy of the pinned training environment and review the resolver plan first.
+megatron-bridge==0.3.1
+safetensors

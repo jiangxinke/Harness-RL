@@ -62,6 +62,21 @@ else:
         assert enabled["sp_source_prefetch_context_tokens"] == 73728
         assert enabled["sp_source_prefetch_response_tokens"] == 16384
 
+    @pytest.mark.parametrize("invalid", [True, 0, 2048, 8192.5])
+    def test_rejects_frozen_window_without_response_headroom(invalid):
+        from slime_plugins.stackplanner.config import Experiment
+        with pytest.raises(ValueError, match="frozen_max_context_tokens"):
+            TrainingConfig(experiment=Experiment.BENCHMARK, max_response_tokens=2048,
+                           frozen_max_context_tokens=invalid).validate()
+
+    def test_prefetch_plans_public_line_boundaries_without_copying_source():
+        config = TrainingConfig(prefetch_public_sources=True)
+        public = SimpleNamespace(name="document.txt", text="abc\r\n\r\nde\nfg\nhi\n")
+        budgets = training.native_execution_budgets(config, public_files=[public], max_read_chars=5)
+        assert budgets["sp_source_prefetch_page_ends"] == {"document.txt": [2, 4]}
+        assert "abc" not in str(budgets)
+        assert training.native_execution_budgets(config, public_files=[public])["sp_source_prefetch_page_ends"] == {}
+
     def test_public_prefetch_rejects_missing_tokenizer():
         with pytest.raises(ValueError, match="actual model tokenizer"):
             TrainingConfig.from_mapping({"run_id": "probe", "prefetch_public_sources": True})
@@ -91,7 +106,8 @@ else:
             self.dropped.append(sid)
 
     @pytest.mark.parametrize("mode", list(TrainingMode))
-    def test_native_alias_factory_routing_and_cleanup(mode):
+    @pytest.mark.parametrize("frozen,cap", [(None, None), (18000, 16000), (6000, None)])
+    def test_native_alias_factory_routing_and_cleanup(mode, frozen, cap):
         from deerflow.config.app_config import AppConfig
         from deerflow.models.factory import create_chat_model
 
@@ -104,7 +120,7 @@ else:
 
             return build
 
-        config = TrainingConfig(mode=mode)
+        config = TrainingConfig(mode=mode, frozen_max_context_tokens=frozen, prefetch_public_sources=True)
         factory = EpisodeModelFactory(
             config=config,
             episode_id="episode",
@@ -120,6 +136,7 @@ else:
                 "models": [
                     {
                         "name": "base",
+                        "context_window": cap,
                         "model": "qwen",
                         "use": "langchain_openai:ChatOpenAI",
                     }
@@ -129,6 +146,13 @@ else:
         with training.model_aliases(
             app, factory, {"coder": "sp-coder"}, thread_id="thread", run_id="run"
         ) as routed:
+            assert app.memory.enabled
+            assert not routed.memory.enabled and not routed.memory.injection_enabled
+            specialist = min(frozen or 8192, cap or 8192) if cap else frozen or 8192
+            coder_window = 8192 if mode is TrainingMode.SHARED_ALL_AGENTS else specialist
+            assert [m.context_window for m in routed.models] == [8192, coder_window, specialist]
+            budgets = training.native_execution_budgets(config, app=routed)
+            assert budgets["sp_source_prefetch_context_tokens"] == coder_window
             assert routed.summarization.model_name != routed.models[0].name
             assert routed.subagents.max_turns == config.subagent_max_turns
             assert routed.subagents.timeout_seconds == config.subagent_timeout_seconds
@@ -173,6 +197,17 @@ else:
         asyncio.run(factory.abort())
         assert len(adapter.dropped) == len(adapter.opened)
 
+    def test_episode_memory_never_schedules_background_provider_work():
+        from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
+        from deerflow.config.app_config import AppConfig
+
+        app = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+        isolated = training._episode_app(app)
+        middleware = MemoryMiddleware(memory_config=isolated.memory)
+        # A disabled middleware must return before using the runtime or queue.
+        assert middleware.after_agent({"messages": [HumanMessage(content="one task")]}, None) is None
+        assert app.memory.enabled and app.memory is not isolated.memory
+
     def test_worker_gate_serializes_and_cancellation_releases():
         async def run():
             seen = []
@@ -192,6 +227,55 @@ else:
                 with pytest.raises(asyncio.CancelledError):
                     await waiter
             await asyncio.wait_for(episode(4), 1)
+
+        asyncio.run(run())
+
+    def test_isolated_episode_requires_dynamic_adapter_port():
+        from slime_plugins.stackplanner.config import Experiment
+
+        with pytest.raises(ValueError, match="ephemeral"):
+            TrainingConfig(run_id="fixture", experiment=Experiment.BENCHMARK, isolate_benchmark_episodes=True, adapter_port=1).validate()
+
+    @pytest.mark.parametrize("cancel", [False, True])
+    def test_isolation_forwards_only_runtime_inputs_and_owns_live_call(monkeypatch, cancel):
+        from concurrent.futures import Future
+
+        submitted = []
+        future = Future()
+        sample = SimpleNamespace(index=3)
+        args = SimpleNamespace(
+            hf_checkpoint="actor", sglang_router_ip="router", unrelated=object(),
+            use_rollout_routing_replay=True, num_layers=3, moe_router_topk=2, partial_rollout=True,
+        )
+        assert training.generate.abort_mode == "drain"
+
+        def submit(worker_args, received, evaluation):
+            assert received is sample and evaluation
+            assert worker_args.hf_checkpoint == "actor" and worker_args.sglang_router_ip == "router"
+            assert not hasattr(worker_args, "unrelated")
+            assert worker_args.use_rollout_routing_replay and worker_args.partial_rollout
+            assert (worker_args.num_layers, worker_args.moe_router_topk) == (3, 2)
+            submitted.append(received.index)
+            return SimpleNamespace(future=lambda: future)
+
+        monkeypatch.setattr(training, "_isolated_worker", lambda: SimpleNamespace(remote=submit))
+        monkeypatch.setattr(training, "_load_training_config", lambda: TrainingConfig(isolate_benchmark_episodes=True))
+
+        async def run():
+            request = asyncio.create_task(training.generate(args, sample, {}, evaluation=True))
+            await asyncio.sleep(0)
+            if cancel:
+                for _ in range(2):
+                    request.cancel()
+                    await asyncio.sleep(0)
+                    assert not request.done() and not future.cancelled()
+                future.set_exception(RuntimeError("worker stopped"))
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            else:
+                future.set_result([sample])
+                assert await request == [sample]
+            assert submitted == [3]
 
         asyncio.run(run())
 
@@ -364,6 +448,7 @@ else:
             row = prepare_training_rows([task], bundle=bundle)[0]
             reward_config = {"bundle": str(bundle)}
         monkeypatch.setenv("DCC_BUNDLE", "previous-bundle")
+        monkeypatch.setenv("SP_TRAINING_TOOL_OBSERVATION_DIR", str(tmp_path / "tool-observations"))
         sample = Sample(
             index=1, prompt=row["prompt"], label=row["label"], metadata=row["metadata"]
         )
@@ -446,6 +531,14 @@ else:
 
                     assert "PRIVATE-GOLD" not in str(inputs)
                     assert "PRIVATE-ID" not in str(inputs)
+                    yield "custom", {
+                        "type": "task_running", "task_id": "task", "occurred_at": "2025-01-01T00:00:00Z",
+                        "message": {"type": "ai", "tool_calls": [{"name": "read_file", "id": "call"}]},
+                    }
+                    yield "custom", {
+                        "type": "task_running", "task_id": "task", "occurred_at": "2025-01-01T00:00:02Z",
+                        "message": {"type": "tool", "name": "read_file", "tool_call_id": "call"},
+                    }
                     assert inputs["uploaded_files"]
                     if dataset != "clause":
                         assert os.environ["DCC_BUNDLE"] == str(bundle.resolve())
@@ -540,6 +633,8 @@ else:
             samples = asyncio.run(
                 training.generate(args, sample, {})
             )
+            observation, = (tmp_path / "tool-observations").glob("*.json")
+            assert json.loads(observation.read_text())["observed_tool_seconds"] == 2
             assert samples[0].reward == (
                 0.75 if ending in {"completed", "native_text"} else 0
             )

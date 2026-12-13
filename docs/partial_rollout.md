@@ -26,9 +26,29 @@ a batch boundary; `--partial-rollout` recycles those samples through its buffer.
 `sglang_streaming_rollout.generate_streaming` captures token prefixes of a
 single SGLang request. It does not provide arbitrary Harness episode resumption.
 
+After dynamic filtering, the standard scheduler refills only the missing
+prompt groups when the configured custom generator has no resumption mode
+and the sampling size equals the target. This avoids starting surplus tool
+calls just to cancel them at the batch boundary. Larger explicit sampling
+sizes, native generation and resumable generators keep fixed-size refills.
+For mixed per-sample overrides, admission follows the configured default.
+The scheduler keeps a group with queued prompts and completed siblings even
+when partial rollout is off. It can prove that a queued prompt never reached
+the generator. Completed siblings keep their rewards and will not run again.
+An interrupted generator still needs an explicit resumption contract, even
+if a tool has run without producing any response tokens.
+
 Resumed standard requests subtract the captured response length from their
 original token budget without changing the caller's sampling configuration.
-Exhausted requests truncate without another model call. Data-source checkpoints
+Exhausted requests truncate without another model call. Native standard and
+streaming requests can resume a **text** prefix using its exact token IDs.
+For images, the server processes placeholders from the original text. A native
+request with a retained multimodal response and remaining budget fails before
+sending another request, since reprocessing the original prompt would omit the
+generated prefix. Use uninterrupted generation or a custom generator with a
+verified multimodal continuation protocol.
+
+Data-source checkpoints
 now preserve the existing buffered Sample trees alongside their dataset cursor,
 including IDs, prefixes, masks, logprobs, policy versions and tool metadata.
 The upstream consumer snapshot interface pauses and drains registered background
@@ -43,18 +63,58 @@ training batches require an additional checkpoint boundary in `train_async.py`.
 
 The group pool uses `max(1, sample_concurrency // n_samples_per_prompt)`, multiplied
 by `--fully-async-group-prefetch-factor` (default `1`), following pinned upstream.
-The existing per-sample semaphore remains the request limit. Active plus queued
+The per-sample semaphore still bounds live episodes. Active plus queued
 groups share one bounded pool. Increasing the prefetch factor is explicit and may
 increase policy lag and retained memory; choose it using real measurements.
 
+For tool-using agents, an episode can spend most of its time waiting for
+a tool. The StackPlanner adapter reuses connections and can cap concurrent
+actor generations independently. Set `--actor-request-concurrency` below
+the number of live episodes to let another episode use a free slot while a
+tool runs. Zero leaves this cap disabled. This limit is per adapter process.
+With isolated workers, also account for the engine's own running-request
+limit. Cancellation of a queued request does not issue an upstream abort.
+
+For expensive agent tools, `--fully-async-max-ahead-groups` caps how many
+extra prompt groups the worker can start beyond the current batch request.
+The default leaves the pool free to fill up to the end of training. At zero,
+the async driver can still request its next batch during optimization, and
+the worker waits for that request before starting new tools. This reduces
+speculative work at weight publication but puts the slowest group on each
+batch's critical path. A small positive limit lets shorter groups overtake
+live ones. Ready groups, including restored results, already count toward
+the window. No group is discarded at a weight change. Compare total step
+time, prefetch wait, weight drain and policy lag together when tuning.
+
+The continuous consumer runs `--dynamic-sampling-filter-path` once per
+dequeued group in FIFO order. It preserves segmented outputs, so filters
+must accept the generator's group shape. A rejected group frees capacity
+within the current training horizon and prefetch window, after accounting
+for restored groups. With `keep_when_insufficient`, optional rejections can
+use only the surplus ready at the first poll with results. A strict filter
+must eventually accept a group to fill the batch, as in standard rollout.
+
+The consumer calls `--rollout-sample-filter-path` once on the sorted accepted
+batch. Both hooks run outside the worker thread. A filter exception stops
+admission and propagates to the caller while live episodes drain.
+`--rollout-all-samples-process-path` requires the standard scheduler because
+the continuous worker owns the live data source.
+
 Complete nested Harness outputs use their leaf Sample identities for ordering.
 Incomplete nested outputs fail with a resume-contract error rather than restarting
-a closed sandbox and replaying tools. Flat native requests retain their prefix;
+a closed sandbox and replaying tools. Flat native text requests retain their prefix;
 custom generators returning interrupted flat Samples must explicitly declare
 `resume_mode = "token_prefix"` or `"turn_boundary"` and honor that contract.
 `abort_mode = "request"` alone only declares cancellation, not resumability.
-The preferred path for a stateful Harness remains keeping its live episode in
-flight while shorter complete groups reach training.
+The continuous worker keeps resumable flat groups active until completion,
+including during weight drains. With off-policy prefix masking enabled, only
+tokens present on admission are masked. Retrying a live request preserves
+this policy's model-token masks and the zeros for tool observations.
+The worker backs off only the stalled group and fails
+after three consecutive retries without token or sample progress. Generators
+that advance tool state without emitting tokens should keep their episode
+live until a response is available. A failed sample must be explicitly
+removed or handled by its generator before it can enter a training batch.
 
 Do not enable token-prefix or episode replay for a custom Harness unless its
 resume contract preserves state and side effects. Continuous-worker weight

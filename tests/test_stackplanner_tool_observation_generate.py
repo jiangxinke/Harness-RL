@@ -99,7 +99,8 @@ def test_generate_opt_in_preserves_exact_final_state_reward_and_budget(monkeypat
     assert probes["astream"] == int(enabled) and probes["ainvoke"] == int(not enabled)
     kwargs = probes["stream_kwargs" if enabled else "invoke_kwargs"]
     assert kwargs["config"]["recursion_limit"] == 100
-    assert set(kwargs["context"]) == {"episode_id", "thread_id", "run_id"}
+    assert set(kwargs["context"]) == {"episode_id", "thread_id", "run_id", "__run_abort_event"}
+    assert kwargs["context"]["__run_abort_event"].is_set()
     if enabled:
         assert kwargs["stream_mode"] == ["values", "custom"]
         assert probes["closed"]
@@ -139,10 +140,50 @@ def test_stream_failure_cancel_and_timeout_keep_cleanup_and_partial_observation(
 
     asyncio.run(scenario())
     assert probes["closed"] and probes["ainvoke"] == 0 and probes["astream"] == 1
+    assert probes["stream_kwargs"]["context"]["__run_abort_event"].is_set()
     assert set(harness.adapter.dropped) == set(harness.adapter.opened)
     reward.assert_not_called()
     snapshot = read_observation(tmp_path)
     assert snapshot["counts"]["pending"] == 1 and snapshot["counts"]["success"] == 0
+
+
+def test_cancel_signals_only_the_current_episode_worker(monkeypatch):
+    monkeypatch.delenv(ENV, raising=False)
+
+    async def scenario():
+        workers = {}
+        ready = asyncio.Event()
+        shared = {}
+
+        async def invoke(name, *, context, config):
+            stop = context["__run_abort_event"]
+            workers[name] = stop
+            if len(workers) == 2:
+                ready.set()
+            await asyncio.to_thread(stop.wait, 5)
+
+        graph = SimpleNamespace(ainvoke=invoke)
+        tasks = [
+            asyncio.create_task(
+                generate_module._invoke_episode(graph, name, invoke_config={}, context=shared, episode_id=name)
+            )
+            for name in ("first", "second")
+        ]
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=2)
+            tasks[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[0]
+            assert workers["first"].is_set()
+            assert not workers["second"].is_set()
+            assert shared == {}
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert workers["second"].is_set()
+
+    asyncio.run(scenario())
 
 
 def test_external_cancellation_closes_same_stream_and_aborts_existing_sessions(monkeypatch, tmp_path):
@@ -224,9 +265,11 @@ def test_real_langgraph_values_and_custom_stream_reaches_optional_observer(monke
 
 def test_observation_env_is_selected_by_existing_native_worker_helper(monkeypatch, tmp_path):
     from slime.ray.utils import add_default_ray_env_vars
+    from slime_plugins.stackplanner.cli import _harness_environment
 
     monkeypatch.setenv(ENV, str(tmp_path))
-    assert add_default_ray_env_vars()[ENV] == str(tmp_path)
+    settings = _harness_environment(TrainingConfig.from_mapping({"run_id": "observer"}))
+    assert add_default_ray_env_vars(settings)[ENV] == str(tmp_path)
 
 
 def test_cancel_with_failed_snapshot_write_preserves_cancellation_and_factory_cleanup(monkeypatch, tmp_path):

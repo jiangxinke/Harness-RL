@@ -15,10 +15,9 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from dcc_harness.evaluation.offline import EvaluationContext
 
+from dcc_harness.data import InputFile, PublicTask, Task
 from deerflow.config.app_config import AppConfig
 from deerflow.config.tool_config import ToolConfig
-
-from dcc_harness.data import InputFile, PublicTask, Task
 
 from .benchmarks import _prepare_cuad_task, _prepare_widesearch_task
 
@@ -80,22 +79,49 @@ def _cuad_inputs(task: PublicTask, thread_id: str) -> dict[str, Any]:
     return stage_files(task, thread_id, document_name="contract.txt")
 
 
-def build_inputs(
-    plugin: BenchmarkPlugin, public: PublicTask, thread_id: str
-) -> dict[str, Any]:
-    """Do not permit a plugin input builder to override native execution state."""
+def verify_public_source_files(public: PublicTask, thread_id: str) -> None:
+    """Check original UTF-8 bytes at the actual native user/thread upload paths.
+
+    This is a boundary check, not a proof that no transient writes occurred.
+    Never restore a changed source or score an answer produced from it.
+    """
+    from dcc_harness.evaluation.benchmarks import DeliveryError
     from deerflow.config.paths import get_paths
     from deerflow.runtime.user_context import get_effective_user_id
+
+    root = get_paths().sandbox_uploads_dir(thread_id, user_id=get_effective_user_id())
+    for item in public.files:
+        path = root / item.name
+        try:
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != item.text.encode("utf-8"):
+                raise DeliveryError("source_integrity_error", "Original public source is missing, replaced, or changed")
+        except OSError as exc:
+            raise DeliveryError("source_integrity_error", "Original public source cannot be verified") from exc
+
+
+def build_inputs(
+    plugin: BenchmarkPlugin,
+    public: PublicTask,
+    thread_id: str,
+    *,
+    public_file_auditor: str | None = None,
+) -> dict[str, Any]:
+    """Do not permit a plugin input builder to override native execution state."""
     from langchain_core.messages import HumanMessage
 
     from dcc_harness.preprocessing.output_contracts import public_output_contract
+    from deerflow.config.paths import get_paths
+    from deerflow.runtime.user_context import get_effective_user_id
 
+    contract = public_output_contract(public, public_file_auditor=public_file_auditor)
     prompt = plugin.prepare_task(public)
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("plugin must return nonempty public instructions")
     prepared = plugin.prepare_inputs(public, thread_id)
     if not isinstance(prepared, dict) or set(prepared) - {"uploaded_files"}:
         raise ValueError("plugin input builder may only return uploaded_files")
+    if public_file_auditor is not None:
+        verify_public_source_files(public, thread_id)
     root = (
         get_paths()
         .sandbox_uploads_dir(thread_id, user_id=get_effective_user_id())
@@ -139,7 +165,7 @@ def build_inputs(
             "authoritative": True,
             "immutable": True,
             "original_issue": prompt,
-            **public_output_contract(public),
+            **contract,
         },
     }
 
@@ -260,6 +286,8 @@ def configure_dataset_app(app: AppConfig, plugin: BenchmarkPlugin) -> AppConfig:
     storage across dataset configs would retain the previous skill root.
     """
     payload = app.model_dump(mode="python")
+    # Dataset episodes must neither consume nor persist a user's prior history.
+    payload["memory"].update(enabled=False, injection_enabled=False)
     names: set[str] = set()
     for tool in [*app.tools, *plugin.tools]:
         if tool.name in names:

@@ -9,9 +9,9 @@ activation. The existing generate hook optionally invokes it; model routing and
 
 Enable only for a new run by setting `SP_TRAINING_TOOL_OBSERVATION_DIR` to its
 private observation directory. An absent or empty value preserves the existing
-`graph.ainvoke` path and writes no observations. The existing native Ray
-environment helper inherits `SP_` variables, so no additional service or tracing
-configuration is needed.
+`graph.ainvoke` path and writes no observations. The StackPlanner launcher includes this
+variable in its Ray worker environment. For a direct native launch, include
+its name in `SLIME_RAY_INHERITED_ENV_VARS` as well.
 
 ```bash
 export SP_TRAINING_TOOL_OBSERVATION_DIR="${TOOL_OBSERVATION_DIR:?Set a private output directory}"
@@ -26,21 +26,37 @@ discards call IDs and status information needed for pairing. The native JSONL
 RunEventStore and tracing backends are separate interfaces; enabling them does
 not connect this helper to the training entry.
 
-This opt-in is connected to `slime_plugins.stackplanner.generate.generate`.
-The separate `benchmark_training.generate` route keeps its existing native
-stream and structural traces; enabling this variable does not add tool snapshots
-to that benchmark route.
+Both StackPlanner and native benchmark rollouts use the same observer.
+The benchmark hook reads its existing event stream once, including on
+cancellation. It does not run tools again.
 
-Each snapshot contains only episode/task/call SHA-256 hashes, allowed tool names,
-accepted native status, structured exit code and counts. Requests and results
-pair by task ID plus tool-call ID, with domain separation by episode. The helper
-retains hashed IDs, allowed names and status/exit-code sets internally; it never
-retains raw messages, IDs, arguments, commands, descriptions, outputs, errors,
-timestamps or arbitrary metadata. Input events are not modified. Snapshot
-dictionaries are detached from internal state.
+For native benchmark training, `--isolate-benchmark-episodes` allows Ray to
+run separate CPU tasks concurrently on the manager node. Keep the adapter port
+at zero and reserve spare CPU slots for these tasks. Limit outstanding work
+with the rollout concurrency setting. Workers load their own runtime and
+tokenizer, increasing cold start time and host memory. Each process retains
+the native session lock. Failed tasks are never automatically resubmitted.
+Cancellation waits for submitted episodes to drain under their episode budgets.
 
-The default tool-name allowlist is `bash`, `read_file`, `write_file` and
-`str_replace`; callers may supply a trusted `allowed_tools` collection. Unknown
+With local metrics enabled, compare `perf/episode_total_time` and
+`perf/episode_execution_time` for the same `phase/sample_index`. Their
+difference includes waiting, scheduling, worker setup and result transfer.
+
+Each snapshot keeps hashed identities, approved tool names, native status,
+structured exit codes, counts and elapsed seconds. Calls pair by task ID and
+tool-call ID within an episode. The observer discards raw IDs, arguments,
+command output, error text and arbitrary metadata. No timestamps are written.
+
+`observed_seconds` spans the first native request and result events. It
+includes queueing and scheduling between those events. Buffered events use
+their source times. Missing, reversed or conflicting pairs have no duration.
+`observed_tool_seconds` measures the union of valid intervals, counting
+overlapping tools once. An episode without a measured pair reports null.
+This interval can overlap model execution and cannot be added to model time.
+
+The default tool allowlist includes `bash`, `read_file`, `write_file`,
+`str_replace`, `ls`, `glob`, `grep`, `web_search`, `web_fetch` and
+`ragflow_retrieve`. Callers can supply a trusted `allowed_tools` collection. Unknown
 names are not copied. Replayed chunks with the same call identity do not increase
 distinct-call counts. IDs must uniquely identify a call within one task; missing
 IDs are not synthesized or matched by position/name. An unmatched result cannot

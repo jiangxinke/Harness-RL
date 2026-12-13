@@ -128,6 +128,10 @@ make format             # Format code with ruff
 make migrate-rev MSG="..."  # Autogenerate a new alembic revision (see Schema Migrations section)
 ```
 
+`make test` includes both the backend and its enclosing project root on
+`PYTHONPATH` so DCC backend regressions can import the sibling `dcc_harness`
+dataset adapters directly from source.
+
 The `detect-blocking-io` target parses `app/`, `packages/harness/deerflow/`,
 and `scripts/` with AST. By default it reports only blocking IO candidates that
 are inside async code, reachable from async code in the same file, or reachable
@@ -519,6 +523,11 @@ SP researcher continuation merging must retain full successful-pass artifact bod
 - `str_replace` - Substring replacement (single or all occurrences); same-path serialization is scoped to `(sandbox.id, path)` so isolated sandboxes do not contend on identical virtual paths inside one process; subject to the read-before-write gate when `read_before_write.enabled` (see Middleware Chain)
 
 ### Subagent System (`packages/harness/deerflow/subagents/`)
+
+The task tool uses the executor's existing `step_observer` to record monotonic
+capture times separately from parent-poll delivery timestamps. The additive
+`message_observed_at` event field measures capture spans, including scheduling;
+it does not measure exact tool execution time. Keep actual timing records private.
 
 **Built-in Agents**: `general-purpose` (all tools except `task`) and `bash` (command specialist)
 **Execution**: Dual thread pool - `_scheduler_pool` (3 workers) + `_execution_pool` (3 workers)
@@ -1172,6 +1181,8 @@ returns to one `input_ids` sequence: Transformers 5 may return a
 `BatchEncoding`, whose length counts fields. Accept flat or singleton-batched
 IDs and reject multiple sequences rather than undercounting. The optional
 `SP_TEST_QWEN_TOKENIZER` regression uses an existing local tokenizer offline.
+The backend dev group includes Transformers for the real `BatchEncoding`
+container regression; no PyTorch extra or model download is needed for it.
 Keep tokenizer paths outside serialized graph/model state. Native externalization preserves
 raw results, and only actual visible full reads can establish source coverage.
 An innermost model wrapper marks host pairs visible only after their complete
@@ -1206,6 +1217,44 @@ designated auditor has recovery budget, bind only `sp_delegate` and direct it
 to that auditor's allowed read/RAG tools and public Skills. Keep duplicate-role
 policy checkpoints and bounded recovery intact; do not broaden another role's
 permissions or infer coverage from the model's completion claims.
+
+An opt-in host-bound computational file audit designates Coder/data_processing
+only for an authoritative, immutable benchmark inline contract with a supported
+public output schema, nonempty files and no RAG document IDs. The shared
+`is_computational_file_audit` predicate gates control binding, host task-kind
+canonicalization before Coder inference, and actual final payload validation.
+Ignore conflicting model-authored software/verification flags for this bound
+data audit. Researcher tool prohibitions, native Coder execution verification,
+full model-visible source coverage, bounded recovery and public-schema gates
+remain in force. RL hosts separately verify original uploaded bytes before and
+after execution. Test `tests/test_sp_computational_audit.py` alongside source,
+schema, action-system, runtime-context and public-format recovery suites.
+The host-designated Coder prompt explicitly requires a successful native bash
+calculation/parsing/verification before the raw final value. Prefetched source
+reads or grep alone do not meet the existing execution guard. Carry this
+precondition in both Central's audit request and the subagent's public-schema
+delivery instruction; schema-valid final text remains partial without actual
+execution evidence. Do not execute a command on the host's behalf, relax the
+guard, or echo a preselected answer to manufacture completion. Default auditors
+and unbound metadata do not receive this computational-profile instruction.
+Both computational prompts also recommend concise direct commands, one per bash
+call, and quoted heredocs with actual decoded line breaks for multiline Python.
+Read originals directly rather than embedding them through shell substitutions.
+Prefer the Python standard library rather than assuming optional packages exist
+in the native bash interpreter's environment.
+Keep this as public execution guidance; do not rewrite generated commands or
+relax masked-status, tool-result, source or final-payload checks. Normalizer
+regressions cover a successful quoted heredoc and a rejected masked pipeline,
+including tool messages marked successful whose bodies report an actual failure.
+
+The absolute-path scanner must start at the beginning of a slash run rather
+than its second slash: `.//link:definitionArc` is relative XPath syntax, while
+`//etc/passwd` is still scanned as a leading absolute path. Do not blanket-mask
+XPath arguments, Python bodies or awk programs. `test_sandbox_xpath_paths.py`
+covers real native bash/ElementTree execution with unchanged original bytes,
+leading multi-slash host paths, mixed XPath/host access, executable awk,
+traversal and file URLs; retain the broader sandbox security suite as well.
+
 Pass prior `sp_source_access` to prefetch through the host-only executor field,
 never model/task metadata. Validate run isolation, use the same source coverage
 checks to skip completed sources, and resume exact missing file ranges and old
@@ -1762,3 +1811,40 @@ current proof or unavailable context budgets. Fresh-process real native builder
 tests in `test_sp_clause_delivery_prompt.py` cover both read-policy flags in
 sync/async HTTP, a complete four-line original with its actual beyond-EOF result,
 and unchanged model-owned complete/partial/blocked outputs.
+
+
+Native SP `DR2SPExecutorProvider` step events include `message_observed_at`
+from the same-process monotonic capture clock. Preserve the original message
+payload, indices and UTC chronology. Test producer events in
+`tests/test_sp_delegate_timing.py` without importing the training framework.
+
+Disabled-memory cleanup must also run at the model-call boundary: resuming a
+checkpoint at `model` skips `before_agent`. Reuse `_without_disabled_memory`
+for both request messages and a copied request state. Publish persisted removals
+through a separate `ExtendedModelResponse` command, after native history repair,
+and repeat pure cleanup in sync/async `after_agent` for terminal error fallbacks.
+Do not mutate caller state, model responses, structured output or other commands.
+Unfinished graphs keep their checkpoint; every subsequent model attempt filters
+it again. Regression tests use real checkpoint resume and denied transports.
+
+
+Static detector tooling resolves the nearest complete backend workspace
+(`backend/pyproject.toml`, `backend/packages/harness/pyproject.toml`, and
+`backend/app`) before falling back to a Git root. Keep Git diff paths and
+merge-base contents relative to that workspace, including when nested in a
+larger repository. Regression tests assert that the supported workspace's
+default scan directories exist and cover standalone Git, nested Git, worktree files and
+source archives without invoking external services.
+
+
+### Declared local prompt counting
+
+Keep summarization's default estimator unless the selected main model explicitly
+opts into `local_prompt_token_counting` and supplies
+`local_prompt_token_counter()`. Reuse the counter for trigger and retention; do
+not infer tokenizers from actor checkpoints or reuse an unverified wire format.
+DCC's optional frozen-role declaration must remain local-only, text/Qwen3 scoped
+and disabled by default. Final proxy checks include tools, reply reserve and
+repair-prompt variants. Unsupported or oversized declared requests abort without
+retry or tool replay, and real task cancellation takes priority over a local
+budget marker. Keep tokenizer paths and live service evidence outside Git.

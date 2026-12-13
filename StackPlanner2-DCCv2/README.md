@@ -399,6 +399,9 @@ FinAuditing 可选择[原生文件检索模式](docs/DCC_FINAUDITING_FILES.md)�
 由 SP 文件工具检索，复用官方评测器。原 RAGFlow 配置和知识库保留，两种访问方式独立使用。
 RAGFlow 检索按原生运行时的用户和线程读取已准备的题目范围；后台线程缺少用户 ContextVar 时仍使用运行时身份。
 
+DCC 数据校验在每次调用中只读取一次重复引用的相同资产路径，并逐项比较所有声明的 SHA-256。
+后续调用会重新读取资产，继续检测文件篡改；共享规则和文档可以减少重复读取。
+
 NBA 与 FinAuditing 实验中的[SP harness 共性问题](docs/DCC_SP_HARNESS_FINDINGS.md)汇总了已做处理、
 仍需 SP 主线解决的问题，以及数据集自身的限制。
 
@@ -669,6 +672,22 @@ acceptance checks remain unchanged.
 When required public sources remain unread, Central's next tool binding directs
 the read to the contract-designated auditor with its ordinary scoped tools;
 unrelated perception/coder retries do not consume the audit before it begins.
+
+Host callers can explicitly select `public_file_auditor="coder"` in
+`build_inputs` for recognized inline, file-only DCC formats. This binds native
+Coder data processing, including computation, while preserving the original
+public inputs and final output schema. Other formats, RAG and CLAUSE reject the
+override. The default preserves the original designated role. RL train/eval
+workers check original source bytes before and after execution and keep source
+edits as failures. Actual source observation, successful computation, native
+completion and final payload validation remain required. Boundary byte checks
+do not establish the absence of transient writes. No accuracy improvement has
+yet been measured for this optional workflow.
+This profile explains the mandatory execution step explicitly to Central and
+Coder: complete a relevant native bash calculation/parsing/verification before
+the raw public final answer. Reading prefetched sources alone does not meet the
+execution requirement. A schema-valid answer without execution remains partial.
+
 RAG document enumeration puts a transport-only pagination header before the
 original chunks: actual total/returned chunk counts, page count, next page, and
 end/out-of-range facts. Empty pages beyond that range do not imply missing

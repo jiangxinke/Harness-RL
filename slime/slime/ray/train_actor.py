@@ -1,5 +1,4 @@
 import abc
-import logging
 import os
 import random
 from datetime import timedelta
@@ -10,11 +9,10 @@ import torch.distributed as dist
 
 import slime.utils.eval_config
 from slime.ray.ray_actor import RayActor
+from slime.ray.utils import set_current_gpu_numa_affinity
 from slime.utils.distributed_utils import init_gloo_group
 from slime.utils.logging_utils import configure_logger
 from slime.utils.memory_utils import clear_memory, print_memory
-
-logger = logging.getLogger(__name__)
 
 
 def get_local_gpu_id():
@@ -42,9 +40,6 @@ class TrainRayActor(RayActor):
         os.environ["MASTER_PORT"] = str(self.master_port)
         os.environ["WORLD_SIZE"] = str(self._world_size)
         os.environ["RANK"] = str(self._rank)
-        # TODO: currently this doesn't work as ray has already set torch.cuda.device_count().
-        # os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        # os.environ["LOCAL_RANK"] = str(ray.get_gpu_ids()[0])
         os.environ["LOCAL_RANK"] = str(get_local_gpu_id())
 
     def init(self, args, role, with_ref=False, with_opd_teacher=False):
@@ -69,27 +64,7 @@ class TrainRayActor(RayActor):
         args.rank = dist.get_rank()
         args.world_size = dist.get_world_size()
 
-        try:
-            if torch.version.hip is not None:
-                logger.info("Detected ROCm/HIP environment, skipping NUMA affinity setup")
-                # will find the coresponding API to implement ROCm version as below
-            else:
-                import pynvml
-
-                pynvml.nvmlInit()
-
-                local_rank = int(os.environ["RANK"]) % args.num_gpus_per_node
-
-                handle = pynvml.nvmlDeviceGetHandleByIndex(local_rank)
-                pynvml.nvmlDeviceSetCpuAffinity(handle)
-
-                logger.info(f"Set NUMA affinity for GPU {local_rank}")
-                pynvml.nvmlShutdown()
-
-        except ImportError:
-            logger.info("Warning: pynvml not available, skipping NUMA affinity setup")
-        except Exception as e:
-            logger.info(f"Warning: Failed to set NUMA affinity: {e}")
+        set_current_gpu_numa_affinity()
 
     def clear_memory(self):
         if self.args.debug_rollout_only:

@@ -76,35 +76,38 @@ mpu = NS(get_virtual_pipeline_model_parallel_world_size=lambda: 1,
 dist = NS(get_rank=lambda: 0, barrier=noop)
 
 
-def _run_case(source, transport, with_ref, with_teacher, offload, tmp_path):
+def _run_case(source, transport, with_ref, with_teacher, offload, tmp_path, *,
+              keep_old_actor=False, interval=1, backuper_type=Backuper, reloaded_actor=11.0):
     export_values = []
+    load_calls = []
     # A one-element CPU model parameter, with independent synthetic actor/ref/teacher values.
     args = NS(debug_rollout_only=False, debug_train_only=False, distributed_timeout_minutes=1,
         num_gpus_per_node=1, hf_checkpoint='synthetic-only', offload_train=offload,
-        keep_old_actor=False, vocab_size=None, model_name='synthetic', update_weight_mode='full',
+        keep_old_actor=keep_old_actor, vocab_size=None, model_name='synthetic', update_weight_mode='full',
         update_weight_transport=transport, colocate=False, rollout_data_postprocess_path=None,
-        use_critic=False, use_fault_tolerance=False, update_weights_interval=1,
+        use_critic=False, use_fault_tolerance=False, update_weights_interval=interval,
         ref_load='synthetic-reference', opd_teacher_load='synthetic-teacher', load='synthetic-actor',
         no_load_optim=False, no_load_rng=False, finetune=False, ref_ckpt_step=None,
         opd_teacher_ckpt_step=None, ckpt_step=None, custom_update_weight_post_write_path=None,
         update_weight_disk_dir=str(tmp_path / 'synthetic-disk'), update_weight_buffer_size=4096)
     live = torch.tensor([11.0], device='cpu')
     def load_checkpoint(model, *a, **kw):
+        load_calls.append(args.load)
         model[0].fill_({'synthetic-reference': 22.0, 'synthetic-teacher': 33.0,
-                       'synthetic-actor': 11.0}[args.load])
+                       'synthetic-actor': reloaded_actor}[args.load])
         return None, None
     def save_hf_model_to_path(args, version_dir, model, **kw):
         export_values.extend(float(t.item()) for t in model)
     def named_params_and_buffers(args, model, **kw):
         return iter([('test.weight', model[0])])
-    ns = dict(Parent=Parent, os=os, timedelta=timedelta, init=noop,
+    ns = dict(measure_phase=lambda *a, **kw: nullcontext(), Parent=Parent, os=os, timedelta=timedelta, init=noop,
         monkey_patch_torch_dist=noop, register_default_process_group=noop,
         is_megatron_main_rank=lambda: False, init_tracking=noop,
         TrainProfiler=lambda _: NS(on_init_end=noop), dist=dist, get_gloo_group=lambda: None,
         AutoConfig=NS(from_pretrained=lambda *a, **kw: NS(vocab_size=64)),
         AutoTokenizer=NS(from_pretrained=lambda *a, **kw: NS(vocab_size=64)),
         initialize_model_and_optimizer=lambda *a: ([live], None, None, -1),
-        mpu=mpu, TensorBackuper=Backuper, named_params_and_buffers=named_params_and_buffers,
+        mpu=mpu, TensorBackuper=backuper_type, named_params_and_buffers=named_params_and_buffers,
         clear_memory=noop, load_checkpoint=load_checkpoint, nullcontext=nullcontext,
         torch_memory_saver=NS(disable=nullcontext), print_memory=noop,
         reload_process_groups=noop, destroy_process_groups=noop,
@@ -129,6 +132,10 @@ def _run_case(source, transport, with_ref, with_teacher, offload, tmp_path):
     actor = Actor()
     actor.init(args, 'actor', with_ref, with_teacher)
     init_active_tag = actor._active_model_tag
+    initial_weights = {tag: actor.weights_backuper.get(tag)['test.weight'].item()
+                       for tag in actor.weights_backuper.backup_tags}
+    storage = {tag: actor.weights_backuper.get(tag)['test.weight'].data_ptr()
+               for tag in actor.weights_backuper.backup_tags}
     # Execute the actual actor sync method with only the Ray manager boundary stubbed.
     manager_result = (['synthetic-engine'], None, 0, [1], [0], [{}])
     actor.rollout_manager = NS(get_updatable_engines_and_lock=NS(remote=lambda: manager_result))
@@ -138,7 +145,10 @@ def _run_case(source, transport, with_ref, with_teacher, offload, tmp_path):
     assert args.load == 'synthetic-actor'  # checkpoint-loader argument restoration remains intact.
     return dict(transport=transport, with_ref=with_ref, with_teacher=with_teacher,
                 offload=offload, init_active_tag=init_active_tag,
-                exported=export_values, passed=(export_values == [11.0]))
+                exported=export_values, passed=(export_values == [11.0]),
+                initial_weights=initial_weights, storage=storage, load_calls=load_calls,
+                published_weights={tag: actor.weights_backuper.get(tag)['test.weight'].item()
+                                   for tag in actor.weights_backuper.backup_tags})
 
 
 
@@ -152,3 +162,45 @@ def test_initial_weight_sync_exports_actor(transport, with_ref, with_teacher, of
     )
     assert result["exported"] == [11.0], result
     assert result["init_active_tag"] == "actor", result
+
+
+@pytest.mark.parametrize("with_ref,with_teacher", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("interval", [1, 2])
+@pytest.mark.parametrize("reloaded_actor", [11.0, 44.0])
+def test_old_actor_starts_from_the_loaded_actor_snapshot(
+    tmp_path, with_ref, with_teacher, interval, reloaded_actor
+):
+    import importlib.util
+
+    path = ROOT / "slime/slime/utils/tensor_backper.py"
+    spec = importlib.util.spec_from_file_location("initial_weight_real_backuper", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class CPUStorage:
+        cuda = NS(synchronize=noop)
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+        @staticmethod
+        def empty_like(value, **kwargs):
+            kwargs.pop("pin_memory", None)
+            return torch.empty_like(value, **kwargs)
+
+    # Keep production backup/restore/copy and real CPU storage; replace only
+    # pinned allocation and CUDA synchronization at the device boundary.
+    module.torch = CPUStorage()
+    result = _run_case(
+        (ROOT / ACTOR_REL).read_text(), "nccl", with_ref, with_teacher, False, tmp_path,
+        keep_old_actor=True, interval=interval, backuper_type=module.TensorBackuper,
+        reloaded_actor=reloaded_actor,
+    )
+    assert result["initial_weights"]["actor"] == result["initial_weights"]["old_actor"] == 11.0
+    assert result["published_weights"]["old_actor"] == 11.0
+    assert result["load_calls"] == (["synthetic-reference"] if with_ref else []) + (["synthetic-teacher"] if with_teacher else [])
+    if interval == 1:
+        assert result["initial_weights"]["rollout_actor"] == 11.0
+        assert result["published_weights"]["rollout_actor"] == 11.0
+    assert len(set(result["storage"].values())) == len(result["storage"])
+    assert result["exported"] == [11.0]

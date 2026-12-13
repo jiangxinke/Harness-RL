@@ -79,6 +79,7 @@ def changed_python_lines(base: str, repo_root: Path = REPO_ROOT) -> dict[str, se
         "diff",
         "--unified=0",
         "--no-color",
+        "--relative",
         f"{base}...HEAD",
         "--",
         *SCAN_ROOTS,
@@ -117,7 +118,7 @@ def base_python_contents(base: str, paths: Sequence[str], repo_root: Path = REPO
     contents: dict[str, str] = {}
     for path in paths:
         shown = subprocess.run(
-            ["git", "-C", str(repo_root), "show", f"{merge_base}:{path}"],
+            ["git", "-C", str(repo_root), "show", f"{merge_base}:./{path}"],
             capture_output=True,
             text=True,
         )

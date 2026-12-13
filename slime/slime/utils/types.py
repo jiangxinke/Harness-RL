@@ -28,6 +28,8 @@ def _extract_rollout_top_p_token_data(
             "SGLang top-p token ids/offsets mismatch: "
             f"offsets[-1]={int(offsets[-1])}, len(token_ids)={token_ids.numel()}."
         )
+    if (offsets[1:] < offsets[:-1]).any():
+        raise ValueError("SGLang top-p token offsets must be monotonic.")
     if expected_num_tokens is not None and offsets.numel() != expected_num_tokens + 1:
         raise ValueError(
             "SGLang top-p token offsets length must equal generated token count + 1: "

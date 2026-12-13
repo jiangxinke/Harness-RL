@@ -39,6 +39,7 @@ class SourcePrefetchSettings:
     tokenizer: str
     context_tokens: int
     response_tokens: int
+    page_ends: Mapping[str, list[int]] | None = None
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> SourcePrefetchSettings | None:
@@ -50,7 +51,7 @@ class SourcePrefetchSettings:
         response = config.get("sp_source_prefetch_response_tokens")
         if not isinstance(tokenizer, str) or not tokenizer or any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in (context, response)) or context <= response + _RESERVED_OVERHEAD_TOKENS:
             raise ValueError("Source prefetch requires a local tokenizer and explicit context/response token budgets")
-        return cls(tokenizer=tokenizer, context_tokens=context, response_tokens=response)
+        return cls(tokenizer=tokenizer, context_tokens=context, response_tokens=response, page_ends=config.get("sp_source_prefetch_page_ends"))
 
 
 @lru_cache(maxsize=2)
@@ -372,7 +373,9 @@ async def prefetch_public_sources(
         return await asyncio.to_thread(count_source_prompt_tokens, messages, tools, settings, thinking_enabled)
 
     async def fits(messages, extra=0):
-        return await count(messages) + extra <= limit and not _would_compact(messages, middlewares, extra_tokens=extra)
+        # A page that native summarization would remove is never eligible,
+        # so avoid tokenizing the entire growing prompt in that case.
+        return not _would_compact(messages, middlewares, extra_tokens=extra) and await count(messages) + extra <= limit
 
     messages = state.get("messages", [])
     if not messages:
@@ -382,10 +385,8 @@ async def prefetch_public_sources(
         return
     # Keep one user turn: adding another HumanMessage after the reads would
     # reset the native per-turn tool counters and discard attribution.
-    messages[-1] = original_last.model_copy(update={"content": original_last.content + _HOST_NOTE})
-    if not await fits(messages, 1024):
-        messages[-1] = original_last
-        return
+    host_index = len(messages) - 1
+    messages[host_index] = original_last.model_copy(update={"content": original_last.content + _HOST_NOTE})
     used = 0
     stopped = False
     maximum = max(0, min(32, max_tool_calls - 8))
@@ -400,47 +401,73 @@ async def prefetch_public_sources(
         minimal = ToolMessage(content="[truncated: source remains unread; page the original public source]", name=name, tool_call_id=call_id)
         if not await fits([*messages, ai, minimal], 1024):
             stopped = True
+            if used and name == "read_file" and args["path"].startswith("/mnt/user-data/uploads/"):
+                # Describe only the actual skipped request. The hint proves no
+                # coverage and must not start a new user turn or reset budgets.
+                page = json.dumps({key: args[key] for key in ("path", "start_line", "end_line")}, ensure_ascii=False)
+                note = f"\nHost prefetch stopped before {page}. Review visible originals. Resume read_file with a description and this range or shorter pages. Verify earlier gaps. This hint is not evidence."
+                host = messages[host_index]
+                updated = host.model_copy(update={"content": host.content + note})
+                if await fits([*messages[:host_index], updated, *messages[host_index + 1:]]):
+                    messages[host_index] = updated
             return None, False
         messages.append(ai)
         runtime = ToolRuntime(state=state, context=context, config=config, stream_writer=lambda _: None, tools=tools, tool_call_id=call_id, store=None)
         request = ToolCallRequest(tool_call=tool_call, tool=available[name], state=state, runtime=runtime)
+        # The step observer timestamps each capture. Emit the request before
+        # dispatch so slow reads and interrupted calls remain observable.
+        if capture is not None:
+            capture([ai])
         result = await _native_call(request, middlewares)
         used += 1
-        retained = await fits([*messages, result])
-        if not retained:
+        body = result.content if isinstance(result.content, str) else ""
+        truncated = "[truncated:" in body or "[Full read_file output saved to" in body
+        # Do not spend prompt space on a prefix that read_range will retry
+        # in smaller pieces. Keep the unexposed call in the native audit log.
+        can_split = (name == "read_file" and args["end_line"] > args["start_line"]
+                     and result.status != "error" and not body.startswith(("Error:", "(empty")))
+        retained = not (can_split and truncated) and await fits([*messages, result])
+        split = can_split and not retained
+        fits_budget = retained
+        if not split and not fits_budget:
             result = await _compact_real_result(result, request)
-        if not await fits([*messages, result]):
+            fits_budget = await fits([*messages, result])
+        if not split and not fits_budget:
             # The full actual output was saved by native externalization where
             # available. Keep only its real reference, not source-read proof.
             coverage = _source_coverage(result)
             path = coverage.get("externalized_path", args.get("path", ""))
             result = result.model_copy(update={"content": f"[truncated: public source exceeds the remaining prefetch context budget; source remains unread. Read {path or 'the original public source'} with native paginated tools.]"})
             stopped = True
-        if not await fits([*messages, result]):
+            fits_budget = await fits([*messages, result])
+        if not split and not fits_budget:
             # The exact shorter unread marker was checked before execution.
             # Keep the actual native result's status/metadata; this is only
             # model-visible budget feedback, never source-read evidence.
             result = result.model_copy(update={"content": minimal.content})
             stopped = True
-        if not await fits([*messages, result]):
+            fits_budget = await fits([*messages, result])
+        if split or not fits_budget:
             # A native tool can change execution context after preflight.
             # Hand off to normal summarization/model handling without an
             # unpaired host call. Remove only this not-yet-exposed request,
             # preserving every original model answer and prior source pair.
-            stopped = True
+            stopped = not split
             for index, message in enumerate(messages):
                 if message is ai:
                     messages.pop(index)
                     break
             result = result.model_copy(update={"id": result.id or call_id + "_result", "additional_kwargs": {**result.additional_kwargs, "sp_host_source_prefetch": True, "sp_host_source_prefetch_visible": False}})
             if capture is not None:
-                capture([ai, result])
+                capture([result])
+            if split:
+                return result, False
             logger.info("Public-source prefetch stopped after native context changed; unexposed results remain unread and native audit handling continues")
             return None, False
         result = result.model_copy(update={"id": result.id or call_id + "_result", "additional_kwargs": {**result.additional_kwargs, "sp_host_source_prefetch": True}})
         messages.append(result)
         if capture is not None:
-            capture([ai, result])
+            capture([result])
         return result, retained
 
     async def read_range(path, start, end):
@@ -468,7 +495,12 @@ async def prefetch_public_sources(
         if isinstance(path, str) and path.startswith("/mnt/user-data/uploads/") and posixpath.normpath(path) == path and isinstance(lines, int) and not isinstance(lines, bool) and lines > 0:
             if not reexpose_files and covered(files=[file]):
                 continue
+            boundaries = (settings.page_ends or {}).get(posixpath.basename(path), ())
             for start, end in _unread_line_ranges(lines, [] if reexpose_files else reads.get(path, [])):
+                for page_end in boundaries:
+                    if type(page_end) is int and start <= page_end < end:
+                        await read_range(path, start, page_end)
+                        start = page_end + 1
                 await read_range(path, start, end)
     for document_id in required.get("document_ids", []):
         if not isinstance(document_id, str) or not document_id:
@@ -529,4 +561,6 @@ async def prefetch_public_sources(
             if not isinstance(total, int) or total < 0 or page >= math.ceil(total / 100) or not coverage.get("returned"):
                 break
             page += 1
+    if not used:
+        messages[host_index] = original_last
     logger.info("Native public-source prefetch executed %d calls; full source coverage remains independently gated", used)

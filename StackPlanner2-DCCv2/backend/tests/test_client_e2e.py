@@ -643,6 +643,20 @@ class TestSkillInstallation:
 class TestConfigManagement:
     """Config queries and updates through real code paths."""
 
+    @pytest.fixture(autouse=True)
+    def _isolated_config_skills(self, e2e_env, tmp_path, monkeypatch):
+        """Scan a real public skill without relying on installed repository assets."""
+        skills_root = tmp_path / "skills"
+        skill_dir = skills_root / "public" / "config-fixture-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: config-fixture-skill\ndescription: Configuration fixture skill\n---\n\nSynthetic skill content.\n", encoding="utf-8")
+        monkeypatch.setenv("DEER_FLOW_SKILLS_PATH", str(skills_root))
+
+        config_file = tmp_path / "extensions_config.json"
+        config_file.write_text(json.dumps({"mcpServers": {}, "skills": {}}), encoding="utf-8")
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_file))
+        monkeypatch.setattr("deerflow.config.extensions_config._extensions_config", None)
+
     def test_list_models_returns_injected_config(self, e2e_env):
         """list_models() returns the model from the injected AppConfig."""
         expected_model_name = os.getenv("E2E_MODEL_NAME", "volcengine-ark")
@@ -673,18 +687,17 @@ class TestConfigManagement:
         result = c.list_skills()
         assert "skills" in result
         assert isinstance(result["skills"], list)
-        # The real skills/ directory should have some public skills
         assert len(result["skills"]) > 0
+        assert [skill["name"] for skill in result["skills"]] == ["config-fixture-skill"]
 
     def test_get_skill_found(self, e2e_env):
         """get_skill() returns skill info for a known public skill."""
         c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
-        # 'deep-research' is a built-in public skill
-        skill = c.get_skill("deep-research")
-        if skill is not None:
-            assert skill["name"] == "deep-research"
-            assert "description" in skill
-            assert "enabled" in skill
+        skill = c.get_skill("config-fixture-skill")
+        assert skill is not None
+        assert skill["name"] == "config-fixture-skill"
+        assert skill["description"] == "Configuration fixture skill"
+        assert skill["enabled"] is True
 
     def test_get_skill_not_found(self, e2e_env):
         """get_skill() returns None for nonexistent skill."""
@@ -740,11 +753,11 @@ class TestConfigManagement:
         c._agent = "fake-agent-placeholder"
         c._agent_config_key = ("a", "b", "c", "d")
 
-        # Use a real skill name from the public skills directory
+        # Use the public skill from the isolated directory scan.
         skills = c.list_skills()
-        if not skills["skills"]:
-            pytest.skip("No skills available for testing")
+        assert len(skills["skills"]) == 1
         skill_name = skills["skills"][0]["name"]
+        assert skill_name == "config-fixture-skill"
 
         result = c.update_skill(skill_name, enabled=False)
         assert result["name"] == skill_name

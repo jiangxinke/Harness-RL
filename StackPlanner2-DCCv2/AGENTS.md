@@ -158,6 +158,22 @@ index ledger, and file-based prompt composition. The CLI is
 `scripts/dcc_preprocess.py`; configuration/prompt/Skill examples are under
 `configs/dcc/`. See `docs/DCC_PREPROCESSING.md` for the artifact contract.
 
+`pipeline.verified_samples` authenticates each distinct asset path once per
+invocation and compares every reference's declared checksum. Keep this checksum
+map local to the call: subsequent calls must re-read changed assets, including
+same-size edits with preserved mtime. Resolve each distinct reference through
+`loaders.inside`; equal bytes must never bypass path containment. Tests are in
+`tests/test_dcc_verified_samples.py`.
+
+`native.contexts_for_tasks` groups host-only lookups into one invocation-local
+asset verification; each task still checks its context hash, private identity,
+document inventory and inline content. No checksum snapshot survives the batch.
+The single-task API and public input builders reauthenticate assets on each
+call. Training preflight groups rows by their bound bundle and preserves every
+row's public prompt, private label, metadata and reward-bundle checks. Tests:
+`tests/test_dcc_context_batch.py` and the training repository's
+`tests/test_sp_benchmark_data.py`.
+
 The optional `dcc_harness.preprocessing.native:make_plugin` uses the existing
 `BenchmarkPlugin` interface. It stages public rules/context per user/thread and
 registers sample-scoped `ragflow_retrieve`; each independent sample owns a
@@ -221,6 +237,25 @@ Operation/Problematic Team ending. Use that explicit schema to activate the
 native completed-audit final transport, without selecting a Boolean answer or
 relaxing source/native completion checks.
 See `docs/DCC_RULEARENA_NBA.md` and `tests/test_dcc_rulearena.py`.
+
+The host-only `public_file_auditor="coder"` argument to `public_output_contract`
+and `build_inputs` selects an explicit data-processing auditor before immutable
+benchmark contract binding. Permit only recognized inline DCC formats with
+nonempty original files and no retrieval document IDs. Defaults, CLAUSE, RAG,
+public bytes, schemas and scorers retain their contracts. Never implement this
+through plugin upload metadata. RL hosts use `verify_public_source_files` in
+the native user/thread scope before inference and after graph execution; do not
+restore or score modified evidence. Changes after execution remain zero-reward
+policy failures, including when a later graph error occurs. Source verification
+does not prove there were no transient writes. Tests:
+`tests/test_dcc_computational_audit.py` and root
+`tests/test_sp_computational_audit_runtime.py`. A changed workflow is a new
+experiment and requires a fresh matched raw baseline; no measured gain yet.
+The standalone mixed trainer checks each row's dataset configuration against
+the top-level auditor declaration before model loading, and binds it into full
+recovery metadata. Do not silently override per-dataset configurations or resume
+with a different declared auditor.
+
 `preprocessing.rulearena-nba.audit-v1.json` is an opt-in execution-prompt variant;
 it preserves the original scenarios/rules/labels/template, adds no domain facts,
 and requires a new bundle/run. Never resume a baseline with changed prompts or

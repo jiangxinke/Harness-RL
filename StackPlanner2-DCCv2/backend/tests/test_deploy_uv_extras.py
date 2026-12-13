@@ -13,6 +13,17 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _deploy_env(worktree: Path) -> dict[str, str]:
+    """Use each fixture's config and state rather than inherited deployment paths."""
+    env = os.environ.copy()
+    env.pop("UV_EXTRAS", None)
+    env.pop("DEER_FLOW_STREAM_BRIDGE_REDIS_URL", None)
+    env["DEER_FLOW_CONFIG_PATH"] = str(worktree / "config.yaml")
+    env["DEER_FLOW_EXTENSIONS_CONFIG_PATH"] = str(worktree / "extensions_config.json")
+    env["DEER_FLOW_HOME"] = str(worktree / "backend" / ".deer-flow")
+    return env
+
+
 def _backend_dockerfile_uv_sync_script() -> str:
     dockerfile = (REPO_ROOT / "backend" / "Dockerfile").read_text(encoding="utf-8")
     match = re.search(r"""sh -c (?P<quote>["'])(?P<script>.*?uv sync.*?)(?P=quote)""", dockerfile, re.S)
@@ -114,8 +125,7 @@ def test_deploy_build_auto_detects_postgres_extra_when_other_extras_are_enabled(
     )
     docker.chmod(0o755)
 
-    env = os.environ.copy()
-    env.pop("UV_EXTRAS", None)
+    env = _deploy_env(worktree)
     env["CAPTURE_UV_EXTRAS"] = str(capture)
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
 
@@ -159,8 +169,7 @@ def test_deploy_uses_dotenv_without_sourcing_shell_syntax(tmp_path):
     )
     docker.chmod(0o755)
 
-    env = os.environ.copy()
-    env.pop("UV_EXTRAS", None)
+    env = _deploy_env(worktree)
     env["CAPTURE_UV_EXTRAS"] = str(capture_extras)
     env["CAPTURE_DOCKER_ARGS"] = str(capture_args)
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
@@ -212,8 +221,7 @@ def test_deploy_build_auto_detects_postgres_extra_with_python_fallback(tmp_path)
     )
     python.chmod(0o755)
 
-    env = os.environ.copy()
-    env.pop("UV_EXTRAS", None)
+    env = _deploy_env(worktree)
     env["CAPTURE_UV_EXTRAS"] = str(capture)
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
 

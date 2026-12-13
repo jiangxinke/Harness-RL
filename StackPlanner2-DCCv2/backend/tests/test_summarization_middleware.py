@@ -629,3 +629,44 @@ def test_multiple_id_swap_triplets_preserve_chronological_order() -> None:
         f"{base2}__memory",
         f"{base2}__user",
     ]
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_factory_uses_only_explicit_local_prompt_counter(monkeypatch, declared):
+    from deerflow.agents.middlewares import summarization_middleware as sm
+    from deerflow.config.app_config import AppConfig
+
+    class LocalModel(_StaticChatModel):
+        def local_prompt_token_counter(self):
+            return lambda messages: 12345
+
+    app = AppConfig.model_validate(
+        {
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "memory": {"enabled": False, "injection_enabled": False},
+            "summarization": {"enabled": True},
+            "models": [{"name": "main", "model": "synthetic", "use": "synthetic:Model", "context_window": 73728, "local_prompt_token_counting": declared}],
+        }
+    )
+    monkeypatch.setattr(sm, "create_chat_model", lambda **kwargs: LocalModel())
+    middleware = sm.create_summarization_middleware(app_config=app)
+    value = middleware.token_counter([HumanMessage(content="short")])
+    assert (value == 12345) is declared
+    assert (middleware._partial_token_counter([HumanMessage(content="short")]) == 12345) is declared
+
+
+def test_declared_local_prompt_counter_must_exist(monkeypatch):
+    from deerflow.agents.middlewares import summarization_middleware as sm
+    from deerflow.config.app_config import AppConfig
+
+    app = AppConfig.model_validate(
+        {
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "memory": {"enabled": False, "injection_enabled": False},
+            "summarization": {"enabled": True},
+            "models": [{"name": "main", "model": "synthetic", "use": "synthetic:Model", "local_prompt_token_counting": True}],
+        }
+    )
+    monkeypatch.setattr(sm, "create_chat_model", lambda **kwargs: _StaticChatModel())
+    with pytest.raises(ValueError, match="declared local prompt"):
+        sm.create_summarization_middleware(app_config=app)

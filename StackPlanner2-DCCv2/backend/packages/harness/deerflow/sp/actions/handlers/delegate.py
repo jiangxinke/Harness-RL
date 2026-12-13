@@ -19,7 +19,7 @@ from deerflow.sp.memory import StackMemoryEntry
 from deerflow.sp.output_contract import output_contract_gaps
 from deerflow.sp.public_format_repair import public_json_reconstruction_instruction
 from deerflow.sp.recovery import artifact_array_token_cap_instruction, is_token_capped_report_artifact, recovery_limit, report_public_format_errors, source_audit_recovery_instruction
-from deerflow.sp.source_access import merge_source_access, source_access_gaps
+from deerflow.sp.source_access import is_computational_file_audit, merge_source_access, source_access_gaps
 from deerflow.sp.subagents import SPSubagentExecutorProtocol, SPSubagentResult, SPSubagentTask
 from deerflow.sp.subagents.dr2_adapter import coder_task_kind, coder_task_requires_implementation, is_data_processing_coder
 
@@ -575,6 +575,9 @@ class DelegateHandler:
         # must cross the Delegate -> runtime -> adapter boundary so tool policy
         # and completion validation can enforce read-only vs mutation stages.
         task_metadata = {**dict(action.metadata), "stage": action.stage, "recovery_attempt": recovery_attempt}
+        if action.target_agent == "coder" and is_computational_file_audit(context.state.get("sp_task_contract")):
+            task_metadata.update(task_kind="data_processing", coder_task_kind="data_processing", requires_implementation=False)
+            task_metadata.pop("verification_only", None)
         if action.target_agent == "reporter":
             requested_tools = task_metadata.get("tool_names")
             requested_reporter_tools = requested_tools if isinstance(requested_tools, list) else []

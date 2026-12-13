@@ -65,3 +65,19 @@ class RoleRouter:
     def table(self) -> list[dict[str, object]]:
         roles = ["central", *(role for role in sorted(self.policy_roles) if role != "central")]
         return [dataclasses.asdict(self.route(role)) for role in roles]
+
+
+def routing_protocol(config: dict) -> dict:
+    """Record effective mode/overrides, with historical Central-only defaults."""
+    router = RoleRouter(config.get("mode", TrainingMode.CENTRAL_ONLY), (), config.get("role_overrides"))
+    overrides = {}
+    for role, settings in router.overrides.items():
+        value = dict(settings)
+        if "backend" in value:
+            value["backend"] = Backend(value["backend"]).value
+        if "trainable" in value and not isinstance(value["trainable"], bool):
+            raise ValueError("role_overrides trainable must be a boolean")
+        if value.get("backend") == Backend.FROZEN.value and value.get("trainable") is True:
+            raise ValueError("role_overrides cannot train through a frozen backend")
+        overrides[role] = value
+    return {"mode": router.mode.value, "role_overrides": overrides}

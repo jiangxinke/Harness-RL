@@ -2,6 +2,7 @@ import abc
 import copy
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 import torch
@@ -19,7 +20,8 @@ class DataSource(abc.ABC):
         if name in self.consumers:
             raise ValueError(f"Consumer {name!r} already registered")
         if name in self._restored_consumers:
-            consumer.load_state_dict(self._restored_consumers.pop(name))
+            consumer.load_state_dict(self._restored_consumers[name])
+            del self._restored_consumers[name]
         self.consumers[name] = consumer
 
     def close(self):
@@ -172,9 +174,13 @@ class RolloutDataSource(DataSource):
     def save(self, rollout_id):
         if not self.args.rollout_global_dataset:
             return
-        path = os.path.join(self.args.save, f"rollout/global_dataset_state_dict_{rollout_id}.pt")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        torch.save(self.state_dict(), path)
+        path = Path(self.args.save) / "rollout" / f"global_dataset_state_dict_{rollout_id}.pt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Readers must never observe a partially serialized cursor or tool buffer.
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            pending = Path(staging) / path.name
+            torch.save(self.state_dict(), pending)
+            os.replace(pending, path)
 
     def load(self, rollout_id=None):
         if not self.args.rollout_global_dataset:
@@ -185,6 +191,8 @@ class RolloutDataSource(DataSource):
 
         path = os.path.join(self.args.load, f"rollout/global_dataset_state_dict_{rollout_id}.pt")
         if not os.path.exists(path):
+            if getattr(self.args, "expected_checkpoint_iteration", None) is not None:
+                raise FileNotFoundError("Managed resume is missing the matching global dataset checkpoint state")
             logger.info(f"Checkpoint {path} does not exist.")
             return
 

@@ -20,7 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def test_resolve_repo_root_finds_marker_from_detector_location():
     resolved = resolve_repo_root(Path(blocking_io_static.__file__))
     assert resolved == REPO_ROOT
-    assert (resolved / ".git").exists()
+    assert all(path.is_dir() for path in blocking_io_static.DEFAULT_SCAN_PATHS)
+    assert all(path.is_dir() for path in thread_boundaries.DEFAULT_SCAN_PATHS)
 
 
 def test_all_detectors_share_the_resolved_root():
@@ -59,3 +60,39 @@ def test_cli_shims_delegate_to_their_detectors(capsys: pytest.CaptureFixture[str
             shim.main(["--help"])
         assert excinfo.value.code == 0
         assert description_fragment in capsys.readouterr().out
+
+
+def _project(root: Path) -> Path:
+    for relative in ("backend/pyproject.toml", "backend/packages/harness/pyproject.toml"):
+        marker = root / relative
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    (root / "backend/app").mkdir()
+    return root
+
+
+def test_nested_project_uses_its_backend_instead_of_parent_git_root(tmp_path: Path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git/HEAD").write_text("ref: refs/heads/synthetic\n")
+    project = _project(tmp_path / "nested")
+    start = project / "backend/tests/support/detectors/moved.py"
+    assert resolve_repo_root(start) == project
+
+
+def test_layout_markers_support_source_archives(tmp_path: Path):
+    project = _project(tmp_path / "archive")
+    assert resolve_repo_root(project / "backend/tests/detector.py") == project
+
+
+def test_git_worktree_file_remains_supported(tmp_path: Path):
+    (tmp_path / ".git").write_text("gitdir: synthetic-metadata\n")
+    assert resolve_repo_root(tmp_path / "moved/detector.py") == tmp_path
+
+
+def test_incomplete_backend_layout_does_not_replace_git_root(tmp_path: Path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git/HEAD").write_text("ref: refs/heads/synthetic\n")
+    fragment = tmp_path / "fragment/backend"
+    fragment.mkdir(parents=True)
+    (fragment / "pyproject.toml").touch()
+    assert resolve_repo_root(fragment / "tests/detector.py") == tmp_path

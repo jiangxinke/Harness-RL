@@ -218,7 +218,7 @@ def test_guard_protocol_is_explicit_and_versioned():
             classification_credit("rulearena_nba", NBA_ANSWER, NBA_GOLD, 1, guard_protocol=protocol)
 
 
-def test_v1_and_v2_wrappers_bind_their_guard_without_config_override(monkeypatch):
+def test_versioned_wrappers_bind_their_guard_without_config_override(monkeypatch):
     from types import SimpleNamespace
 
     from dcc_harness.data import Task
@@ -239,7 +239,98 @@ def test_v1_and_v2_wrappers_bind_their_guard_without_config_override(monkeypatch
     assert new.value == new.components["strict_success"] == 1
     assert old.detail == "classification-shaping-v1; native accuracy retained; bounded train-only field/family credit"
     assert "consistent-fields-v2" in new.detail
-    for entry in [api.classification_reward, api.classification_reward_v2]:
+    canonical = api.classification_reward_v3(outcome, {})
+    assert canonical.value == 0
+    assert "canonical-single-fields-v3" in canonical.detail
+    single = EpisodeOutcome("synthetic", "unused", NBA_ANSWER, verifier={"benchmark_task": task})
+    assert api.classification_reward_v3(single, {}).value == 1
+    for entry in [api.classification_reward, api.classification_reward_v2, api.classification_reward_v3]:
         with pytest.raises(ValueError, match="unsupported classification shaping"):
             entry(outcome, {"shaping": {"guard_protocol": "consistent-fields-v2"}})
         assert entry(EpisodeOutcome("synthetic", "unused", "", status="unfinished"), {}) is native
+
+
+def credit_v3(text, gold=None, accuracy=1):
+    return classification_credit(
+        "rulearena_nba", text, NBA_GOLD if gold is None else gold, accuracy,
+        guard_protocol="canonical-single-fields-v3",
+    )
+
+
+@pytest.mark.parametrize("text,accuracy", [
+    ("Answer: True. Illegal Operation: A. Problematic Team: B or C.", 1),
+    ("Answer: True. Illegal Operation: A. Problematic Team: B/C.", 1),
+    ("Answer: True. Illegal Operation: A. Problematic Team: B and C.", 1),
+    ("Answer: True. Illegal Operation: A. Problematic Team: B, C.", 1),
+    (NBA_ANSWER + "\nor C", 1),
+    (NBA_ANSWER + "\nand Team C", 1),
+    (NBA_ANSWER + "\n(C)", 1),
+    (NBA_ANSWER + "\n(C).", 1),
+    (NBA_ANSWER + "\nTeam C.", 1),
+    (NBA_ANSWER + "\n(Team C).", 1),
+    (NBA_ANSWER + "\nOperation C.", 1),
+    (NBA_ANSWER + "\n- C", 1),
+    ("Answer: True. Illegal Operation: A or C. Problematic Team: B.", 0),
+    ("Answer: True. Illegal Operation: A/C. Problematic Team: B.", 0),
+    ("Answer: True. Illegal Operation: A.", 0),
+    (NBA_ANSWER + "\n" + NBA_ANSWER, 1),
+    (NBA_ANSWER + "\nProblematic Team: B.", 1),
+])
+def test_v3_canonical_single_answer_rejects_alternatives_and_incomplete_fields(text, accuracy):
+    score, components = credit_v3(text, accuracy=accuracy)
+    assert score == components["strict_success"] == components["answer_valid"] == 0
+
+
+@pytest.mark.parametrize("text", [
+    "Answer: False or True.",
+    "Answer: False/True.",
+    "Answer: False.\nor True",
+])
+def test_v3_rejects_boolean_alternatives_even_when_the_official_false_substring_matches(text):
+    assert credit_v3(text, gold={"answer": False})[0] == 0
+
+
+@pytest.mark.parametrize("text", [
+    NBA_ANSWER,
+    NBA_ANSWER + "\nAn explanation follows the final field.",
+    "Analysis precedes the conclusion.\n" + NBA_ANSWER,
+])
+def test_v3_preserves_native_correct_single_canonical_answers(text):
+    score, components = credit_v3(text)
+    assert score == components["strict_success"] == components["answer_valid"] == 1
+    assert components["decision_correct"] == components["operation_correct"] == components["team_correct"] == 1
+
+
+def test_v3_keeps_bounded_dense_credit_for_one_complete_wrong_selection():
+    score, components = credit_v3(
+        "Answer: True. Illegal Operation: A. Problematic Team: C.", accuracy=0,
+    )
+    assert score == pytest.approx(.2)
+    assert components["decision_correct"] == components["operation_correct"] == 1
+    assert components["team_correct"] == components["strict_success"] == 0
+    assert components["answer_valid"] == 1
+    assert credit_v3("Answer: False.", accuracy=0)[0] == 0
+
+
+@pytest.mark.parametrize("text", ["Reversal", '{"label":"Inappropriateness"}', 'Reversal or CombinationErr', '[]'])
+@pytest.mark.parametrize("accuracy", [0, 1])
+def test_v3_keeps_finre_rewards_unchanged(text, accuracy):
+    arguments = ("finauditing_finre", text, {"answer": "Reversal"}, accuracy)
+    assert classification_credit(*arguments, guard_protocol="canonical-single-fields-v3") == classification_credit(*arguments)
+
+
+@pytest.mark.parametrize("text,expected_native", [
+    ("Answer: True. Illegal Operation: A. Problematic Team: B/C.", 1),
+    ("Answer: True. Illegal Operation: A. Problematic Team: B or C.", 1),
+    ("Answer: True. Illegal Operation: A/C. Problematic Team: B.", 0),
+])
+def test_v3_rejects_alternatives_using_the_actual_native_scorer(text, expected_native):
+    from dcc_harness.evaluation.dcc.rulearena_nba import _score
+
+    native = _score({}, {"gold": NBA_GOLD, "metadata": {"complexity": 0}}, text, {}, None)
+    assert native["accuracy"] == expected_native
+    # Preserve the recorded older objectives; switching requires a new recipe.
+    for protocol in ["single-fields-v1", "consistent-fields-v2"]:
+        assert classification_credit("rulearena_nba", text, NBA_GOLD,
+                                     native["accuracy"], guard_protocol=protocol)[0] > 0
+    assert credit_v3(text, accuracy=native["accuracy"])[0] == 0

@@ -20,6 +20,8 @@ from .rewards import EpisodeOutcome, RewardResult
 def prepare_training_rows(tasks, held_out=(), *, bundle=None) -> list[dict[str, Any]]:
     """Validate resolved native Tasks and embed portable file bytes as UTF-8 text."""
     tasks, held_out = list(tasks), list(held_out)
+    if any(getattr(task, "benchmark", None) == "widesearch" for task in tasks):
+        return _widesearch_training_rows(tasks, held_out, bundle)
     if bundle is not None or any(getattr(task, "benchmark", None) in _DCC_PLUGINS for task in tasks):
         return _dcc_training_rows(tasks, held_out, bundle)
     from dcc_harness.clause_metrics import CONFIG, protocol
@@ -77,8 +79,13 @@ def task_from_sample(sample):
     task = Task.from_dict(metadata["benchmark_task"])
     if metadata.get("input_sha256") != task.input_sha256():
         raise ValueError("sample input_sha256 does not match resolved native inputs")
-    bundle = metadata.get("dcc_bundle", {}).get("path") if task.benchmark in _DCC_PLUGINS else None
-    validated = prepare_training_rows([task], bundle=bundle)[0]["metadata"]
+    bundle = metadata.get("dcc_bundle", {}).get("path") if task.benchmark != "clause" else None
+    row = prepare_training_rows([task], bundle=bundle)[0]
+    if task.benchmark == "widesearch":
+        label = sample.get("label") if isinstance(sample, dict) else sample.label
+        if label != row["label"]:
+            raise ValueError("sample label does not match the verified curriculum")
+    validated = row["metadata"]
     keys = ("source_task_sha256", "protocol", "protocol_sha256", "document_sha256") if task.benchmark == "clause" else ("source_task_sha256", "protocol", "reward_protocol", "dcc_bundle", "dataset_plugin")
     for key in keys:
         recorded, expected = metadata.get(key), validated[key]
@@ -105,6 +112,74 @@ _DCC_REWARDS = {
 }
 
 
+_WIDE_REWARD = "training-widesearch-literal-text-proxy-item-f1-v1"
+
+
+@lru_cache(maxsize=16)
+def _curriculum_tasks(builder, source, body):
+    # Key the per-worker cache by source bytes so edits invalidate it immediately.
+    tasks = builder(source, body.decode("utf-8-sig"))
+    return {task.id: task for task in tasks}, hashlib.sha256(body).hexdigest()
+
+
+def _verified_curriculum(task, bundle):
+    """Rebuild only native train sources. Never trust a sample's path or split."""
+    from dcc_harness.web_curriculum import PUBLIC_TABLES, REGISTRIES, public_table_tasks, registry_tasks
+
+    if not bundle or task.benchmark != "widesearch" or task.split != "train" or task.metadata.get("source") != "independent_curriculum":
+        raise ValueError("WideSearch requires an independent train curriculum and its source bundle")
+    root = Path(bundle).expanduser().resolve()
+    if "table" in task.metadata:
+        key, sources, builder = task.metadata["table"], PUBLIC_TABLES, public_table_tasks
+    else:
+        key, sources, builder = task.metadata.get("registry"), REGISTRIES, registry_tasks
+    source = next((item for item in sources if item.split == "train" and item.key == key), None)
+    if source is None:
+        raise ValueError("unknown or held-out curriculum source")
+    suffix = "csv" if builder is registry_tasks or source.url.endswith("/CSV") else "json"
+    path = root / "sources" / f"{source.key}.{suffix}"
+    if not path.is_file() or not path.resolve().is_relative_to(root):
+        raise ValueError("missing or external curriculum source")
+    canonical, digest = _curriculum_tasks(builder, source, path.read_bytes())
+    if canonical.get(task.id) != task:
+        raise ValueError("task differs from the native curriculum")
+    return {"path": str(root), "source_sha256": digest}
+
+
+def _widesearch_training_rows(tasks, held_out, bundle):
+    from dcc_harness.data import Task, validate_disjoint
+
+    if any(not isinstance(task, Task) for task in tasks + held_out):
+        raise ValueError("expected resolved native Task values")
+    if len({task.id for task in tasks}) != len(tasks):
+        raise ValueError("duplicate training task id")
+    validate_disjoint(tasks, held_out)
+    held_ids = {task.id for task in held_out}
+    prompts = {task.prompt for task in held_out}
+    families = {task.metadata.get("source_family") for task in held_out}
+    rows = []
+    for task in tasks:
+        identity = _verified_curriculum(task, bundle)
+        if task.id in held_ids or task.prompt in prompts or task.metadata["source_family"] in families:
+            raise ValueError("WideSearch task or source family overlaps held-out data")
+        serialized = task.to_dict()
+        encoded = json.dumps(serialized, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        rows.append({
+            "prompt": training_plugin(task).prepare_task(task.public_input()),
+            "label": json.dumps(task.gold, ensure_ascii=False, allow_nan=False),
+            "metadata": {
+                "benchmark_task": serialized,
+                "input_sha256": task.input_sha256(),
+                "source_task_sha256": hashlib.sha256(encoded.encode()).hexdigest(),
+                "protocol": task.metadata["curriculum_version"],
+                "reward_protocol": _WIDE_REWARD,
+                "dataset_plugin": task.benchmark,
+                "dcc_bundle": identity,
+            },
+        })
+    return rows
+
+
 def training_plugin(task):
     """Register existing external plugins without changing native SP or its registry."""
     from dcc_harness.datasets.benchmark_plugins import resolve_dataset_plugin
@@ -113,19 +188,34 @@ def training_plugin(task):
     return resolve_dataset_plugin(task.benchmark, specs)
 
 
+def _dcc_file_version(path):
+    # DirEntry reuses a single stat result for all fields, including inode replacement and restored mtimes.
+    info = path.stat()
+    return os.fspath(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _partition_versions(directory):
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                yield from _partition_versions(entry.path)
+            elif entry.is_file():
+                yield _dcc_file_version(entry)
+
+
 def _dcc_training_context(bundle, *, datasets=None):
-    """Verify both exported partitions, label binding and public evidence isolation."""
+    """Authenticate both partitions on any change, including additions and deletions."""
     from dcc_harness.evaluation.dcc.plugin import RESOURCES
 
     if not bundle:
         raise ValueError("DCC training requires an explicit exported train bundle")
     bundle = Path(bundle).expanduser().resolve()
-    files = [bundle.parent / "split-definition.json", *RESOURCES]
+    if bundle.name != "train":
+        raise ValueError("DCC training requires the exported train partition")
+    versions = [_dcc_file_version(path) for path in (bundle.parent / "split-definition.json", *RESOURCES)]
     for split in ("train", "test"):
-        files.extend(path for path in (bundle.parent / split).rglob("*") if path.is_file())
-    # Reuse expensive full asset verification only while every file version is
-    # unchanged. Edits, replacements, additions and removals invalidate the cache.
-    versions = tuple((str(path), path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for path in sorted(set(files)))
+        versions.extend(_partition_versions(bundle.parent / split))
+    versions = tuple(sorted(versions))
     settings = json.dumps(datasets or {}, sort_keys=True, ensure_ascii=False, allow_nan=False)
     return _load_dcc_training_context(str(bundle), versions, settings)
 
@@ -139,8 +229,6 @@ def _load_dcc_training_context(bundle, _file_versions, settings):
     from dcc_harness.preprocessing.releases import validate_ready_bundle
 
     bundle = Path(bundle)
-    if bundle.name != "train":
-        raise ValueError("DCC training requires the exported train partition")
     definition = json.loads((bundle.parent / "split-definition.json").read_text(encoding="utf-8"))
     if definition.get("official_split") is not False or set(definition["partitions"]) != {"train", "test"}:
         raise ValueError("DCC training requires an explicit internal train/test definition")
@@ -182,7 +270,6 @@ def _load_dcc_training_context(bundle, _file_versions, settings):
 
 def _dcc_training_rows(tasks, held_out, bundle):
     from dcc_harness.data import Task, validate_disjoint
-    from dcc_harness.preprocessing.native import context_for_task
 
     if not tasks or any(not isinstance(task, Task) for task in [*tasks, *held_out]):
         raise ValueError("expected nonempty native training Tasks")
@@ -190,44 +277,56 @@ def _dcc_training_rows(tasks, held_out, bundle):
         raise ValueError("duplicate training task id")
     context, identity, test_tasks = _dcc_training_context(bundle)
     resource = context.resources["dcc"]
-    validate_disjoint(tasks, held_out, test_tasks)
+    # The cached context already authenticated every native context and checked
+    # the complete train/test split. Only additional held-out tasks need another check.
+    if held_out:
+        validate_disjoint(tasks, held_out, test_tasks)
     rows = []
     for task in tasks:
         expected = resource["tasks"].get(task.id)
         if task.split != "train" or expected is None or task.to_dict() != expected.to_dict():
             raise ValueError("training task differs from the verified train bundle")
-        context_for_task(task, Path(identity["path"]))
         name = task.metadata["dcc"]["dataset"]
         label = resource["labels"][task.id]["gold"]
         if label is None:
             raise ValueError("training requires a private label")
         serialized = task.to_dict()
-        rows.append({
-            "prompt": training_plugin(task).prepare_task(task.public_input()),
-            "label": json.dumps(label, ensure_ascii=False, allow_nan=False),
-            "metadata": {
-                "benchmark_task": serialized,
-                "input_sha256": task.input_sha256(),
-                "source_task_sha256": hashlib.sha256(json.dumps(serialized, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest(),
-                "protocol": "dcc-training-bundle-v1",
-                "reward_protocol": _DCC_REWARDS[name][1],
-                "dataset_plugin": _DCC_PLUGINS[task.benchmark],
-                "dcc_bundle": identity,
-            },
-        })
+        rows.append(
+            {
+                "prompt": training_plugin(task).prepare_task(task.public_input()),
+                "label": json.dumps(label, ensure_ascii=False, allow_nan=False),
+                "metadata": {
+                    "benchmark_task": serialized,
+                    "input_sha256": task.input_sha256(),
+                    "source_task_sha256": hashlib.sha256(json.dumps(serialized, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest(),
+                    "protocol": "dcc-training-bundle-v1",
+                    "reward_protocol": _DCC_REWARDS[name][1],
+                    "dataset_plugin": _DCC_PLUGINS[task.benchmark],
+                    "dcc_bundle": identity,
+                },
+            }
+        )
     return rows
 
 
 @contextmanager
 def training_bundle_scope(task, metadata, reward_config):
     """Bind the native plugin's existing bundle environment for this episode only."""
-    if task.benchmark not in _DCC_PLUGINS:
+    if task.benchmark not in _DCC_PLUGINS and task.benchmark != "widesearch":
         yield
         return
     reference = metadata["dcc_bundle"]["path"]
     configured = reward_config.get("bundle")
     if not configured or Path(configured).expanduser().resolve() != Path(reference).expanduser().resolve():
         raise ValueError("reward bundle must match the verified training sample")
+    if task.benchmark == "widesearch":
+        if set(reward_config) != {"bundle"}:
+            raise ValueError("WideSearch training supports only the independent bundle")
+        from dcc_harness.evaluation.benchmark_tools import training_web_scope
+
+        with training_web_scope():
+            yield
+        return
     previous = os.environ.get("DCC_BUNDLE")
     os.environ["DCC_BUNDLE"] = reference
     try:
@@ -251,13 +350,27 @@ def dcc_reward(outcome: EpisodeOutcome, config: dict[str, Any]) -> RewardResult:
         return RewardResult(0.0, diagnostics, detail="unfinished or empty native delivery")
     try:
         from dcc_harness.data import Task
-        from dcc_harness.evaluation.dcc.plugin import score_task
 
         if set(config) - {"bundle", "datasets"}:
             raise ValueError("unsupported DCC training reward options")
         task = outcome.verifier["benchmark_task"]
         if isinstance(task, dict):
             task = Task.from_dict(task)
+        if task.benchmark == "widesearch":
+            from dcc_harness.widesearch_metrics import evaluate_widesearch
+
+            if set(config) != {"bundle"}:
+                raise ValueError("WideSearch training supports only the independent bundle")
+            _verified_curriculum(task, config["bundle"])
+            metric = evaluate_widesearch(
+                outcome.final_answer, task.gold, task.metadata["evaluation"], literal_cells=True
+            )
+            components = {key: float(metric[key]) for key in ("f1_by_item", "f1_by_row", "score")}
+            detail = json.dumps({"training_reward_protocol": _WIDE_REWARD, "evaluation_protocol": metric["evaluation_protocol"]})
+            return RewardResult(components["f1_by_item"], {**components, **diagnostics}, detail=detail)
+
+        from dcc_harness.evaluation.dcc.plugin import score_task
+
         context, _, _ = _dcc_training_context(config.get("bundle"), datasets=config.get("datasets"))
         expected = context.resources["dcc"]["tasks"].get(task.id)
         if expected is None or task.to_dict() != expected.to_dict():

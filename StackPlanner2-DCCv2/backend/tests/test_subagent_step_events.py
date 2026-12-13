@@ -228,6 +228,19 @@ def test_capture_new_step_messages_captures_full_multi_tool_tail():
     assert [c["id"] for c in captured] == ["ai-1", "tool-1", "tool-2", "tool-3"]
 
 
+def test_capture_after_compaction_keeps_all_parallel_results_once():
+    captured, seen = [], set()
+    old = [AIMessage(content="call", id=f"a{i}") for i in range(8)]
+    cursor = capture_new_step_messages(old, captured, seen, 0)
+    compact = [HumanMessage(content="summary"), old[-1]]
+    cursor = capture_new_step_messages(compact, captured, seen, cursor)
+    assert cursor == len(compact)
+    compact.extend(ToolMessage(content="source", tool_call_id=f"c{i}", id=f"t{i}") for i in range(2))
+    cursor = capture_new_step_messages(compact, captured, seen, cursor)
+    assert cursor == len(compact)
+    assert [m["id"] for m in captured] == [*(m.id for m in old), "t0", "t1"]
+
+
 def test_capture_new_step_messages_is_noop_on_values_reyield():
     # stream_mode="values" re-yields the same trailing message with unchanged
     # length; re-processing must not duplicate captures.

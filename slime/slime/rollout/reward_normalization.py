@@ -8,18 +8,19 @@ every Sample as an observation biases GRPO toward episodes with more segments.
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections.abc import Iterable, Mapping
 from typing import Any
 
-import torch
+
+def excluded_from_actor_loss(sample: Any) -> bool:
+    """Exclude failed segments even when a plugin only supplied failure metadata."""
+    metadata = getattr(sample, "metadata", None)
+    failed = isinstance(metadata, Mapping) and metadata.get("infrastructure_failure")
+    return bool(getattr(sample, "remove_sample", False) or failed)
 
 
 def _has_valid_actor_tokens(sample: Any) -> bool:
-    """Infrastructure/removed/fully masked segments cannot set group statistics."""
-    if getattr(sample, "remove_sample", False):
-        return False
-    metadata = getattr(sample, "metadata", None) or {}
-    if metadata.get("infrastructure_failure"):
+    if excluded_from_actor_loss(sample):
         return False
     loss_mask = getattr(sample, "loss_mask", None)
     if loss_mask is not None:
@@ -27,6 +28,40 @@ def _has_valid_actor_tokens(sample: Any) -> bool:
     response_length = getattr(sample, "response_length", None)
     # Legacy/custom lightweight samples can omit the optional token fields.
     return response_length is None or response_length > 0
+
+
+def actor_episode_groups(samples: list[Any], n_samples_per_prompt: int) -> Iterable[dict[object, list[int]]]:
+    """Map each prompt to eligible episodes and their original segment positions.
+
+    Build the group key before filtering to retain empty groups and legacy
+    boundaries. Missing rollout IDs denote distinct single-segment episodes.
+    """
+    chunk_size = max(int(n_samples_per_prompt), 1)
+    groups: dict[object, dict[object, list[int]]] = {}
+    for position, sample in enumerate(samples):
+        group_index = getattr(sample, "group_index", None)
+        group_key = ("group", group_index) if group_index is not None else ("legacy", position // chunk_size)
+        episodes = groups.setdefault(group_key, {})
+        if _has_valid_actor_tokens(sample):
+            rollout_id = getattr(sample, "rollout_id", None)
+            key = ("rollout", rollout_id) if rollout_id is not None else ("sample", position)
+            episodes.setdefault(key, []).append(position)
+    return groups.values()
+
+
+def post_process_rewards(args: Any, samples: list[Any]) -> tuple[list[float], list[float]]:
+    """Default episode-aware reward hook shared by the trainer and plugins."""
+    raw_rewards = [sample.get_reward_value(args) for sample in samples]
+    estimator = args.advantage_estimator
+    if estimator in {"grpo", "gspo", "cispo", "reinforce_plus_plus_baseline"} and args.rewards_normalization:
+        normalized = normalize_group_rewards_by_rollout(
+            samples,
+            raw_rewards,
+            n_samples_per_prompt=args.n_samples_per_prompt,
+            normalize_std=estimator != "reinforce_plus_plus_baseline" and args.grpo_std_normalization,
+        )
+        return raw_rewards, normalized
+    return raw_rewards, raw_rewards
 
 
 def normalize_group_rewards_by_rollout(
@@ -57,25 +92,10 @@ def normalize_group_rewards_by_rollout(
     if not samples:
         return []
 
-    chunk_size = max(int(n_samples_per_prompt), 1)
-    groups: OrderedDict[object, list[int]] = OrderedDict()
-    for position, sample in enumerate(samples):
-        group_index = getattr(sample, "group_index", None)
-        group_key = ("group", group_index) if group_index is not None else ("legacy", position // chunk_size)
-        groups.setdefault(group_key, []).append(position)
+    import torch
 
     normalized = [0.0] * len(samples)
-    for positions in groups.values():
-        rollout_positions: OrderedDict[object, list[int]] = OrderedDict()
-        for position in positions:
-            if not _has_valid_actor_tokens(samples[position]):
-                continue
-            rollout_id = getattr(samples[position], "rollout_id", None)
-            # An absent rollout id means an ordinary one-Sample rollout.  Never
-            # collapse all ``None`` ids into a single episode.
-            rollout_key = ("rollout", rollout_id) if rollout_id is not None else ("sample", position)
-            rollout_positions.setdefault(rollout_key, []).append(position)
-
+    for rollout_positions in actor_episode_groups(samples, n_samples_per_prompt):
         if not rollout_positions:
             continue
         episode_rewards: list[float] = []

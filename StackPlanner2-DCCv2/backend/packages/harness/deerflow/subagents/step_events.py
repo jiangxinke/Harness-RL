@@ -97,6 +97,11 @@ def capture_new_step_messages(
     dedup makes an unchanged re-yield a no-op. Returns the new cursor.
     """
     total = len(messages)
+    # Native summarization can replace a long history with a shorter one.
+    # Re-scan that snapshot once, then follow its new cursor. IDs deduplicate
+    # retained messages, including previously captured prefetch calls.
+    if total < processed_count:
+        processed_count = 0
     if total > processed_count:
         for message in messages[processed_count:total]:
             capture_step_message(message, captured, seen_ids)

@@ -541,6 +541,23 @@ def create_summarization_middleware(
         summary_output = configured_output_limit(summary_config, compressor=True)
         summary_available = max(1, int(summary_window) - summary_output - config.context_safety_margin)
         trim_tokens = min(trim_tokens, max(1, int(summary_available * 0.85)))
+    token_counter = partial(estimate_message_tokens, use_usage_metadata_scaling=True)
+    if extras.get("local_prompt_token_counting") is True:
+        context_model = (
+            model
+            if main_name == (config.model_name or default_name)
+            else create_chat_model(
+                name=main_name,
+                thinking_enabled=False,
+                app_config=resolved_app_config,
+                attach_tracing=False,
+            )
+        )
+        provider = getattr(context_model, "local_prompt_token_counter", None)
+        token_counter = provider() if callable(provider) else None
+        if not callable(token_counter):
+            raise ValueError("The main model did not provide its declared local prompt token counter")
+
     model = model.with_config(tags=["middleware:summarize"])
 
     kwargs: dict[str, Any] = {
@@ -548,7 +565,7 @@ def create_summarization_middleware(
         "trigger": trigger,
         "keep": retained,
         "trim_tokens_to_summarize": trim_tokens,
-        "token_counter": partial(estimate_message_tokens, use_usage_metadata_scaling=True),
+        "token_counter": token_counter,
         "preserve_initial_system_messages": preserve_initial_system_messages,
     }
     if config.summary_prompt is not None:

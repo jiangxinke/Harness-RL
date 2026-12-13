@@ -407,7 +407,15 @@ def restore_rng_state(state):
     return tuple(restore_rng_state(value) if isinstance(value, list) else value for value in state)
 
 
+def _check_legacy_scope(config):
+    if config.get("mode", "central-only") != "central-only" or config.get("role_overrides"):
+        raise ValueError("Use the StackPlanner training entry point for shared roles or routing overrides")
+    if config.get("advantage_protocol") == "classification-components-v2":
+        raise ValueError("Use the StackPlanner training entry point for classification-components-v2")
+
+
 def validate_rollout_environment(config):
+    _check_legacy_scope(config)
     with open(config["data_path"]) as handle:
         rows = [json.loads(line) for line in handle if line.strip()]
     if not rows:
@@ -416,6 +424,7 @@ def validate_rollout_environment(config):
     for path in {row.get("_training_config") for row in rows}:
         if path not in configurations:
             configurations[path] = json.loads(Path(path).read_text())
+        _check_legacy_scope(configurations[path])
         validate_actor_sampling(configurations[path])
     if config.get("advantage_protocol") == "classification-components-v1":
         from slime_plugins.stackplanner.classification_rewards import (
@@ -452,10 +461,60 @@ def validate_rollout_environment(config):
         client.session.close()
 
 
+def validate_dcc_training_data(config):
+    """Authenticate DCC rows in bundle batches without initializing the trainer."""
+    from collections import Counter, defaultdict
+
+    settings = {None: config}
+    groups = defaultdict(list)
+    for row in read_rows(config["data_path"]):
+        metadata = row.get("metadata", {})
+        if metadata.get("benchmark_task", {}).get("benchmark") not in {"dcc", "dcc_inline", "dcc_files"}:
+            continue
+        path = row.get("_training_config")
+        if path not in settings:
+            settings[path] = json.loads(Path(path).read_text())
+        bundle = metadata.get("dcc_bundle", {}).get("path")
+        reward_bundle = settings[path].get("reward_config", {}).get("bundle")
+        resolved = Path(bundle).expanduser().resolve() if bundle else None
+        if not reward_bundle or resolved != Path(reward_bundle).expanduser().resolve():
+            raise ValueError("native training reward bundle differs from its data row")
+        groups[resolved].append(row)
+
+    datasets = Counter()
+    for bundle, rows in groups.items():
+        from dcc_harness.data import Task
+        from slime_plugins.stackplanner.benchmark_data import prepare_training_rows
+
+        tasks = [Task.from_dict(row["metadata"]["benchmark_task"]) for row in rows]
+        expected_rows = prepare_training_rows(tasks, bundle=bundle)
+        for row, task, expected in zip(rows, tasks, expected_rows, strict=True):
+            metadata = row["metadata"]
+            for key in ("input_sha256", "source_task_sha256", "protocol", "reward_protocol", "dataset_plugin", "dcc_bundle"):
+                recorded = metadata.get(key)
+                if key == "dcc_bundle":
+                    recorded = {**recorded, "path": str(bundle)}
+                if recorded != expected["metadata"][key]:
+                    raise ValueError("native training metadata differs from verified task: " + key)
+            if row.get("prompt") != expected["prompt"]:
+                raise ValueError("native training prompt differs from verified public input")
+            # JSON scalars must keep their types, including boolean versus numeric labels.
+            try:
+                actual = json.dumps(json.loads(row["label"]), sort_keys=True, allow_nan=False)
+                gold = json.dumps(json.loads(expected["label"]), sort_keys=True, allow_nan=False)
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("invalid native training label") from None
+            if actual != gold:
+                raise ValueError("native training label differs from verified private gold")
+            datasets[task.metadata["dcc"]["dataset"]] += 1
+    return {"verified_rows": sum(datasets.values()), "datasets": dict(datasets)}
+
+
 def parse_arguments(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--server", required=True)
+    parser.add_argument("--validate-data-only", action="store_true", help="Verify native DCC bundles and exit before model loading")
     parser.add_argument("--endpoints", type=Path, help="private JSON list of {server, host} replicas")
     parser.add_argument(
         "--serving-node", help="SSH host when inference runs on a different node"
@@ -508,6 +567,10 @@ def main(argv=None):
         validate_resume_sampling_policy(sampling_policy, recovery_info)
     fully_async = resolve_async_mode(cfg, args.fully_async)
     validate_rollout_environment(cfg)
+    native_data = validate_dcc_training_data(cfg)
+    if args.validate_data_only:
+        print(json.dumps({"phase": "native_data_preflight", "native_data": native_data}), flush=True)
+        return
 
     from functools import partial
 

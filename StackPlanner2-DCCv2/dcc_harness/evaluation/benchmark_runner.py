@@ -141,6 +141,7 @@ def effective_app(settings: Settings, benchmark: str | None = None):
     # replacing models[0] leaves get_model_config() pointing at the template.
     payload = app.model_dump(mode="python")
     payload["models"][0].update(values)
+    payload["memory"].update(enabled=False, injection_enabled=False)
     app = AppConfig.model_validate(payload)
     if (
         app.summarization.model_name

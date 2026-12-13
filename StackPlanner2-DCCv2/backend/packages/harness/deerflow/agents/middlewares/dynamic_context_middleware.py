@@ -32,12 +32,15 @@ import asyncio
 import logging
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, override
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain.agents.middleware.types import ExtendedModelResponse, ModelCallResult, ModelRequest, ModelResponse
+from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
 from langgraph.runtime import Runtime
+from langgraph.types import Command
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -162,8 +165,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         """
         from deerflow.agents.lead_agent.prompt import _get_memory_context
 
-        injection_enabled = self._inject_memory and (self._app_config.memory.injection_enabled if self._app_config else True)
-        memory_context = _get_memory_context(self._agent_name, app_config=self._app_config) if injection_enabled else ""
+        memory_context = _get_memory_context(self._agent_name, app_config=self._app_config) if self._memory_injection_enabled() else ""
         current_date = datetime.now().strftime("%Y-%m-%d, %A")
 
         date_reminder = "\n".join(
@@ -243,8 +245,45 @@ class DynamicContextMiddleware(AgentMiddleware):
         )
         return messages
 
+    def _memory_injection_enabled(self) -> bool:
+        if not self._inject_memory:
+            return False
+        if self._app_config is None:
+            from deerflow.config.memory_config import get_memory_config
+
+            config = get_memory_config()
+        else:
+            config = self._app_config.memory
+        return config.enabled and config.injection_enabled
+
+    def _without_disabled_memory(self, messages: list, update: dict | None = None) -> dict | None:
+        """Remove only complete host-created memory triplets' hidden memory, never user text."""
+        if len(messages) < 3 or self._memory_injection_enabled():
+            return update
+        peers = None
+        removals = []
+        for msg in messages:
+            if not isinstance(msg, HumanMessage) or not (msg.id or "").endswith("__memory"):
+                continue
+            if not is_dynamic_context_reminder(msg) or not msg.additional_kwargs.get("hide_from_ui"):
+                continue
+            # The reducer replaces the date in place and appends the other two
+            # messages. Their IDs are stable, but adjacency isn't guaranteed.
+            if peers is None:
+                peers = {m.id: m for m in messages if isinstance(m, (SystemMessage, HumanMessage))}
+            base = msg.id.removesuffix("__memory")
+            date, user = peers.get(base), peers.get(f"{base}__user")
+            if isinstance(date, SystemMessage) and date.additional_kwargs.get("hide_from_ui") and _last_injected_date([date]) and isinstance(user, HumanMessage) and not is_dynamic_context_reminder(user):
+                removals.append(RemoveMessage(id=msg.id))
+        if not removals:
+            return update
+        return {"messages": removals + (update or {}).get("messages", [])}
+
     def _inject(self, state) -> dict | None:
-        messages = list(state.get("messages", []))
+        messages = state.get("messages", [])
+        return self._without_disabled_memory(messages, self._reminder_update(messages))
+
+    def _reminder_update(self, messages: list) -> dict | None:
         if not messages:
             return None
 
@@ -311,4 +350,41 @@ class DynamicContextMiddleware(AgentMiddleware):
                 "DynamicContextMiddleware: injection timed out (%.1fs); skipping memory/date injection for this turn",
                 _INJECT_TIMEOUT_SECONDS,
             )
-            return None
+            # A queued thread may never have started. Cleanup requires no I/O.
+            return self._without_disabled_memory(state.get("messages", []))
+
+    def _isolated_model_request(self, request: ModelRequest) -> tuple[ModelRequest, list[RemoveMessage]]:
+        state_messages = request.state.get("messages", [])
+        removed = {}
+        for messages in (state_messages, request.messages):
+            for removal in (self._without_disabled_memory(messages) or {}).get("messages", []):
+                removed[removal.id] = removal
+        if not removed:
+            return request, []
+        messages = [message for message in request.messages if message.id not in removed]
+        state = {**request.state, "messages": [message for message in state_messages if message.id not in removed]}
+        state_ids = {message.id for message in state_messages}
+        updates = [removal for identifier, removal in removed.items() if identifier in state_ids]
+        return request.override(messages=messages, state=state), updates
+
+    @override
+    def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelCallResult:
+        request, removals = self._isolated_model_request(request)
+        response = handler(request)
+        # Native history repair may replace all messages. Apply deletions as a
+        # separate reducer update after that replacement, preserving the response.
+        return ExtendedModelResponse(model_response=response, command=Command(update={"messages": removals})) if removals else response
+
+    @override
+    async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelCallResult:
+        request, removals = self._isolated_model_request(request)
+        response = await handler(request)
+        return ExtendedModelResponse(model_response=response, command=Command(update={"messages": removals})) if removals else response
+
+    @override
+    def after_agent(self, state, runtime: Runtime) -> dict | None:
+        return self._without_disabled_memory(state.get("messages", []))
+
+    @override
+    async def aafter_agent(self, state, runtime: Runtime) -> dict | None:
+        return self._without_disabled_memory(state.get("messages", []))

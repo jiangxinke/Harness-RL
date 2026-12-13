@@ -203,7 +203,7 @@ def _get_model_provider_func(
     return model_provider
 
 
-def wrap_model_provider_with_freeze(original_provider, args):
+def wrap_model_provider_with_freeze(original_provider, args, role="actor"):
     def wrapped_provider(
         pre_process=True,
         post_process=True,
@@ -219,7 +219,12 @@ def wrap_model_provider_with_freeze(original_provider, args):
                 provider_kwargs[key] = kwargs.get(key, None)
 
         model = original_provider(**provider_kwargs)
-        freeze_model_params(model, args)
+        if role == "actor" and getattr(args, "actor_lora_rank", 0):
+            from slime_plugins.peft.provider import install_lora
+
+            model = install_lora(model, args)
+        else:
+            freeze_model_params(model, args)
 
         return model
 
@@ -227,7 +232,7 @@ def wrap_model_provider_with_freeze(original_provider, args):
 
 
 def get_model_provider_func(args, role="actor"):
-    return wrap_model_provider_with_freeze(_get_model_provider_func(args, role), args)
+    return wrap_model_provider_with_freeze(_get_model_provider_func(args, role), args, role)
 
 
 def freeze_model_params(model: GPTModel, args: argparse.Namespace):

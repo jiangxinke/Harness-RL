@@ -24,6 +24,9 @@ python -B scripts/evaluate_sp_benchmarks.py \
 
 推理参数显式覆盖原生配置中的对应模型设置，并记录在 manifest；`--seed` 默认不固定，指定后传给模型。`--max-actions` 限制在原生支持范围（当前 2–20），越界直接报错而非被原生静默夹取。只接受一个明确记录的模型配置，避免其他角色/摘要使用未记录的模型。保留 `--thinking`、`--recover-qwen-tool-calls`，工具和技能仍由原生角色权限筛选。
 
+benchmark 派生配置会禁用用户长期记忆更新和注入；独立测评、数据集训练与配置检查均不继承用户历史。
+输入配置与当前任务的 SP 状态保持原样。
+
 benchmark 默认 `non_interactive=true`，不提供 `sp_ask_human`／`ask_clarification`。
 原生 Perception 和恢复流程不会强制转人工；可自行恢复的工具错误继续按已有预算处理，
 仍缺证据或未通过验证时保留未完成状态，不编造答案。此配置写入 manifest，改变交互策略

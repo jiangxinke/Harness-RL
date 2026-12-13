@@ -35,7 +35,10 @@ from deerflow.tools.types import Runtime
 
 logger = logging.getLogger(__name__)
 
-_ABSOLUTE_PATH_PATTERN = re.compile(r"(?<![:\w.])(?<!:/)/(?:[^\s\"'`;&|<>()]+)")
+# A later slash cannot begin a new absolute path inside a relative token such
+# as the XML selector `.//link:definitionArc`. Leading `//etc/passwd` still
+# matches from its first slash and remains subject to ordinary path checks.
+_ABSOLUTE_PATH_PATTERN = re.compile(r"(?<![:\w./])(?<!:/)/(?:[^\s\"'`;&|<>()]+)")
 # A ``{...}`` block holding a single identifier-like placeholder (e.g. ``{id}``
 # in a REST template or ``{port}`` in an f-string). Bash brace expansion such as
 # ``{passwd,shadow}`` or ``{,.bak}`` does NOT match (commas/dots/empty inner).
@@ -2197,7 +2200,7 @@ def grep_tool(
     except FileNotFoundError:
         return f"Error: Directory not found: {requested_path}"
     except NotADirectoryError:
-        return f"Error: Path is not a directory: {requested_path}"
+        return f"Error: Path is not a directory: {requested_path}. For grep use the parent directory as path and the filename as glob, or use read_file for exact lines."
     except re.error as e:
         return f"Error: Invalid regex pattern: {e}"
     except PermissionError:

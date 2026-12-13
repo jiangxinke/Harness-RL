@@ -259,6 +259,7 @@ async def infer_task(job):
     from dcc_harness.datasets.benchmark_plugins import (
         build_inputs,
         configure_dataset_app,
+        verify_public_source_files,
     )
     from dcc_harness.evaluation.benchmark_runner import failure_status
     from dcc_harness.evaluation.benchmarks import (
@@ -374,7 +375,7 @@ async def infer_task(job):
             ) as app,
             native_scope(app, user_id, abort),
         ):
-            inputs = build_inputs(plugin, task.public_input(), thread_id)
+            inputs = build_inputs(plugin, task.public_input(), thread_id, public_file_auditor=cfg.public_file_auditor)
             if job.get("execution_guidance"):
                 from slime_plugins.stackplanner.prompt_guidance import attach_public_guidance
 
@@ -384,7 +385,7 @@ async def infer_task(job):
                     **context,
                     "model_name": app.models[0].name,
                     "max_concurrent_subagents": cfg.max_parallel_delegates,
-                    **native_execution_budgets(cfg),
+                    **native_execution_budgets(cfg, public_files=task.files, app=app),
                 },
                 "context": context,
             }
@@ -435,14 +436,21 @@ async def infer_task(job):
                             + "\n"
                         )
 
-            await run_graph_safely(
-                execute(),
-                timeout=cfg.episode_timeout_seconds,
-                abort=abort,
-                run_id=run_id,
-            )
+            try:
+                await run_graph_safely(
+                    execute(),
+                    timeout=cfg.episode_timeout_seconds,
+                    abort=abort,
+                    run_id=run_id,
+                )
+            except Exception:
+                if cfg.public_file_auditor is not None:
+                    verify_public_source_files(task.public_input(), thread_id)
+                raise
             result["native_returned"] = True
             result["quote_review"] = quote_review_counts(quote_reviews)
+            if cfg.public_file_auditor is not None:
+                verify_public_source_files(task.public_input(), thread_id)
             try:
                 delivery, artifact = extract_delivery(
                     state, thread_id=thread_id, run_id=run_id, native_returned=True
@@ -465,6 +473,8 @@ async def infer_task(job):
                     else exc.status,
                     detail=type(exc).__name__,
                 )
+    except DeliveryError as exc:
+        result.update(status=exc.status, detail=type(exc).__name__)
     except Exception as exc:  # noqa: BLE001 -- preserve failed predictions in the fixed denominator.
         result.update(status=exception_status(exc), detail=type(exc).__name__)
     finally:
@@ -599,6 +609,8 @@ def main():
     from dcc_harness.evaluation.offline import task_identity
 
     cfg = json.loads(Path(args.config).read_text())
+    if cfg.get("mode", "central-only") != "central-only" or cfg.get("role_overrides"):
+        raise ValueError("This standalone evaluator supports central-only checkpoints without role overrides")
     args.syntax_grammar_backend = args.syntax_grammar_backend or cfg.get("frozen_syntax_grammar_backend")
     from slime_plugins.stackplanner.generate import (
         _load_training_config,
@@ -649,6 +661,7 @@ def main():
             ("report_recovery_max_attempts", 3), ("delegate_recovery_max_attempts", 3),
             ("capped_delegate_recovery_max_attempts", 2))},
         "prefetch_public_sources": cfg.get("prefetch_public_sources", False),
+        "public_file_auditor": cfg.get("public_file_auditor"),
         "selection_mode": json.loads(args.selection.read_text()).get("selection_mode", "fixed-21"),
         "selected_count": len(tasks),
         "full_selection_count": len(all_tasks),

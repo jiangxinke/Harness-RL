@@ -527,6 +527,20 @@ def test_experiment_b_allows_only_explicit_rollout_bootstrap():
         )
 
 
+def test_experiment_d_routes_both_roles_without_capability_hooks():
+    from slime_plugins.stackplanner.cli import build_slime_command
+
+    config = TrainingConfig.from_mapping(
+        {"run_id": "experiment-d", "experiment": "D", "mode": "shared-all-agents"}
+    )
+    router = RoleRouter(config.mode, POLICY_ROLES)
+    assert all(router.route(role).trainable for role in ("central", "researcher"))
+    command = build_slime_command(config)
+    assert "--custom-train-sample-transform-path" not in command
+    assert "--custom-megatron-before-train-step-hook-path" not in command
+    assert "--custom-megatron-train-batch-hook-path" not in command
+
+
 def test_experiment_b_cannot_silently_revert_to_old_non_decoupled_contract():
     with pytest.raises(ValueError, match="experiment B requires"):
         TrainingConfig.from_mapping(
@@ -556,3 +570,43 @@ def test_experiment_c_is_blocked_without_readable_probe_evidence():
                 "capability_gradient_router_function": "plugin.route",
             }
         )
+
+
+def test_joint_lora_keeps_export_and_resume_options_managed():
+    from slime_plugins.stackplanner.cli import build_slime_command
+
+    settings = {"run_id": "joint", "experiment": "D", "mode": "shared-all-agents", "finetune_method": "lora"}
+    config = TrainingConfig.from_mapping(settings)
+    assert {"actor_lora_rank", "actor_lora_targets", "finetune"} <= config.protected_custom_config_keys
+    assert "--save-hf" not in build_slime_command(config)
+    exported = TrainingConfig.from_mapping(dict(settings, lora_export_hf=True))
+    assert build_slime_command(exported).count("--save-hf") == 1
+    with pytest.raises(ValueError, match="lora_export_hf"):
+        TrainingConfig.from_mapping(dict(settings, lora_export_hf=True, export_hf_checkpoint=False))
+    for flag in ("--actor_lora_rank=4", "--finetun"):
+        with pytest.raises(ValueError, match="managed"):
+            TrainingConfig.from_mapping(dict(settings, extra_slime_args=[flag]))
+
+
+@pytest.mark.parametrize("kind", ["canonical", "fused"])
+def test_bridge_benchmark_requires_full_checkpoint_mode(kind):
+    from slime_plugins.stackplanner.cli import build_slime_command, resolve_config
+
+    args = ["--config", "configs/clause_joint.yaml", "--finetune-method", "lora", "--lora-type", kind,
+            "--tensor-parallel-size", "1", "--data-parallel-size", "2"]
+    with pytest.raises(ValueError, match="--checkpoint-save-mode full"):
+        resolve_config(args)
+    config, _, _ = resolve_config([*args, "--checkpoint-save-mode", "full"])
+    assert config.experiment is Experiment.BENCHMARK
+    command = build_slime_command(config)
+    assert command[command.index("--checkpoint-save-mode") + 1] == "full"
+    assert "--actor-lora-rank" in command and "--save-hf" not in command
+
+
+def test_joint_lora_template_uses_native_benchmark_runtime():
+    from slime_plugins.stackplanner import cli
+
+    config, _, _ = cli.resolve_config(["--config", "configs/qwen3_8b_joint_lora.yaml"])
+    assert config.experiment is Experiment.BENCHMARK and config.mode is TrainingMode.SHARED_ALL_AGENTS
+    assert config.bridge_lora and not config.fully_async and config.checkpoint_save_mode == "full"
+    assert cli._runtime_integration_check(config).ok and cli._topology_check(config).ok

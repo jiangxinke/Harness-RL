@@ -496,8 +496,6 @@ def get_log_probs_and_entropy(
 
     # Apply rollout temperature scaling to logits to match rollout-time log-probs.
     rollout_temperature = getattr(args, "rollout_temperature", 1.0)
-    if rollout_temperature != 1.0:
-        logits = logits / rollout_temperature
     logits = logits.contiguous()
     T = logits.size(0)
     device = logits.device
@@ -533,6 +531,7 @@ def get_log_probs_and_entropy(
         with_entropy_grad=with_entropy_grad,
         chunk_size=chunk_size,
         log_prob_keep_mask=top_p_keep_mask,
+        temperature=rollout_temperature,
     )
     log_prob_full = log_prob_full.squeeze(-1)  # [T, 1] -> [T]
 
@@ -1039,27 +1038,33 @@ def policy_loss_function(
             tis_func = load_function(args.custom_tis_function_path)
         else:
             tis_func = vanilla_tis_function
-        pg_loss, modified_response_masks, tis_metrics = tis_func(**tis_kwargs)
+        if args.use_tis:
+            pg_loss, modified_response_masks, tis_metrics = tis_func(**tis_kwargs)
 
-        # [decouple IS and rejection] Rebuild sum_of_sample_mean with
-        # modified_response_masks for numerator correction (rejected tokens
-        # zeroed in pg_loss). Denominators stay the precomputed per-rollout
-        # totals from ``rollout_mask_sums`` (based on original loss_masks) —
-        # same normalizer as the outer reducer, so pg_loss and the rest of the
-        # reported metrics live in the same per-rollout-mean space.
-        sum_of_sample_mean = get_sum_of_sample_mean(
-            total_lengths,
-            response_lengths,
-            modified_response_masks,
-            batch["rollout_mask_sums"],
-            args.calculate_per_token_loss,
-        )
+            # Rejected tokens change the numerator; keep the original
+            # per-rollout denominators for loss and metric normalization.
+            sum_of_sample_mean = get_sum_of_sample_mean(
+                total_lengths,
+                response_lengths,
+                modified_response_masks,
+                batch["rollout_mask_sums"],
+                args.calculate_per_token_loss,
+            )
+        else:
+            # Custom observation callbacks may reuse their tensor inputs as
+            # scratch space. Neither those writes nor their returned loss or
+            # rejection masks may enter training without explicit TIS.
+            tis_kwargs["pg_loss"] = pg_loss.detach().clone()
+            for key in ("train_log_probs", "rollout_log_probs", "loss_masks"):
+                tis_kwargs[key] = [value.detach().clone() for value in tis_kwargs[key]]
+            with torch.no_grad():
+                _, _, tis_metrics = tis_func(**tis_kwargs)
 
     # Determine pg_loss reducer: use custom if specified, otherwise default
     if getattr(args, "custom_pg_loss_reducer_function_path", None) is not None:
         custom_pg_loss_reducer_func = load_function(args.custom_pg_loss_reducer_function_path)
         # Determine which loss_masks to use for pg_loss reducer
-        pg_loss_masks = modified_response_masks if (args.get_mismatch_metrics or args.use_tis) else batch["loss_masks"]
+        pg_loss_masks = modified_response_masks if args.use_tis else batch["loss_masks"]
         pg_loss_reducer = custom_pg_loss_reducer_func(
             total_lengths, response_lengths, pg_loss_masks, args.calculate_per_token_loss
         )
@@ -1278,6 +1283,13 @@ def loss_function(
         - `logging_dict` has keys "keys" (list of str metric names) and
           "values" (1D tensor: [count, metric1, metric2, ...]).
     """
+    if batch.get("dp_padding"):
+        # Traverse the same model graph with zero dlogits, even on the final
+        # gradient-sync slot. Megatron divides by the returned count only
+        # for per-rollout loss, where that count must remain one.
+        count = logits.new_tensor(int(not args.calculate_per_token_loss), dtype=torch.int)
+        return logits[:0].float().sum(), count, {}
+
     # Fully masked/removed segments have no training tokens and must not dilute
     # the global per-token objective. Guard zero only after global reduction.
     num_tokens = sum(loss_mask.sum() for loss_mask in batch["loss_masks"])

@@ -169,12 +169,24 @@ def verified_samples(bundle: Path) -> tuple[dict, list[dict]]:
     manifest = json.loads((bundle / "manifest.json").read_text())
     data = (bundle / "public/samples.jsonl").read_bytes()
     if digest(data) != manifest["public_sha256"]:
-        raise ValueError("public samples changed after preparation; create a new bundle")
+        raise ValueError(
+            "public samples changed after preparation; create a new bundle"
+        )
     samples = read_jsonl(bundle / "public/samples.jsonl")
+    # Rules and documents can be shared by many samples. Authenticate every
+    # distinct reference once in this invocation, and compare every declared
+    # checksum, including conflicting declarations of the same reference.
+    # Keep this cache local so a later call always detects changed assets.
+    checksums = {}
     for item in samples:
         for asset in item["documents"] + item["rules"]:
-            if digest(loaders.inside(bundle, asset["path"]).read_bytes()) != asset["sha256"]:
-                raise ValueError(f"asset content changed: {asset['path']}")
+            reference = asset["path"]
+            if reference not in checksums:
+                checksums[reference] = digest(
+                    loaders.inside(bundle, reference).read_bytes()
+                )
+            if checksums[reference] != asset["sha256"]:
+                raise ValueError(f"asset content changed: {reference}")
     return manifest, samples
 
 

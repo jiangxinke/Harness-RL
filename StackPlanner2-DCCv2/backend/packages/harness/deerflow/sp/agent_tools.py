@@ -44,7 +44,7 @@ from deerflow.sp.memory import StackMemoryEntry, TaskMemoryStack
 from deerflow.sp.output_contract import output_contract_gaps
 from deerflow.sp.public_format_repair import augment_public_format_request, public_format_repair_update
 from deerflow.sp.recovery import artifact_array_token_cap_instruction, recovery_limit, source_audit_recovery_instruction
-from deerflow.sp.source_access import public_audit_completion_gaps, source_access_gaps
+from deerflow.sp.source_access import is_computational_file_audit, public_audit_completion_gaps, source_access_gaps
 from deerflow.sp.subagents import SPSubagentExecutorProtocol
 from deerflow.sp.subagents.dr2_adapter import is_data_processing_coder, observation_requires_code_recovery
 from deerflow.subagents.status_contract import (
@@ -1018,7 +1018,8 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
         gaps = [*source_access_gaps(state), *public_audit_completion_gaps(state)]
         sources = (state.get("sp_task_contract") or {}).get("source_requirements", {})
         target = sources.get("audit_agent") if isinstance(sources, Mapping) else None
-        if not gaps or target not in {"researcher", "reporter"}:
+        computational = is_computational_file_audit(state.get("sp_task_contract"))
+        if not gaps or (target not in {"researcher", "reporter"} and not computational):
             return None
         previous = cls._latest_delegate_observation(state, target_agent=target)
         limit = recovery_limit(state, "reporter") if target == "reporter" else cls._delegate_recovery_limit(previous, state)
@@ -1027,9 +1028,16 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
         tools = [candidate for candidate in request.tools if getattr(candidate, "name", None) == "sp_delegate"]
         if not tools:
             return None
-        tool_names = (["read_file", "ragflow_retrieve"] if sources.get("document_ids") else ["read_file", "grep"]) if target == "researcher" else ["read_file", "grep", "write_file", "str_replace"]
+        if computational:
+            tool_names = ["read_file", "grep", "bash"]
+        elif target == "researcher":
+            tool_names = ["read_file", "ragflow_retrieve"] if sources.get("document_ids") else ["read_file", "grep"]
+        else:
+            tool_names = ["read_file", "grep", "write_file", "str_replace"]
         metadata = {"tool_names": tool_names, "skill_names": sources.get("skill_names", [])}
-        stage = "research" if target == "researcher" else ("revision" if previous is not None else "reporting")
+        stage = "research" if target in {"researcher", "coder"} else ("revision" if previous is not None else "reporting")
+        if computational:
+            metadata.update(task_kind="data_processing", coder_task_kind="data_processing", requires_implementation=False)
         refs_instruction = ""
         recovery_instruction = ""
         if previous is not None:
@@ -1043,8 +1051,16 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
             content=(
                 "<sp-public-source-audit-required>\n"
                 "The required public source audit has not yet completed. The public contract already names its audit role; "
-                "do not repeat perception or route this evidence read to an unrelated coder. "
-                "Only sp_delegate is currently bound. Memory preflight is deferred while this public-source audit workflow proceeds; "
+                + (
+                    "This data-processing audit requires a successful native bash calculation, parsing step, or independent verification before completion; "
+                    "prefetched reads and grep alone do not satisfy execution. Preserve all original source files. "
+                    "Request concise computation with one command per bash call; avoid shell pipelines and status-masking suffixes. "
+                    "Use a quoted heredoc with actual line breaks for multiline Python, and read original files directly instead of shell substitutions. "
+                    "Prefer the Python standard library; optional third-party packages may be unavailable. "
+                    if computational
+                    else "do not repeat perception or route this evidence read to an unrelated coder. "
+                )
+                + "Only sp_delegate is currently bound. Memory preflight is deferred while this public-source audit workflow proceeds; "
                 "do not call sp_recall_memory or any other unbound tool, or insert a delayed preflight into audit recovery or delivery. "
                 f'Call sp_delegate exactly once with target_agent="{target}", stage="{stage}", {refs_instruction}metadata={json.dumps(metadata, ensure_ascii=False)}. '
                 "Ask that auditor to use its allowed native tools to read all source_requirements.files and all scoped source_requirements.document_ids, "

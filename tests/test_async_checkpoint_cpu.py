@@ -2,6 +2,7 @@
 
 import copy
 import importlib.util
+import json
 import sys
 import types
 from collections import Counter
@@ -54,12 +55,23 @@ class Future:
         self.done = False
         self.result = None
 
-    def get(self):
+    def run(self):
+        # Ordered actor calls execute once. An earlier exception belongs to its
+        # own ObjectRef, not every later call on that actor (including dispose).
         if not self.done:
             if self.predecessor is not None:
-                self.predecessor.get()
-            self.result = self.callback()
+                self.predecessor.run()
+            self.error = None
+            try:
+                self.result = self.callback()
+            except Exception as error:
+                self.error = error
             self.done = True
+
+    def get(self):
+        self.run()
+        if self.error is not None:
+            raise self.error
         return self.result
 
 
@@ -164,6 +176,7 @@ class Runtime:
             update_weights_interval=2,
             rollout_global_dataset=True,
             eval_interval=None,
+            skip_eval_before_train=False,
             check_weight_update_equal=False,
             prompt_data=None,
             n_samples_per_prompt=2,
@@ -223,6 +236,7 @@ class Runtime:
             raise StopAfterCheckpoint
 
     def eval(self, rollout_id):
+        assert self.engine_weight.item() == self.actor.weight.item()
         self.events.append(("eval", rollout_id))
 
     def check_weights(self, action):
@@ -235,7 +249,17 @@ class Runtime:
         self.events.append(("dispose",))
 
     def run(self, monkeypatch):
-        monkeypatch.setattr(self.driver.ray, "get", resolve)
+        fetched = set()
+
+        def get(value, *, timeout=None):
+            if timeout is not None:
+                self.events.append(("bounded_wait", timeout))
+            if value in self.generations:
+                assert value not in fetched, "the driver fetched the same rollout twice"
+                fetched.add(value)
+            return resolve(value)
+
+        monkeypatch.setattr(self.driver.ray, "get", get)
         monkeypatch.setattr(self.driver, "create_placement_groups", lambda args: dict(rollout=None))
         monkeypatch.setattr(self.driver, "create_rollout_manager", lambda args, pg: (self.manager, 4))
 
@@ -259,6 +283,43 @@ class Dataset:
 def trained_indices(runtime):
     model = runtime.critic if runtime.critic is not None else runtime.actor
     return [index for _, batch in model.trained for index in batch]
+
+
+def test_managed_resume_rejects_source_failure_after_async_model_commit(modules, monkeypatch, tmp_path):
+    from slime_plugins.stackplanner import cli
+
+    runtime = Runtime(modules, tmp_path / "checkpoint", depth=3)
+    save_model = runtime.actor.save_model
+    save_tensor = torch.save
+
+    def commit_model(rollout_id, force_sync=False):
+        save_model(rollout_id, force_sync=force_sync)
+        (runtime.directory / "latest_checkpointed_iteration.txt").write_text(f"{rollout_id}\n")
+
+    def fail_source_save(state, path, *args, **kwargs):
+        if "global_dataset_state_dict_" in str(path):
+            raise OSError("synthetic datasource save failure")
+        return save_tensor(state, path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.actor, "save_model", commit_model)
+        patch.setattr(torch, "save", fail_source_save)
+        with pytest.raises(OSError, match="datasource save failure"):
+            runtime.run(patch)
+
+    assert trained_indices(runtime) == [0, 1, 2, 3]
+    assert torch.load(runtime.actor.path(1), weights_only=True).item() == 2
+    assert (runtime.directory / "latest_checkpointed_iteration.txt").read_text() == "1\n"
+    assert not (runtime.directory / "rollout/global_dataset_state_dict_1.pt").exists()
+
+    raw = cli._read_mapping(ROOT / "configs/experiment_a_central.yaml")
+    raw.update(run_id="incomplete-resume", output_root=str(tmp_path),
+               resume_from=str(runtime.directory), extra_slime_args=[])
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(raw))
+    config, _, _ = cli.resolve_config(["--config", str(config_path)])
+    with pytest.raises(ValueError, match="matching global dataset checkpoint state"):
+        cli.build_slime_command(config)
 
 
 @pytest.mark.parametrize("eager", [False, True])
@@ -316,7 +377,8 @@ def test_dataset_snapshot_follows_synchronous_model_checkpoint(modules, monkeypa
 
 @pytest.mark.parametrize("interval", [1, 2, 3])
 @pytest.mark.parametrize("eager", [False, True])
-def test_default_prefetch_keeps_real_generation_weights(modules, monkeypatch, tmp_path, interval, eager):
+@pytest.mark.parametrize("eval_interval", [None, 2])
+def test_default_prefetch_keeps_real_generation_weights(modules, monkeypatch, tmp_path, interval, eager, eval_interval):
     runtime = Runtime(
         modules,
         tmp_path,
@@ -324,21 +386,38 @@ def test_default_prefetch_keeps_real_generation_weights(modules, monkeypatch, tm
         save_interval=None,
         update_weights_interval=interval,
         check_weight_update_equal=True,
-        eval_interval=2,
+        eval_interval=eval_interval,
     )
     runtime.run(monkeypatch)
 
     for rollout_id, group in runtime.generated:
-        updates = max(0, rollout_id - 1) // interval
+        # Prefetch starts before the preceding update. Aligned eval and periodic
+        # boundaries publish once, and no generation is relabelled or replayed.
+        publications = [0] + [
+            step for step in range(1, rollout_id) if step % interval == 0 or (eval_interval and step % eval_interval == 0)
+        ]
         for sample in group:
-            assert sample.metadata["generated_weight"] == updates * interval
-            assert sample.weight_versions == [f"publication-{updates + 1}"]
+            assert sample.metadata["generated_weight"] == publications[-1]
+            assert sample.weight_versions == [f"publication-{len(publications)}"]
         if rollout_id:
             assert runtime.events.index(("submit", "generate", rollout_id)) < runtime.events.index(
                 ("train", "actor", rollout_id - 1)
             )
     assert trained_indices(runtime) == list(range(12))
     assert runtime.events[-1] == ("dispose",)
+
+
+@pytest.mark.parametrize("eval_interval,steps", [(2, 2), (8, 4)])
+def test_only_last_eval_publishes_latest_actor(modules, monkeypatch, tmp_path, eval_interval, steps):
+    runtime = Runtime(
+        modules, tmp_path, num_rollout=steps, update_weights_interval=5,
+        eval_interval=eval_interval, skip_eval_before_train=True,
+    )
+    runtime.run(monkeypatch)
+
+    assert [event for event in runtime.events if event[0] == "eval"] == [("eval", steps - 1)]
+    assert runtime.publications == 2
+    assert runtime.engine_weight.item() == steps
 
 
 @pytest.mark.parametrize("role", ["actor", "critic"])
@@ -349,6 +428,26 @@ def test_model_save_failure_never_advances_dataset_checkpoint(modules, monkeypat
         runtime.run(monkeypatch)
 
     assert not list(tmp_path.glob("rollout/*.pt"))
+
+
+@pytest.mark.parametrize("steps,start,skip,expected", [
+    (0, 0, False, [0]), (0, 0, True, [0]), (1, 0, False, [0]), (1, 0, True, []), (2, 1, False, []),
+])
+def test_async_initial_eval_follows_weight_check_before_first_generation(
+    modules, monkeypatch, tmp_path, steps, start, skip, expected
+):
+    runtime = Runtime(
+        modules, tmp_path, num_rollout=steps, start_rollout_id=start, save_interval=None, eval_interval=4,
+        skip_eval_before_train=skip, check_weight_update_equal=True,
+    )
+    runtime.run(monkeypatch)
+
+    assert [event[1] for event in runtime.events if event[0] == "eval"] == expected
+    if expected:
+        assert runtime.events.index(("compare",)) < runtime.events.index(("eval", 0))
+        if steps:
+            assert runtime.events.index(("eval", 0)) < runtime.events.index(("submit", "generate", 0))
+    assert [rid for rid, _ in runtime.generated] == list(range(start, steps))
 
 
 def test_empty_training_range_does_not_consume_a_batch(modules, monkeypatch, tmp_path):
@@ -415,3 +514,138 @@ def test_model_only_checkpoints_retain_overlap_and_async_save(modules, monkeypat
         assert runtime.events.index(("submit", "generate", rollout_id)) < runtime.events.index(
             ("train", "actor", rollout_id - 1)
         )
+
+
+def test_failed_prefetch_does_not_publish_new_weights(modules, monkeypatch, tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    monkeypatch.setenv("SLIME_METRICS_JSONL", str(path))
+    runtime = Runtime(modules, tmp_path, num_rollout=3, save_interval=None, update_weights_interval=1)
+    generate = runtime.generate
+    attempts = []
+
+    def fail(rollout_id):
+        attempts.append(rollout_id)
+        if rollout_id == 1:
+            raise RuntimeError("prefetch failed")
+        return generate(rollout_id)
+
+    monkeypatch.setattr(runtime, "generate", fail)
+    with pytest.raises(RuntimeError, match="prefetch failed"):
+        runtime.run(monkeypatch)
+    assert runtime.publications == 1
+    assert len(runtime.actor.trained) == 1
+    assert attempts == [0, 1]
+    assert runtime.events[-1] == ("dispose",)
+    assert json.loads(path.read_text().splitlines()[-1])["metrics"]["perf/prefetch_wait_failed"] == 1
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_failed_training_disposes_after_pending_generation_without_masking_error(
+    modules, monkeypatch, tmp_path, cleanup_fails
+):
+    runtime = Runtime(modules, tmp_path, save_interval=None)
+    original = RuntimeError("optimizer failed")
+
+    def fail(*args):
+        raise original
+
+    def dispose():
+        runtime.events.append(("dispose",))
+        if cleanup_fails:
+            raise TimeoutError("worker drain timed out")
+
+    monkeypatch.setattr(runtime.actor, "async_train", fail)
+    monkeypatch.setattr(runtime, "dispose", dispose)
+    monkeypatch.setattr(runtime.driver, "finish_tracking", lambda args: runtime.events.append(("finish",)))
+    with pytest.raises(RuntimeError) as caught:
+        runtime.run(monkeypatch)
+
+    assert caught.value is original
+    assert runtime.publications == 1
+    assert [rid for rid, _ in runtime.generated] == [0, 1]
+    assert runtime.events[-2:] == [("dispose",), ("finish",)]
+    assert any(event[0] == "bounded_wait" and 0 < event[1] < 60 for event in runtime.events)
+
+
+def test_dispose_error_propagates_after_successful_training(modules, monkeypatch, tmp_path):
+    runtime = Runtime(modules, tmp_path, num_rollout=1, save_interval=None)
+
+    def fail():
+        raise RuntimeError("dispose failed")
+
+    monkeypatch.setattr(runtime, "dispose", fail)
+    monkeypatch.setattr(runtime.driver, "finish_tracking", lambda args: runtime.events.append(("finish",)))
+    with pytest.raises(RuntimeError, match="dispose failed"):
+        runtime.run(monkeypatch)
+    assert runtime.events[-1] == ("finish",)
+
+
+def test_timing_records_cover_last_checkpoint_and_separate_prefetch_wait(modules, monkeypatch, tmp_path):
+    path = tmp_path / "metrics.jsonl"
+    monkeypatch.setenv("SLIME_METRICS_JSONL", str(path))
+    runtime = Runtime(modules, tmp_path, num_rollout=2, save_interval=2, update_weights_interval=1)
+    runtime.run(monkeypatch)
+
+    rows = [json.loads(line)["metrics"] for line in path.read_text().splitlines()]
+    assert [row["phase/rollout_id"] for row in rows] == [0, 0, 0, 0, 1, 1]
+    for row, phase in zip(
+        rows,
+        ["initial_weight_publish", "rollout_wait", "prefetch_wait", "weight_publish", "checkpoint", "weight_publish"],
+        strict=True,
+    ):
+        assert row[f"perf/{phase}_time"] >= 0
+        assert "train/step" not in row and "rollout/step" not in row
+
+
+@pytest.mark.parametrize("use_critic", [False, True])
+def test_sync_driver_global_dataset_forces_nonfinal_model_save(
+    modules, monkeypatch, tmp_path, use_critic
+):
+    _, source_module = modules
+    sync_driver = load_module("sync_checkpoint_driver", ROOT / "slime/train.py")
+    runtime = Runtime(
+        (sync_driver, source_module),
+        tmp_path,
+        stop=1,
+        num_rollout=4,
+        save_interval=2,
+        use_critic=use_critic,
+        offload_train=False,
+        offload_rollout=False,
+        skip_eval_before_train=True,
+    )
+    runtime.actor.clear_memory = lambda: None
+    with pytest.raises(StopAfterCheckpoint):
+        runtime.run(monkeypatch)
+
+    assert ("save_model", "actor", 1, True) in runtime.events
+    if use_critic:
+        assert ("save_model", "critic", 1, True) in runtime.events
+    assert trained_indices(runtime) == [0, 1, 2, 3]
+    state = torch.load(
+        tmp_path / "rollout/global_dataset_state_dict_1.pt", weights_only=False
+    )
+    assert state["sample_index"] == 4 and state["sample_offset"] == 2
+    for event in runtime.events:
+        if event[0] == "save_model":
+            assert runtime.events.index(event) < runtime.events.index(
+                ("save_source", 1)
+            )
+
+
+@pytest.mark.parametrize("option,expected", [
+    (None, True), ("keep_old_actor", True), ("use_rollout_logprobs", False), ("use_tis", False),
+])
+def test_async_warns_once_about_uncorrected_prefetch(modules, monkeypatch, tmp_path, caplog, option, expected):
+    flags = {option: True} if option else {}
+    runtime = Runtime(modules, tmp_path, num_rollout=3, save_interval=None, loss_type="policy_loss", **flags)
+    runtime.run(monkeypatch)
+    assert caplog.text.count("without behavior correction") == int(expected)
+    assert trained_indices(runtime) == list(range(6))
+
+
+def test_async_rejects_adapter_only_publication_before_allocation(modules, monkeypatch, tmp_path):
+    runtime = Runtime(modules, tmp_path, actor_lora_sync="adapter")
+    with pytest.raises(ValueError, match="merged LoRA"):
+        runtime.run(monkeypatch)
+    assert not runtime.events

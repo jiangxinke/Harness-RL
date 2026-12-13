@@ -108,6 +108,14 @@ The setup is stored under `$HOME/.cache/harness-rl` by default. To use another
 location, set `SP_ENV_PREFIX`, `SP_SOURCE_ROOT`, or `SP_BUILD_CACHE` when running
 `make setup`.
 
+## Joint GRPO and LoRA
+
+Use the BENCHMARK experiment with shared policies for joint GRPO. The [LoRA guide](docs/peft.md)
+describes the optional Bridge dependency and the portable
+`configs/qwen3_8b_joint_lora.yaml` example. For DCC benchmarks, keep
+`--lora-sync merged` and use `--checkpoint-save-mode full` for compact Bridge
+checkpoints. Match the data-parallel size to the actor layout.
+
 ## Current training and evaluation workflow
 
 Use [the concise CLAUSE terminal guide](docs/clause_training.md). It covers
@@ -198,3 +206,62 @@ provider capability and preserves ordinary cancellation and request settings.
 The declaration alone enables nothing. Native scope, exact current-source,
 context, partial/blocked and existing format-budget guards remain mandatory.
 See [native backend usage and service probe](StackPlanner2-DCCv2/backend/README.md#opt-in-clause-syntax-decoding).
+
+### Actor and critic checkpoint directories
+
+PPO runs that save checkpoints require distinct effective actor and critic
+`save` directories in the existing Megatron role configuration. Shared initial
+`load` checkpoints remain supported. The launcher rejects save-directory aliases
+before creating training actors; it does not migrate an existing layout.
+
+### Rollout health-monitor shutdown
+
+Health-monitor shutdown waits for a bounded interval. A check that outlives that
+wait retains its thread and events until it exits; restarting cannot overlap
+that thread, and resuming cannot re-enable a stopping monitor. A health failure
+observed after stop is requested does not shut down or kill an engine. Active
+failure handling and the existing offload pause policy remain unchanged. The
+bounded wait does not guarantee that a remote request has completed, or make
+concurrent shutdown and engine termination atomic.
+
+### Optional HF checkpoint export
+
+Full-model training exports Hugging Face weights by default. Bridge LoRA
+saves compact checkpoints and requires `--lora-export-hf` to export a merged
+model. Leave global HF export enabled when requesting that extra copy. Set `export_hf_checkpoint: false`
+or pass `--no-export-hf-checkpoint` to omit the additional HF copy when saving
+full native checkpoints. This does not change native optimizer, RNG, or source
+save settings, or disk-based rollout weight publication.
+The `weights_only` mode requires `export_hf_checkpoint: true`.
+
+
+### Optional local prompt budgets
+
+DCC benchmark applications can explicitly declare local tokenizer/template pairs
+for frozen roles in their private app configuration:
+
+```yaml
+benchmark_prompt_tokenizers:
+  researcher: {tokenizer: ./local-tokenizer, template: qwen3}
+  summarizer: {tokenizer: ./local-tokenizer, template: qwen3}
+```
+
+This remains disabled for undeclared roles and rejects actor declarations. The
+initial implementation supports text-only Qwen3 chat-completions through the
+native Vllm provider, with an explicit boolean thinking setting and an unchanged
+default chat template. The declaration must match the service; it does not
+authenticate the remote tokenizer or template. Tokenizer loading is local only.
+
+The optional history counter can trigger summarization earlier. Before a declared
+role sends a request, a separate check counts the serialized messages and tool
+schemas, including the bounded protocol-correction variant, and preserves the
+configured answer reserve and safety margin. Unsupported inputs or an oversized
+request end the episode without replaying tools or retrying the same request.
+They never truncate tool bodies or reduce the answer budget. Compaction cannot
+guarantee that an indivisible tool batch will fit. Real task cancellation still
+propagates.
+
+Async final preflight uses the existing executor for declared local counting and
+rechecks episode abort before creating the model request. Cancellation can return
+while that local counter finishes; it cannot force-stop the CPU thread. Native
+history counting and synchronous calls keep their existing execution behavior.

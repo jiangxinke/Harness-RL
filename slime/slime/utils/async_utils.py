@@ -1,7 +1,24 @@
 import asyncio
 import threading
 
-__all__ = ["get_async_loop", "run"]
+__all__ = ["cancel_and_drain", "gather_or_cancel", "get_async_loop", "run"]
+
+
+async def cancel_and_drain(tasks):
+    for task in tasks:
+        if not task.done() and not getattr(task, "cancelling", lambda: 0)():
+            task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def gather_or_cancel(coros):
+    """Drain siblings before propagating an error on the persistent rollout loop."""
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return await asyncio.gather(*tasks)
+    except (Exception, asyncio.CancelledError):
+        await cancel_and_drain(tasks)
+        raise
 
 
 # Create a background event loop thread
@@ -22,13 +39,15 @@ class AsyncLoopThread:
 
 # Create one global instance
 async_loop = None
+_loop_lock = threading.Lock()
 
 
 def get_async_loop():
     global async_loop
-    if async_loop is None:
-        async_loop = AsyncLoopThread()
-    return async_loop
+    with _loop_lock:
+        if async_loop is None:
+            async_loop = AsyncLoopThread()
+        return async_loop
 
 
 def run(coro):

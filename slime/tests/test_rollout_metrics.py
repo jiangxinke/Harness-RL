@@ -5,15 +5,73 @@ import numpy as np
 import pytest
 import torch
 
-from slime.ray.rollout import _compute_top_p_kept_vocab_metrics
+from slime.ray.rollout import _compute_top_p_kept_vocab_metrics, _log_eval_rollout_data, compute_perf_metrics_from_samples
 from slime.utils.misc import decode_int32_meta_array
 from slime.utils.types import Sample
 
 NUM_GPUS = 0
 
 
+def test_request_latency_includes_streaming_and_reports_each_metric_coverage():
+    def span(name, **attrs):
+        return {"type": "span_end", "name": name, "attrs": attrs}
+
+    sample = Sample(response_length=3)
+    sample.trace = {
+        "events": [
+            span("sglang_generate", e2e_latency=1, queue_time=0, decode_throughput=False),
+            span("sglang_generate_stream", e2e_latency=3, queue_time=-1),
+            span("sglang_generate_stream", e2e_latency=float("nan")),
+            span("unrelated", e2e_latency=99),
+        ]
+    }
+    metrics = compute_perf_metrics_from_samples(Namespace(rollout_num_gpus=None), [sample], 4)
+    assert metrics["request/traced"] == 3
+    assert metrics["request/e2e_latency/count"] == 2
+    assert metrics["request/e2e_latency/median"] == 2
+    assert metrics["request/e2e_latency/p95"] == pytest.approx(2.9)
+    assert metrics["request/queue_time/count"] == 1
+    assert metrics["request/queue_time/p95"] == 0
+    assert "decode/throughput/mean" not in metrics
+
+
+@pytest.mark.parametrize("elapsed", [0, 1, 2])
+def test_carried_tool_time_does_not_produce_invalid_rates(elapsed):
+    args = Namespace(rollout_num_gpus=1)
+    sample = Sample(response_length=3, non_generation_time=2)
+    metrics = compute_perf_metrics_from_samples(args, [sample], elapsed)
+    assert metrics["non_generation_time/p95"] == 2
+    assert all(np.isfinite(value) and value >= 0 for value in metrics.values())
+    assert not any(key.endswith("_without_non_generation") for key in metrics)
+    assert compute_perf_metrics_from_samples(args, [], elapsed) == {"rollout_time": elapsed}
+
+
 def _make_args():
     return Namespace(sglang_speculative_algorithm=False, num_layers=2, moe_router_topk=2)
+
+
+@pytest.mark.unit
+def test_eval_group_metrics_respect_dataset_sampling_and_eval_rewards(monkeypatch):
+    args = Namespace(
+        custom_eval_rollout_log_function_path=None,
+        n_samples_per_eval_prompt=3,
+        n_samples_per_prompt=4,
+        log_passrate=True,
+        log_reward_category=None,
+        reward_key="train",
+        advantage_estimator="grpo",
+        wandb_always_use_train_step=False,
+    )
+    samples = [Sample(reward={"train": 0.0}, response_length=1) for _ in range(4)]
+    data = {"fixture": {"rewards": [1.0, 1.0, 0.0, 1.0], "samples": samples, "n_samples_per_eval_prompt": 2}}
+    monkeypatch.setattr("slime.ray.rollout.logging_utils.log", lambda *args, **kwargs: None)
+
+    metrics = _log_eval_rollout_data(0, args, data)
+
+    assert metrics["eval/fixture/reward/mean"] == metrics["eval/fixture"] == 0.75
+    assert metrics["eval/fixture/reward_groups/total"] == 2
+    assert metrics["eval/fixture/zero_std/count_1.0"] == 1
+    assert metrics["eval/fixture-pass@2"] == 1.0
 
 
 @pytest.mark.unit

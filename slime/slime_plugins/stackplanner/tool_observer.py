@@ -4,12 +4,52 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
-_TOOLS = frozenset({"bash", "read_file", "write_file", "str_replace"})
+_TOOLS = frozenset(
+    {
+        "bash",
+        "read_file",
+        "write_file",
+        "str_replace",
+        "ls",
+        "glob",
+        "grep",
+        "web_search",
+        "web_fetch",
+        "ragflow_retrieve",
+    }
+)
 _STATUSES = frozenset({"success", "error", "partial_success"})
+_ORIGIN = datetime.now(timezone.utc)
+
+
+def _event_offset(value: Any) -> float | None:
+    # Synchronous graph nodes can deliver a whole stream at once. Arrival
+    # times would make slow tools look instantaneous.
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.removesuffix("Z") + "+00:00" if value.endswith("Z") else value)
+        return (stamp - _ORIGIN).total_seconds() if stamp.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _message_time(event: Mapping) -> tuple[str | None, float | None]:
+    if "message_observed_at" in event:
+        value = event["message_observed_at"]
+        if type(value) in (int, float) and math.isfinite(value):
+            return "executor_capture", float(value)
+        return None, None
+    # Legacy messages have only parent-poll timestamps; retain their existing
+    # observation semantics without treating a missing new clock as zero.
+    value = _event_offset(event.get("occurred_at"))
+    return ("parent_delivery", value) if value is not None else (None, None)
 
 
 def _hash(kind: str, *parts: str) -> str:
@@ -35,16 +75,16 @@ class _Call:
     request_count: int = 0
     result_count: int = 0
     invalid_name: bool = False
+    requested_at: float | None = None
+    returned_at: float | None = None
+    requested_clock: str | None = None
+    returned_clock: str | None = None
 
     def evidence(self) -> tuple[str, int | None, bool]:
         statuses = self.statuses | {"success" if code == 0 else "error" for code in self.exit_codes}
         conflict = self.invalid_name or len(self.names) > 1 or len(statuses) > 1 or len(self.exit_codes) > 1
         paired = self.request_count == self.result_count == 1
-        status = (
-            next(iter(statuses))
-            if paired and len(self.names) == 1 and len(statuses) == 1 and not conflict
-            else "unknown"
-        )
+        status = next(iter(statuses)) if paired and len(self.names) == 1 and len(statuses) == 1 and not conflict else "unknown"
         if status == "success" and self.exit_codes != {0}:
             status = "unknown"
         exit_code = next(iter(self.exit_codes)) if len(self.exit_codes) == 1 else None
@@ -99,6 +139,8 @@ class ToolObserver:
                 value = _mapping(value)
                 call = self._call(task_hash, value.get("id"))
                 if call is not None:
+                    if not call.request_count:
+                        call.requested_clock, call.requested_at = _message_time(event)
                     call.request_count = 1
                     self._name(call, value.get("name"), required=True)
             return
@@ -107,6 +149,8 @@ class ToolObserver:
         call = self._call(task_hash, message.get("tool_call_id"))
         if call is None:
             return
+        if not call.result_count:
+            call.returned_clock, call.returned_at = _message_time(event)
         call.result_count = 1
         self._name(call, message.get("name"))
         if message.get("status") == "error":
@@ -142,6 +186,8 @@ class ToolObserver:
             0,
         )
         calls = []
+        intervals = []
+        clocks = set()
         for key in sorted(self._calls):
             call = self._calls[key]
             status, exit_code, conflict = call.evidence()
@@ -154,6 +200,12 @@ class ToolObserver:
             counts["unmatched_results"] += call.request_count == 0 and call.result_count == 1
             if paired:
                 counts[status] += 1
+            start, end = call.requested_at, call.returned_at
+            elapsed = None
+            if paired and not conflict and start is not None and end is not None and end >= start and call.requested_clock == call.returned_clock:
+                intervals.append((start, end))
+                clocks.add(call.requested_clock)
+                elapsed = end - start
             calls.append(
                 {
                     "episode_hash": self.episode_hash,
@@ -165,6 +217,20 @@ class ToolObserver:
                     "native_status": status,
                     "exit_code": exit_code,
                     "conflict_count": int(conflict),
+                    "observed_seconds": elapsed,
+                    "timing_source": call.requested_clock if elapsed is not None else None,
                 }
             )
-        return {"episode_hash": self.episode_hash, "counts": counts, "calls": calls}
+        # Overlapping tools occupy one interval of episode wall time.
+        covered = 0.0
+        previous = float("-inf")
+        for start, end in sorted(intervals):
+            covered += max(0.0, end - max(start, previous))
+            previous = max(previous, end)
+        return {
+            "episode_hash": self.episode_hash,
+            "counts": counts,
+            "calls": calls,
+            "observed_tool_seconds": covered if intervals and len(clocks) == 1 else None,
+            "timing_source": next(iter(clocks)) if len(clocks) == 1 else None,
+        }

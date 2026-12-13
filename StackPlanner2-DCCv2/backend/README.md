@@ -643,3 +643,62 @@ different supported issues may share one quotation and must remain distinct.
 The host neither deduplicates nor supplies quotations or replacement answers;
 original bytes, partial status, source/schema checks, calls and budgets remain
 unchanged. Missing provenance or no strong signal retains the ordinary prompt.
+
+Benchmark hosts may opt into a computational file auditor: an immutable inline
+public contract can designate `coder` with `task_kind="data_processing"` for
+original local files and no retrieval IDs. Native tools then permit arithmetic
+and parsing, and require successful execution evidence alongside full source
+reads and the actual final public payload. Conflicting model software flags
+cannot change the host's data task. Researcher permissions stay intact. The
+default uses the original auditor; RAG and CLAUSE do not support this override.
+RL train/eval configuration records `public_file_auditor` and checks original
+source bytes at execution boundaries. This option has offline regression
+coverage; it has no measured benchmark accuracy gain yet.
+The computational auditor is explicitly instructed to run a relevant native
+bash calculation, parsing step or verification before its raw final answer.
+Source prefetch and grep supply evidence but do not fulfil the existing Coder
+execution requirement. An actual successful tool result is still required;
+unsupported execution stays incomplete within the native recovery budgets.
+Its execution guidance recommends short direct commands and quoted heredocs for
+multiline Python, with real line breaks in the decoded tool argument. Shell
+pipelines, status-masking suffixes and nested substitutions can obscure failures
+or break quoting; they do not justify bypassing native execution verification.
+It also recommends Python's standard library because optional analysis packages
+may be unavailable in the command interpreter's environment.
+
+Local bash accepts relative XML descendant selectors such as
+`.//link:definitionArc` without mistaking their second slash for an absolute
+file path. Leading absolute paths, including `//etc/passwd`, retain the
+ordinary path checks. This only corrects command validation; XML parsing,
+source coverage, execution results and answer correctness still need checking.
+
+### Memory isolation on checkpoint resume
+
+Training and independent evaluation disable both persistent-memory switches.
+Dedicated hidden memory from older checkpoints is filtered at each model call,
+including direct model-node resume. Native history repair and terminal provider
+fallback preserve that cleanup without changing user messages or task memory.
+Interrupted or failed runs can retain their old checkpoint until they resume;
+a new isolated run does not cancel another run's queued memory updates.
+
+
+### Explicit local prompt counters
+
+Summarization uses its existing estimate unless the main model explicitly sets
+`local_prompt_token_counting: true` and provides a callable
+`local_prompt_token_counter()`. The middleware reuses that counter for trigger and
+retention decisions. Missing declared capability fails configuration.
+
+The DCC training proxy exposes this capability only for explicitly declared frozen
+Qwen3 roles. Its final request check also includes current tool schemas, reply
+reserve, safety margin and the provider's bounded repair prompt. Only supported
+text chat-completions with a matching local default template are covered;
+reasoning content, multimodal inputs and custom templates are rejected before
+transport. The caller owns service/template identity. A failed local budget does
+not authorize truncation, answer-budget reduction or tool replay. See the parent
+training README for the private application declaration.
+
+The async proxy offloads only its final optional local check to the existing
+executor and checks abort again before creating a request. Cancellation does not
+force-stop a running counter thread. History trigger/retention counting and
+synchronous calls retain their current execution behavior.

@@ -16,6 +16,7 @@ from slime.ray.train_actor import TrainRayActor
 from slime.utils import train_dump_utils
 from slime.utils.data import process_rollout_data
 from slime.utils.distributed_utils import get_gloo_group
+from slime.utils.local_metrics import measure_phase
 from slime.utils.logging_utils import init_tracking
 from slime.utils.memory_utils import clear_memory, print_memory
 from slime.utils.misc import Box
@@ -130,8 +131,9 @@ class MegatronTrainRayActor(TrainRayActor):
             self.load_other_checkpoint("teacher", args.opd_teacher_load)
 
         if self.args.keep_old_actor:
-            # Load old_actor checkpoint
-            self.load_other_checkpoint("old_actor", args.load)
+            if self._active_model_tag != "actor":
+                self._switch_model("actor")
+            self.weights_backuper.backup("old_actor")
             # Create rollout_actor as a copy of current actor
             if args.update_weights_interval == 1:
                 self.weights_backuper.backup("rollout_actor")
@@ -145,7 +147,11 @@ class MegatronTrainRayActor(TrainRayActor):
         update_weight_mode = self.args.update_weight_mode
         update_weight_transport = self.args.update_weight_transport
 
-        if update_weight_mode == "delta":
+        if getattr(args, "actor_lora_sync", None) == "adapter":
+            from slime_plugins.peft.sync import AdapterUpdater
+
+            update_weight_cls = AdapterUpdater
+        elif update_weight_mode == "delta":
             # Delta sync is disk-transport only: each engine's /pull_weights applies the published
             # deltas into a host-local checkpoint on every host it spans, and the engines reload
             # via vanilla update_weights_from_disk.
@@ -445,6 +451,8 @@ class MegatronTrainRayActor(TrainRayActor):
 
         if self.args.use_rollout_routing_replay:
             self.fill_routing_replay(data_iterator, num_microbatches, rollout_data)
+        elif self.args.use_routing_replay and not self.args.compute_advantages_and_returns:
+            raise ValueError("R2 needs the policy forward pass; enable compute_advantages_and_returns")
 
         with inverse_timer("train_wait"), timer("train"):
             if self.args.compute_advantages_and_returns:
@@ -473,9 +481,14 @@ class MegatronTrainRayActor(TrainRayActor):
                         )
                     )
 
-                self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
+                # Direct behavior probabilities bypass recomputation, but local
+                # routing replay still needs one pass to record expert choices.
+                record_routes = self.args.use_routing_replay and not self.args.use_rollout_routing_replay
                 can_reuse_log_probs_in_loss = (
                     len(num_microbatches) == 1
+                    # Zero-KL advantages still need a shape template before loss.
+                    # This batch key is selected centrally, even for a fully masked rank.
+                    and "rollout_log_probs" in rollout_data
                     and self.args.loss_type == "policy_loss"
                     and self.args.kl_coef == 0
                     and not self.args.use_rollout_logprobs
@@ -483,12 +496,13 @@ class MegatronTrainRayActor(TrainRayActor):
                     and not self.args.use_critic
                     and not self.args.keep_old_actor
                     and not self.args.use_opd
-                    and (not self.args.use_routing_replay or self.args.use_rollout_routing_replay)
+                    and not record_routes
                     and self.args.advantage_estimator != "gspo"
                 )
                 if (
-                    not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics
+                    not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics or record_routes
                 ) and not can_reuse_log_probs_in_loss:
+                    self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
                     if self.args.use_routing_replay:
                         if self.args.use_rollout_routing_replay:
                             os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
@@ -652,7 +666,14 @@ class MegatronTrainRayActor(TrainRayActor):
             exported_version = None
             self._exported_publication_version = None
             try:
-                self.weight_updater.update_weights()
+                # Rank zero enters the backend after admission has drained.
+                timing = (
+                    measure_phase("weight_backend", before_version, step_key="phase/prior_weight_version")
+                    if dist.get_rank() == 0
+                    else nullcontext()
+                )
+                with timing:
+                    self.weight_updater.update_weights()
                 if publication is not None and self.args.update_weight_mode == "full":
                     version = self.weight_updater.weight_version
                     if before_version is not None and version > before_version:
@@ -700,31 +721,40 @@ class MegatronTrainRayActor(TrainRayActor):
         self._exported_publication_version = None
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:
-        old_args = self.args.load, self.args.no_load_optim, self.args.no_load_rng, self.args.finetune
+        old_args = (
+            self.args.load,
+            self.args.no_load_optim,
+            self.args.no_load_rng,
+            self.args.finetune,
+            self.args.ckpt_step,
+        )
         self.args.load = path
         self.args.no_load_optim = True
         self.args.no_load_rng = True
         self.args.finetune = True
 
-        old_ckpt_step = None
-        if model_tag == "ref" and self.args.ref_ckpt_step is not None:
-            old_ckpt_step = self.args.ckpt_step
+        # The actor's resume step belongs to a different checkpoint. A None
+        # reference/teacher step must let its own tracker select the release.
+        if model_tag == "ref":
             self.args.ckpt_step = self.args.ref_ckpt_step
-        elif model_tag == "teacher" and self.args.opd_teacher_ckpt_step is not None:
-            old_ckpt_step = self.args.ckpt_step
+        elif model_tag == "teacher":
             self.args.ckpt_step = self.args.opd_teacher_ckpt_step
-
-        _, _ = load_checkpoint(
-            self.model,
-            None,
-            None,
-            checkpointing_context={},
-            skip_load_to_model_and_opt=False,
-        )
-        self.args.load, self.args.no_load_optim, self.args.no_load_rng, self.args.finetune = old_args
-
-        if old_ckpt_step is not None:
-            self.args.ckpt_step = old_ckpt_step
+        try:
+            _, _ = load_checkpoint(
+                self.model,
+                None,
+                None,
+                checkpointing_context={},
+                skip_load_to_model_and_opt=False,
+            )
+        finally:
+            (
+                self.args.load,
+                self.args.no_load_optim,
+                self.args.no_load_rng,
+                self.args.finetune,
+                self.args.ckpt_step,
+            ) = old_args
 
         self.weights_backuper.backup(model_tag)
         self._active_model_tag = model_tag

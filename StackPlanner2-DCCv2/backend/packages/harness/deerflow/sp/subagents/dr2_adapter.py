@@ -153,13 +153,33 @@ def _public_schema_delivery_contract(task: SPSubagentTask | None) -> Mapping[str
 
 def public_schema_delivery_instruction(task: SPSubagentTask) -> str | None:
     """Use the declared answer value as transport without changing its schema."""
+    from deerflow.sp.source_access import is_computational_file_audit
+
     contract = _public_schema_delivery_contract(task)
     if contract is None:
         return None
+    execution = ""
+    if task.subagent_type == "coder" and is_computational_file_audit(contract):
+        execution = (
+            "<public-computational-audit-execution>\n"
+            "This host-designated data-processing audit requires observable execution before completion. "
+            "You must call the native bash tool for a calculation, parsing step, or independent verification relevant to the original audit. "
+            "Prefetched reads and grep results alone do not satisfy this execution requirement. "
+            "Echoing a preselected answer is not a computational check. Keep all original source files unchanged. "
+            "A business violation can be a valid audit finding; command errors or masked exit statuses are not successful execution. "
+            "Keep calculations concise: use one command per bash call and avoid shell pipelines or unconditional suffixes that mask exit status. "
+            "For multiline Python, use a quoted heredoc with actual line breaks in the decoded command; "
+            "do not place literal backslash-n sequences inside a Python -c string. "
+            "Read source files directly from Python instead of interpolating their contents through shell command substitutions. "
+            "Prefer the Python standard library (for example pathlib, re, json or xml.etree.ElementTree); optional third-party packages may be unavailable. "
+            "Obtain a successful execution-tool result before returning the original public final value. "
+            "If execution remains unavailable or fails, return the ordinary honest partial/blocked failure envelope with the concrete gap.\n"
+            "</public-computational-audit-execution>\n"
+        )
     mode = contract.get("output_parse_mode", "json")
     shape = "the raw JSON value matching context_refs.task_contract.output_schema, not a JSON string containing that value" if mode == "json" else "the exact raw text value matching context_refs.task_contract.output_schema"
     return (
-        "<public-schema-final-delivery>\n"
+        execution + "<public-schema-final-delivery>\n"
         "For a successful completed audit, return only " + shape + ". "
         "Do not wrap the successful final answer in summary/artifact_content/artifact_metadata, Markdown, code fences, or a file receipt. "
         "This task-specific successful-final transport replaces generic SP envelope and file-receipt instructions. "
@@ -1011,7 +1031,11 @@ def _has_schema_artifact_content(content: Any, task: SPSubagentTask | None) -> b
 
 
 def _requires_inline_file_audit_payload(task: SPSubagentTask | None) -> bool:
+    from deerflow.sp.source_access import is_computational_file_audit
+
     contract = _public_schema_delivery_contract(task)
+    if task is not None and task.subagent_type == "coder":
+        return is_computational_file_audit(contract)
     if task is None or task.subagent_type != "researcher" or contract is None or contract.get("delivery_mode") != "inline":
         return False
     required = contract.get("source_requirements")

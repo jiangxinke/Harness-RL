@@ -90,7 +90,7 @@ def _wait_server_healthy(base_url, api_key, is_process_alive):
     with requests.Session() as session:
         while True:
             try:
-                response = session.get(f"{base_url}/health_generate", headers=headers)
+                response = session.get(f"{base_url}/health_generate", headers=headers, timeout=5)
                 if response.status_code == 200:
                     break
             except requests.RequestException:
@@ -333,6 +333,11 @@ class SGLangEngine(RayActor):
             if response is not None:
                 response.raise_for_status()
         kill_process_tree(self.process.pid)
+
+    def update_lora(self, action, name, path, version):
+        from slime_plugins.peft.sync import engine_update
+
+        return engine_update(self, action, name, path, version)
 
     def get_weight_version(self):
         if self.node_rank != 0:
@@ -585,6 +590,11 @@ def _compute_server_args(
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
+    if getattr(args, "actor_lora_sync", None) == "adapter":
+        from slime_plugins.peft.config import HF_NAMES, actor_targets
+
+        kwargs.update(enable_lora=True, max_lora_rank=args.actor_lora_rank,
+                      lora_target_modules=[HF_NAMES[n] for n in actor_targets(args)])
     if args.fp16:
         kwargs["dtype"] = "float16"
     external_engine_need_check_fields = [k for k in kwargs.keys() if k not in _EXTERNAL_ENGINE_SKIP_CHECK_FIELDS]
@@ -628,6 +638,10 @@ def _compute_server_args(
         kwargs["cuda_graph_backend_prefill"] = "disabled"
 
     # for compatibility with old args
+    if getattr(args, "actor_lora_sync", None) == "adapter" and unused_keys.intersection(
+        {"enable_lora", "max_lora_rank", "lora_target_modules"}
+    ):
+        raise ValueError("Installed SGLang does not support the required adapter serving options")
     if len(unused_keys) > 0:
         logger.info(f"Warning: The following arguments is not supported in the current sglang: {unused_keys}.")
         for key in unused_keys:

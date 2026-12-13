@@ -833,6 +833,7 @@ class WebTools:
         self._permanent_http_failures: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._read_windows: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._semaphore = asyncio.Semaphore(8)
+        self._loading: dict[str, tuple[asyncio.Task, int]] = {}
 
     async def web_search(self, query: str, *, count: int = 8) -> dict[str, Any]:
         query = str(query).strip()[:1000]
@@ -993,6 +994,29 @@ class WebTools:
             self._permanent_http_failures.move_to_end(url)
             return {**cached_failure, "cached": True}
         if url not in self.pages:
+            # Share only the initial download and extraction. Each read keeps
+            # its own offset, output budget and read-progress accounting.
+            loading, readers = self._loading.get(url, (None, 0))
+            if loading is None:
+                loading = asyncio.create_task(self._load_page(url))
+            self._loading[url] = loading, readers + 1
+            try:
+                failure = await asyncio.shield(loading)
+            finally:
+                _, readers = self._loading[url]
+                if readers > 1:
+                    self._loading[url] = loading, readers - 1
+                else:
+                    del self._loading[url]
+                    if not loading.done():
+                        loading.cancel()
+                        await asyncio.gather(loading, return_exceptions=True)
+            if failure is not None:
+                return failure.copy()
+        return self._read_window(url, start, max_output_chars, output_size)
+
+    async def _load_page(self, url):
+        if url not in self.pages:
             try:
                 from .search_provider import wikipedia_page
 
@@ -1077,6 +1101,8 @@ class WebTools:
                 # Dead/blocked pages are normal web-agent observations. An
                 # unavailable search backend, in contrast, aborts the episode.
                 return {"url": url, "error": str(exc)}
+
+    def _read_window(self, url, start, max_output_chars, output_size):
         text = self.pages[url]
         start = max(0, int(start))
         if start >= len(text):

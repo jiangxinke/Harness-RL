@@ -79,6 +79,23 @@ def test_actual_native_bisected_source_reads_have_no_false_gap_at_empty_boundary
     assert source_access_gaps({"sp_task_contract": {"source_requirements": {"files": [{"path": "/mnt/user-data/uploads/rule.txt", "total_lines": 4}]}}, "sp_source_access": access}) == []
 
 
+def test_recovery_distinguishes_the_first_actual_gap_from_a_stale_run():
+    path = "/mnt/user-data/uploads/document.txt"
+    state = {
+        "sp_loop_run_id": "current",
+        "sp_task_contract": {"source_requirements": {"files": [{"path": path, "total_lines": 9}]}},
+        "sp_source_access": {"run_id": "current", "reads": {path: [[6, 7], [1, 3], [2, 4]]}},
+    }
+    [gap] = source_access_gaps(state)
+    assert "lines 5..5" in gap and "start_line=5" in gap
+    state["sp_source_access"]["reads"][path].append([5, 5])
+    [gap] = source_access_gaps(state)
+    assert "lines 8..9" in gap
+    state["sp_source_access"]["run_id"] = "older"
+    [gap] = source_access_gaps(state)
+    assert "lines 1..9" in gap
+
+
 def test_unbounded_terminal_newline_does_not_create_an_extra_observed_line():
     access = collect_source_access(_messages("read_file", {"path": "/mnt/user-data/uploads/rule.txt"}, "Original line\n"))
     assert access["reads"]["/mnt/user-data/uploads/rule.txt"] == [[1, 1]]

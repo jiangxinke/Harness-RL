@@ -163,39 +163,50 @@ def _next_actor():
 
 
 async def _post(client, url, payload, max_retries=60, headers=None):
-    retry_count = 0
-    while retry_count < max_retries:
+    if max_retries < 1:
+        raise ValueError("max_retries must allow at least one request")
+    for attempt in range(1, max_retries + 1):
         response = None
         try:
             response = await client.post(url, json=payload or {}, headers=headers)
             response.raise_for_status()
             content = await response.aread()
             try:
-                output = json.loads(content)
+                return json.loads(content)
             except json.JSONDecodeError:
-                output = content.decode() if isinstance(content, bytes) else content
-        except Exception as e:
-            retry_count += 1
-
-            if isinstance(e, httpx.HTTPStatusError):
-                response_text = e.response.text
-            else:
-                response_text = None
-
+                return content.decode() if isinstance(content, bytes) else content
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.HTTPStatusError) as exc:
+            # An interrupted read/write may already have started generation.
+            # Do not submit it again or spend a minute retrying bad inputs.
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            if attempt == max_retries or (status is not None and status < 500 and status not in (408, 429)):
+                raise
             logger.info(
-                f"Error: {e}, retrying... (attempt {retry_count}/{max_retries}, url={url}, response={response_text})"
+                "Retrying rollout POST after %s (attempt %d/%d)", status or type(exc).__name__, attempt, max_retries
             )
-            if retry_count >= max_retries:
-                logger.info(f"Max retries ({max_retries}) reached, failing... (url={url})")
-                raise e
-            await asyncio.sleep(1)
-            continue
         finally:
             if response is not None:
                 await response.aclose()
-        break
+        await asyncio.sleep(1)
 
-    return output
+
+def _make_client(concurrency, read_timeout):
+    return httpx.AsyncClient(
+        limits=httpx.Limits(max_connections=max(1, concurrency)),
+        timeout=httpx.Timeout(read_timeout, connect=10.0, pool=60.0, write=60.0),
+        trust_env=False,
+    )
+
+
+async def close_http_client():
+    """Release the manager's local connections and its owned POST actors."""
+    global _http_client, _post_actor_idx, _distributed_post_enabled
+    _post_actors.clear()
+    _post_actor_idx = 0
+    _distributed_post_enabled = False
+    client, _http_client = _http_client, None
+    if client is not None:
+        await client.aclose()
 
 
 def get_rollout_num_engines(args) -> int:
@@ -218,20 +229,17 @@ def init_http_client(args):
         return
 
     _client_concurrency = args.sglang_server_concurrency * num_engines
+    read_timeout = getattr(args, "sglang_router_request_timeout_secs", None) or None
     if _http_client is None:
-        _http_client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=_client_concurrency),
-            timeout=httpx.Timeout(None),
-            trust_env=False,  # internal SGLang comm only — never route through system proxy
-        )
+        _http_client = _make_client(_client_concurrency, read_timeout)
 
     # Optionally initialize distributed POST via Ray without changing interfaces
     if args.use_distributed_post:
-        _init_ray_distributed_post(args)
+        _init_ray_distributed_post(args, read_timeout)
         _distributed_post_enabled = True
 
 
-def _init_ray_distributed_post(args):
+def _init_ray_distributed_post(args, read_timeout):
     """Initialize one or more Ray async actors per node for HTTP POST.
 
     Uses NodeAffinitySchedulingStrategy to place actors on alive Ray nodes.
@@ -255,12 +263,7 @@ def _init_ray_distributed_post(args):
     @ray.remote
     class _HttpPosterActor:
         def __init__(self, concurrency: int):
-            # Lazy creation to this actor's event loop
-            self._client = httpx.AsyncClient(
-                limits=httpx.Limits(max_connections=max(1, concurrency)),
-                timeout=httpx.Timeout(None),
-                trust_env=False,  # internal SGLang comm only — never route through system proxy
-            )
+            self._client = _make_client(concurrency, read_timeout)
 
         async def do_post(self, url, payload, max_retries=60, headers=None):
             return await _post(self._client, url, payload, max_retries, headers=headers)
@@ -276,7 +279,7 @@ def _init_ray_distributed_post(args):
         for _ in range(args.num_gpus_per_node):
             actor = _HttpPosterActor.options(
                 name=None,
-                lifetime="detached",
+                max_task_retries=0,
                 runtime_env={"env_vars": add_default_ray_env_vars()},
                 scheduling_strategy=scheduling,
                 max_concurrency=per_actor_conc,
@@ -289,24 +292,23 @@ def _init_ray_distributed_post(args):
 
 
 async def post(url, payload, max_retries=60, headers=None):
-    # If distributed mode is enabled and actors exist, dispatch via Ray.
-    if _distributed_post_enabled and _post_actors:
-        try:
-            actor = _next_actor()
-            if actor is not None:
-                # Await the Ray ObjectRef directly. The previous
-                # `asyncio.to_thread(ray.get, obj_ref)` blocked an OS thread
-                # from the default ThreadPoolExecutor (capped at
-                # `min(32, cpu+4)`), which becomes a hard upper bound on the
-                # number of in-flight POSTs that can be waited on in parallel
-                # and produces large tail latencies under high concurrency.
-                obj_ref = actor.do_post.remote(url, payload, max_retries, headers=headers)
-                return await obj_ref
-        except Exception as e:
-            logger.info(f"[http_utils] Distributed POST failed, falling back to local: {e} (url={url})")
-            # fall through to local
+    actor = _next_actor() if _distributed_post_enabled else None
+    if actor is None:
+        return await _post(_http_client, url, payload, max_retries, headers=headers)
 
-    return await _post(_http_client, url, payload, max_retries, headers=headers)
+    # A submitted RPC may have already reached the server. Never repeat it
+    # locally on actor failure. Await directly without occupying a tool thread.
+    ref = actor.do_post.remote(url, payload, max_retries, headers=headers)
+    try:
+        return await ref
+    except asyncio.CancelledError:
+        import ray
+
+        try:
+            ray.cancel(ref)
+        except Exception as exc:
+            logger.warning("Could not cancel rollout POST (%s)", type(exc).__name__)
+        raise
 
 
 async def get(url):

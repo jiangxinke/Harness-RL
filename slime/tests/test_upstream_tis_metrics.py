@@ -49,6 +49,39 @@ def make_args(**overrides):
     return Namespace(**(values | overrides))
 
 
+@pytest.mark.parametrize("joint", [False, True])
+def test_team_policy_loss_only_updates_trainable_generated_positions(loss_module, joint):
+    from slime.utils.types import Sample
+    from slime_plugins.stackplanner.config import TrainingMode
+    from slime_plugins.stackplanner.routing import RoleRouter
+    from slime_plugins.stackplanner.trajectory import annotate_episode_samples
+
+    mode = TrainingMode.SHARED_ALL_AGENTS if joint else TrainingMode.CENTRAL_ONLY
+    router = RoleRouter(mode, ("researcher",))
+    samples = []
+    for role in ("central", "researcher"):
+        sample = Sample(tokens=[1, 2, 3, 4, 5], response_length=3, loss_mask=[1, 0, 1],
+                        rollout_log_probs=[-1., 0., -1.])
+        samples.extend(annotate_episode_samples(
+            [sample], rollout_id=7, group_index=0, episode_id="e", role=role, session_id=role,
+            mode=mode.value, model_version=None, trainable=router.route(role).trainable, reward=1.,
+        ))
+    args = make_args(entropy_coef=0., use_kl_loss=False)
+    masks = [torch.tensor(s.loss_mask, dtype=torch.float32) for s in samples]
+    batch = dict(total_lengths=[5, 5], response_lengths=[3, 3], loss_masks=masks,
+                 rollout_mask_sums=[sum(m.sum() for m in masks)] * 2,
+                 unconcat_tokens=[torch.tensor(s.tokens) for s in samples], advantages=[torch.ones(3)] * 2)
+    logits = torch.zeros(1, 10, 8, requires_grad=True)
+    batch["log_probs"] = [torch.full((3,), -torch.log(torch.tensor(8.)).item())] * 2
+    reducer = loss_module.get_sum_of_sample_mean(
+        batch["total_lengths"], batch["response_lengths"], masks, batch["rollout_mask_sums"], False
+    )
+    loss, _ = loss_module.policy_loss_function(args, batch, logits, reducer)
+    grad = torch.autograd.grad(loss, logits)[0].abs().sum(-1).reshape(2, 5)
+    assert (grad[0] > 0).tolist() == [False, True, False, True, False]
+    assert (grad[1] > 0).tolist() == [False, joint, False, joint, False]
+
+
 @pytest.mark.parametrize("name", BUILTINS)
 def test_builtin_weights_only_apply_with_use_tis(loss_module, name):
     callback = getattr(loss_module, name)
@@ -208,4 +241,90 @@ def test_ppo_preserves_raw_kl_and_masked_reward_shaping(loss_module, use_rollout
             next_value = values[token]
         torch.testing.assert_close(batch["advantages"][index], expected_advantages, rtol=1e-5, atol=1e-6)
         torch.testing.assert_close(batch["returns"][index], expected_advantages + values, rtol=1e-5, atol=1e-6)
+    assert not torch.cuda.is_initialized()
+
+
+@pytest.mark.parametrize("calculate_per_token_loss", [False, True])
+@pytest.mark.parametrize("custom_reducer", [False, True])
+def test_custom_mismatch_observer_keeps_inputs_loss_and_gradient(
+    loss_module, monkeypatch, calculate_per_token_loss, custom_reducer
+):
+    generator = torch.Generator().manual_seed(17)
+    logits = torch.randn(1, 8, 6, generator=generator)
+    args = make_args(
+        custom_tis_function_path="fixture.observer",
+        calculate_per_token_loss=calculate_per_token_loss,
+        custom_pg_loss_reducer_function_path="fixture.reducer" if custom_reducer else None,
+    )
+    batch = dict(
+        total_lengths=[8], response_lengths=[3],
+        unconcat_tokens=[torch.randint(0, 6, (8,), generator=generator)],
+        loss_masks=[torch.tensor([1.0, 0.0, 1.0])],
+        rollout_mask_sums=[torch.tensor(2.0)],
+        advantages=[torch.tensor([1.0, -2.0, -0.5])],
+    )
+    _, initial = loss_module.get_log_probs_and_entropy(
+        logits, args=args, unconcat_tokens=batch["unconcat_tokens"],
+        total_lengths=batch["total_lengths"], response_lengths=batch["response_lengths"],
+    )
+    batch["log_probs"] = [initial["log_probs"][0].detach()]
+    batch["rollout_log_probs"] = [batch["log_probs"][0] - torch.tensor([1.0, -1.0, 0.1])]
+    batch["ref_log_probs"] = [batch["log_probs"][0] - 0.2]
+    originals = {key: [item.clone() for item in batch[key]] for key in (
+        "loss_masks", "log_probs", "rollout_log_probs", "advantages", "ref_log_probs"
+    )}
+    callback_inputs = []
+    reducer_masks = []
+
+    def observer(**kwargs):
+        current = kwargs["args"]
+        pg = kwargs["pg_loss"]
+        metrics = {"tis": torch.full_like(pg, 2.0)}
+        callback_inputs.append(pg.requires_grad)
+        masks = [mask.clone() for mask in kwargs["loss_masks"]]
+        masks[0][0] = 0
+        if current.use_tis:
+            return pg * 2, masks, metrics
+        # An observation callback may reuse its scratch inputs in-place.
+        pg.mul_(9)
+        kwargs["loss_masks"][0].zero_()
+        kwargs["train_log_probs"][0].add_(5)
+        kwargs["rollout_log_probs"][0].sub_(5)
+        return pg, masks, metrics
+
+    def custom_pg_reducer(total, response, masks, per_token):
+        reducer_masks.append([mask.clone() for mask in masks])
+        return loss_module.get_sum_of_sample_mean(total, response, masks, None, per_token)
+
+    monkeypatch.setattr(loss_module, "load_function", lambda path: {
+        "fixture.observer": observer, "fixture.reducer": custom_pg_reducer
+    }[path])
+    reducer = loss_module.get_sum_of_sample_mean(
+        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"],
+        batch["rollout_mask_sums"], calculate_per_token_loss,
+    )
+
+    def run(**overrides):
+        leaf = logits.clone().requires_grad_()
+        loss, metrics = loss_module.policy_loss_function(
+            Namespace(**(vars(args) | overrides)), batch, leaf, reducer
+        )
+        return loss.detach(), torch.autograd.grad(loss, leaf)[0], metrics
+
+    base_loss, base_grad, _ = run()
+    observed_loss, observed_grad, metrics = run(get_mismatch_metrics=True)
+    torch.testing.assert_close(observed_loss, base_loss, rtol=0, atol=0)
+    torch.testing.assert_close(observed_grad, base_grad, rtol=0, atol=0)
+    assert torch.count_nonzero(base_grad) > 0 and callback_inputs == [False]
+    assert "tis" in metrics and not metrics["tis"].requires_grad
+    for key, expected in originals.items():
+        for actual, reference in zip(batch[key], expected, strict=True):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    if custom_reducer:
+        torch.testing.assert_close(reducer_masks[-1][0], originals["loss_masks"][0])
+
+    weighted_loss, weighted_grad, _ = run(use_tis=True)
+    assert callback_inputs[-1] is True
+    assert not torch.equal(weighted_loss, base_loss)
+    assert not torch.equal(weighted_grad, base_grad)
     assert not torch.cuda.is_initialized()

@@ -429,12 +429,17 @@ def _infer_table(frame: pd.DataFrame) -> pd.DataFrame:
     return pd.read_csv(StringIO(frame.to_csv(index=False)))
 
 
-def extract_table(prediction: str | list[dict], *, required_columns: list[str] | None = None) -> pd.DataFrame | None:
+def extract_table(
+    prediction: str | list[dict], *, required_columns: list[str] | None = None, infer_types: bool = True
+) -> pd.DataFrame | None:
     """Select one answer table by public columns, never by its cell values."""
+    def prepare(frame):
+        return _infer_table(frame) if infer_types else frame
+
     if isinstance(prediction, list):
         if not all(isinstance(row, dict) for row in prediction):
             return None
-        return _infer_table(pd.DataFrame(prediction))
+        return prepare(pd.DataFrame(prediction))
     if not isinstance(prediction, str):
         return None
     try:
@@ -442,7 +447,7 @@ def extract_table(prediction: str | list[dict], *, required_columns: list[str] |
         if isinstance(parsed, list):
             if not all(isinstance(row, dict) for row in parsed):
                 return None
-            return _infer_table(pd.DataFrame(parsed))
+            return prepare(pd.DataFrame(parsed))
     except (ValueError, TypeError):
         pass
     json_pattern = r"```json\s*\n(.*?)```"
@@ -470,11 +475,11 @@ def extract_table(prediction: str | list[dict], *, required_columns: list[str] |
         for frame in candidates:
             columns = [norm_column(column) for column in frame.columns]
             if len(columns) == len(required) and set(columns) == required:
-                return _infer_table(frame)
+                return prepare(frame)
     # Preserve Markdown-first / first-table precedence and existing header
     # alignment when no candidate has the exact public schema. Never merge
     # tables, remove extra columns, or unwrap raw API envelopes.
-    return _infer_table(candidates[0]) if candidates else None
+    return prepare(candidates[0]) if candidates else None
 
 
 def _preprocess(value: str, name: str) -> str:
@@ -534,6 +539,7 @@ def evaluate_widesearch(
     judge: Judge | None = None,
     judge_batch_size: int = 32,
     judge_max_batch_chars: int = 32000,
+    literal_cells: bool = False,
 ) -> dict[str, Any]:
     """Return official row/item metrics, with the judge protocol recorded.
 
@@ -544,6 +550,10 @@ def evaluate_widesearch(
     References and metric denominators are retained in full. A single large
     item is never truncated here.
     """
+    # Independent text curricula may contain identifiers such as NULL or
+    # zero-padded codes. Keep the reference CSV inference for benchmark runs.
+    if literal_cells and judge is not None:
+        raise ValueError("Literal text cells are limited to proxy scoring")
     if judge_batch_size < 1 or judge_max_batch_chars < 1:
         raise ValueError("WideSearch judge batch limits must be positive")
     result: dict[str, Any] = {
@@ -562,6 +572,9 @@ def evaluate_widesearch(
         "judge_max_batch_chars": judge_max_batch_chars if judge else None,
         "msg": "",
     }
+    if literal_cells:
+        result["evaluation_protocol"] = "literal_text_proxy"
+        result["table_input_protocol"] = "literal_cells_v1"
     required = evaluation["required"]
     unique = evaluation["unique_columns"]
     pipeline = evaluation["eval_pipeline"]
@@ -571,7 +584,7 @@ def evaluate_widesearch(
         # The harness attaches evidence separately to each native JSON row.
         # It is not part of the benchmark's answer table schema.
         prediction = [{key: value for key, value in row.items() if key != "citations"} for row in prediction]
-    response = extract_table(prediction, required_columns=required)
+    response = extract_table(prediction, required_columns=required, infer_types=not literal_cells)
     if response is None or response.empty:
         result["msg"] = "No response table"
         return result

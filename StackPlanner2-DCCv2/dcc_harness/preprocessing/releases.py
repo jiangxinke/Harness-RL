@@ -50,14 +50,22 @@ def validate_ready_bundle(bundle: Path) -> tuple[dict, list[dict]]:
         validate_sample_scopes(state, ids)
     for sample, task in zip(samples, tasks, strict=True):
         context = task["metadata"]["dcc"]
+        if not context["context_file"].startswith("public/contexts/"):
+            raise ValueError("task context must be a prepared public context file")
         content = inside(bundle, context["context_file"]).read_bytes()
         if digest(content) != context["context_sha256"]:
             raise ValueError("rendered context checksum differs")
         public_context = json.loads(content)
+        if public_context.get("schema_version") != 2:
+            raise ValueError("public context uses the old input contract; render tasks again")
+        if [rule["sha256"] for rule in public_context["rules"]] != [rule["sha256"] for rule in sample["rules"]]:
+            raise ValueError("rendered context differs from the prepared rules")
         if inline:
             text = inline_text(bundle, sample["documents"])
             if (
                 task["benchmark"] != "dcc_inline"
+                or not text
+                or digest(text.encode("utf-8")) != public_context.get("inline_document_sha256")
                 or task.get("document") != text
                 or text not in task["prompt"]
                 or public_context.get("document_mode") != "inline"

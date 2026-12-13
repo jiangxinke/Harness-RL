@@ -86,7 +86,8 @@ else:
             environment.requests.append(request.url.host)
             status = environment.status if request.url.host == "frozen.invalid" else 200
             if status != 200:
-                return httpx.Response(status, json={"error": {"message": "private provider failure text"}})
+                error = getattr(environment, "error", {"message": "private provider failure text"})
+                return httpx.Response(status, json={"error": error})
             return httpx.Response(200, json={
                 "id": "fixture", "object": "chat.completion", "created": 0, "model": "fixture",
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "fixture answer"},
@@ -203,6 +204,29 @@ else:
         assert records[0]["cache_read_tokens"] == 1
         assert provider_env.requests == ["frozen.invalid"]
 
+    @pytest.mark.parametrize("limits,window", [
+        ({}, 12000), ({"context_window": 16000}, 12000),
+        ({"context_window": 9000}, 9000), ({"profile": {"max_input_tokens": 7000}}, 7000),
+    ])
+    def test_aliases_bound_native_compression_to_rollout_window(provider_env, limits, window):
+        from deerflow.config.app_config import AppConfig
+
+        app = AppConfig.model_validate({
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "models": [{"name": "fixture", "model": "fixture", "use": "langchain_openai:ChatOpenAI", **limits}],
+            "summarization": {"enabled": True},
+        })
+        factory = make_factory(provider_env)
+        factory.config.max_context_tokens = 12000
+        factory.config.max_response_tokens = 900
+        with training.model_aliases(app, factory, {"researcher": "sp-researcher"}, thread_id="t", run_id="r") as routed:
+            assert len(routed.models) == 3
+            assert all(alias.context_window == window and alias.max_tokens == 900 for alias in routed.models)
+            summary = routed.summarization
+            assert summary.enabled and summary.output_token_reserve + summary.context_safety_margin < window
+        assert app.models[0].context_window == limits.get("context_window")
+        assert not training._PROVIDERS
+
     @pytest.fixture
     def episode_harness(tmp_path, monkeypatch, provider_env):
         from deerflow.config import paths
@@ -254,7 +278,8 @@ else:
                 try:
                     await researcher.ainvoke([HumanMessage(content="private prompt")])
                 except openai.APIStatusError:
-                    pass
+                    if environment.ending == "propagate":
+                        raise
                 if environment.ending == "policy_exception":
                     raise GraphRecursionError("policy budget exhausted")
                 if environment.ending == "valid":
@@ -275,6 +300,43 @@ else:
             SimpleNamespace(hf_checkpoint="fixture-checkpoint"), sample, {},
         ))
         return environment
+
+    @pytest.mark.parametrize("ending", ["policy_state", "policy_exception", "propagate"])
+    @pytest.mark.parametrize("error", [
+        {"message": "The input (990 tokens) is longer than the model's context length (800 tokens)."},
+        {"message": "The input 990 tokens is longer than model context 800"},
+        {"message": "private provider failure text", "code": "context_length_exceeded"},
+    ])
+    def test_context_overflow_is_removed_without_reward_or_retry(episode_harness, provider_env, ending, error):
+        episode_harness.ending = ending
+        episode_harness.config.infrastructure_failure_policy = "retry"
+        provider_env.status = 400
+        provider_env.error = error
+        [sample] = episode_harness.run()
+        assert sample.remove_sample and sample.loss_mask == [0]
+        failure = sample.metadata["infrastructure_failure"]
+        assert failure["kind"] == "context_overflow" and failure["retryable"] is False
+        assert failure["provider_errors"][0]["route"]["backend"] == "frozen"
+        assert provider_env.requests == ["127.0.0.1", "frozen.invalid"]
+        assert not provider_env.adapter.finished
+        assert set(provider_env.adapter.dropped) == set(provider_env.adapter.opened)
+        [path] = list(episode_harness.config.run_dir.rglob("failure.json"))
+        assert error["message"] not in path.read_text()
+        assert not list(episode_harness.config.run_dir.rglob("reward.json"))
+
+    @pytest.mark.parametrize("ending", ["policy_state", "valid"])
+    def test_context_failure_respects_fail_policy_and_recovered_deliveries(episode_harness, provider_env, ending):
+        episode_harness.ending = ending
+        episode_harness.score = 0.75
+        provider_env.status = 400
+        provider_env.error = {"code": "context_length_exceeded", "message": "private failure"}
+        if ending == "valid":
+            [sample] = episode_harness.run()
+            assert not sample.remove_sample and sample.reward == 0.75
+        else:
+            with pytest.raises(RuntimeError, match="provider context overflow"):
+                episode_harness.run()
+            assert set(provider_env.adapter.dropped) == set(provider_env.adapter.opened)
 
     @pytest.mark.parametrize("ending", ["policy_state", "policy_exception"])
     def test_real_episode_propagates_frozen_fail_marker(episode_harness, provider_env, ending):

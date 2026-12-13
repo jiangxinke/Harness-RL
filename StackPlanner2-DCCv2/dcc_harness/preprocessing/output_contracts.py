@@ -73,7 +73,18 @@ def _has_public_nba_instructions(body: str) -> bool:
     return True
 
 
-def public_output_contract(task: PublicTask) -> dict:
+def public_output_contract(task: PublicTask, *, public_file_auditor: str | None = None) -> dict:
+    if public_file_auditor is not None:
+        if public_file_auditor != "coder":
+            raise ValueError("public_file_auditor must be None or coder")
+        # Select before binding the immutable native contract. Plugin uploads
+        # and model metadata cannot supply or widen this execution profile.
+        contract = public_output_contract(task)
+        sources = contract.get("source_requirements", {})
+        if contract.get("delivery_mode") != "inline" or not sources.get("files") or sources.get("document_ids") != []:
+            raise ValueError("public_file_auditor requires a recognized inline file-only audit")
+        sources.update(audit_agent="coder", task_kind="data_processing")
+        return contract
     if task.benchmark == "clause":
         return {
             "delivery_mode": "artifact",

@@ -187,6 +187,54 @@ async def test_oversized_and_truncated_reads_keep_context_bounded_without_full_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("planned", [True, False])
+async def test_ranged_prefetch_keeps_each_visible_original_once(planned):
+    from langchain_core.messages import ToolMessage
+
+    calls, captured = [], []
+    lines = ["first", "second", "third", "fourth"]
+
+    @tool("read_file")
+    def read_file(path: str, description: str, start_line: int, end_line: int) -> str:
+        """Read the requested public lines."""
+        calls.append((start_line, end_line))
+        # Tool execution must be bracketed by request and result events even
+        # for truncated parents that never become model-visible evidence.
+        assert len(captured) == 2 * len(calls) - 1
+        assert captured[-1].tool_calls[0]["args"]["start_line"] == start_line
+        if end_line - start_line >= 2:
+            return "first\n... [truncated: incomplete range]"
+        return "\n".join(lines[start_line - 1 : end_line])
+
+    path = "/mnt/user-data/uploads/document.txt"
+    contract = {"source_requirements": {"files": [{"path": path, "total_lines": 4}]}}
+    state = {"messages": [HumanMessage(content="Audit the complete original.")]}
+    settings = SourcePrefetchSettings.from_config({
+        "sp_source_prefetch_enabled": True,
+        "sp_source_prefetch_tokenizer": "fixture",
+        "sp_source_prefetch_context_tokens": 12000,
+        "sp_source_prefetch_response_tokens": 1024,
+        "sp_source_prefetch_page_ends": {"document.txt": [2]} if planned else {},
+    })
+
+    def count(messages, tools):
+        assert not any("incomplete range" in m.content for m in messages)
+        return _counter(messages, tools)
+
+    await prefetch_public_sources(
+        state=state, tools=[read_file], middlewares=[], config={}, context={}, settings=settings,
+        contract=contract, capture=captured.extend, token_counter=count,
+    )
+    assert calls == ([(1, 2), (3, 4)] if planned else [(1, 4), (1, 2), (3, 4)])
+    assert [m.content for m in state["messages"] if isinstance(m, ToolMessage)] == ["first\nsecond", "third\nfourth"]
+    assert len(captured) == 2 * len(calls)
+    recorded = [m.model_dump() for m in captured]
+    assert collect_source_access(recorded)["reads"] == {}
+    mark_prefetch_model_visibility(state["messages"], recorded)
+    assert collect_source_access(recorded)["reads"] == {path: [[1, 2], [3, 4]]}
+
+
+@pytest.mark.asyncio
 async def test_native_tool_interceptor_is_used_and_can_refuse_prefetch():
     from langchain.agents.middleware import AgentMiddleware
     from langchain_core.messages import ToolMessage
@@ -318,3 +366,49 @@ async def test_prefetch_does_not_skip_sources_from_a_different_run():
         token_counter=_counter,
     )
     assert calls == [(1, 2)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hint_fits", [True, False])
+async def test_partial_prefetch_reports_only_the_actual_next_page_within_budget(hint_fits):
+    from langchain.agents.middleware import AgentMiddleware
+
+    class Summary(AgentMiddleware):
+        def _messages_for_trigger_count(self, messages, summary):
+            return messages
+
+        def token_counter(self, messages):
+            return 10 if len(messages) < 5 else 5000
+
+        def _should_summarize(self, messages, tokens):
+            return tokens >= 5000
+
+    calls = []
+
+    @tool("read_file")
+    def read_file(path: str, description: str, start_line: int, end_line: int) -> str:
+        """Read one real public page."""
+        calls.append((start_line, end_line))
+        return "first\nsecond"
+
+    def count(messages, tools):
+        assert len(messages) < 5, "A page rejected by summary triggers must not be tokenized"
+        if not hint_fits and "stopped before" in messages[0].content:
+            return 99999
+        return 100
+
+    path = "/mnt/user-data/uploads/document.txt"
+    settings = SourcePrefetchSettings("fixture", 12000, 1024, {"document.txt": [2]})
+    state = {"messages": [HumanMessage(content="Audit the original.")]}
+    contract = {"source_requirements": {"files": [{"path": path, "total_lines": 4}]}}
+    await prefetch_public_sources(
+        state=state, tools=[read_file], middlewares=[Summary()], config={}, context={},
+        settings=settings, contract=contract, token_counter=count,
+    )
+    assert calls == [(1, 2)]
+    assert len(state["messages"]) == 3
+    assert ('"start_line": 3, "end_line": 4' in state["messages"][0].content) is hint_fits
+    records = [message.model_dump() for message in state["messages"]]
+    mark_prefetch_model_visibility(state["messages"], records)
+    assert collect_source_access(records)["reads"] == {path: [[1, 2]]}
+    assert source_access_gaps({"sp_task_contract": contract, "sp_source_access": collect_source_access(records)})

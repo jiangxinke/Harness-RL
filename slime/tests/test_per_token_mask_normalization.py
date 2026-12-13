@@ -85,3 +85,56 @@ def test_rollout_mean_scaling_is_unchanged_with_removed_segment():
     torch.testing.assert_close(scaled,unscaled*3/2)
     assert int(count)==1
     assert float(log['values'][0])==0
+
+
+@pytest.mark.parametrize("per_token", [False, True])
+def test_uneven_dense_dp_matches_unpadded_loss_gradients_and_metrics(monkeypatch, per_token):
+    from slime.utils.dp_schedule import build_dp_schedule
+
+    args = options()
+    args.calculate_per_token_loss = per_token
+    args.use_dynamic_batch_size = args.pad_dp_microbatches = True
+    args.max_tokens_per_gpu = 2
+    args.balance_data = args.balance_by_flops = False
+
+    def run(dp):
+        monkeypatch.setattr(mpu, "get_data_parallel_world_size", lambda **kw: dp)
+        parallel = dict(dp_size=dp, cp_size=1, vpp_size=1, microbatch_group_size_per_vp_stage=1)
+        parts, batches, counts, sizes = build_dp_schedule(
+            args, parallel, [3] * 5, global_batch_size=2, rollout_indices=[0, 0, 0, 1, 1]
+        )
+        theta = torch.tensor(0.3, requires_grad=True)
+        losses, tokens, logs = [], [], []
+        for part, rank in zip(parts, batches, strict=True):
+            for mb in rank:
+                if mb:
+                    i = part[mb[0]]
+                    batch = training_batch(1)
+                    batch["rollout_mask_sums"] = torch.tensor([6.0 if i < 3 else 4.0])
+                    batch["advantages"] = [torch.tensor([i + 1.0, -0.5])]
+                else:
+                    batch = {"dp_padding": True}
+                logits = torch.stack([theta.expand(3), (-theta).expand(3)], dim=-1).unsqueeze(0)
+                loss, count, log = LOSS.loss_function(args, batch, counts[0], sizes[0], logits)
+                if not mb:
+                    assert int(count) == int(not per_token) and not log
+                    grad, = torch.autograd.grad(loss, logits, retain_graph=True)
+                    assert torch.equal(grad, torch.zeros_like(logits))
+                losses.append(loss)
+                tokens.append(count)
+                logs.append(log)
+
+        # Simulate Megatron's per-token divisor or microbatch and DP averaging.
+        total = sum(losses) / (sum(tokens) if per_token else counts[0] * dp)
+        total.backward()
+        report = CP.reduce_train_step_metrics(
+            logs, calculate_per_token_loss=per_token, step_global_batch_size=sizes[0],
+            cp_size=1, dp_with_cp_group=None,
+        )
+        return total.detach(), theta.grad, report
+
+    baseline, padded = run(1), run(2)
+    assert baseline[1].abs().item() > 0
+    torch.testing.assert_close(padded[0], baseline[0])
+    torch.testing.assert_close(padded[1], baseline[1])
+    assert padded[2] == pytest.approx(baseline[2])

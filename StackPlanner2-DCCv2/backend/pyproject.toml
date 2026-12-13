@@ -43,6 +43,8 @@ dev = [
     # TUI runtime dep (also declared as the deerflow-harness[tui] extra); kept in
     # the dev group so the terminal workbench can be run and tested locally / in CI.
     "textual>=0.80",
+    # Exercise real tokenizer return containers without adding model runtimes.
+    "transformers>=4.56.2,<5",
 ]
 
 [tool.pytest.ini_options]

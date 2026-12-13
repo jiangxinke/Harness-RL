@@ -73,7 +73,7 @@ def test_audit_rejects_checkpoint_that_lags_metrics(tmp_path: Path) -> None:
         audit_run(run)
 
 
-def _weights_run(tmp_path, monkeypatch):
+def _weights_run(tmp_path, monkeypatch, *, iteration=2):
     from types import SimpleNamespace
     from slime.backends.megatron_utils import hf_checkpoint_saver as saver
 
@@ -94,7 +94,7 @@ def _weights_run(tmp_path, monkeypatch):
         writer.finalize()
 
     monkeypatch.setattr(saver, "save_hf_model_to_path", export)
-    saver.save_latest_hf_model(SimpleNamespace(save=str(run / "checkpoints"), hf_checkpoint=str(origin)), None, iteration=2)
+    saver.save_latest_hf_model(SimpleNamespace(save=str(run / "checkpoints"), hf_checkpoint=str(origin)), None, iteration=iteration)
     return run
 
 
@@ -121,3 +121,130 @@ def test_weights_audit_rejects_truncated_shard_and_wrong_step(tmp_path, monkeypa
     shard.write_bytes(shard.read_bytes()[:-1])
     with pytest.raises(AuditError, match="HF checkpoint"):
         audit_run(run)
+def test_audit_does_not_count_legacy_critic_success_as_actor_update(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    records = []
+    for step in range(3):
+        records.extend(
+            [
+                {
+                    "metrics": {
+                        "train/step": step,
+                        "train/loss": 0.1,
+                        "train/optimizer_update_successful": 0,
+                    }
+                },
+                {
+                    "metrics": {
+                        "train/step": step,
+                        "train/critic-loss": 0.2,
+                        "train/critic-grad_norm": 1.0,
+                        "train/optimizer_update_successful": 1,
+                    }
+                },
+            ]
+        )
+    (run / "metrics/metrics.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    with pytest.raises(AuditError, match="found 0"):
+        audit_run(run)
+
+
+def test_legacy_critic_records_do_not_inflate_actor_duplicates(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    path = run / "metrics/metrics.jsonl"
+    with path.open("a", encoding="utf-8") as stream:
+        for step in range(3):
+            stream.write(
+                json.dumps(
+                    {
+                        "metrics": {
+                            "train/step": step,
+                            "train/critic-grad_norm": 1.0,
+                            "train/optimizer_update_successful": 1,
+                        }
+                    }
+                )
+                + "\n"
+            )
+    report = audit_run(run)
+    assert report["successful_optimizer_updates"] == 3
+    assert report["deduplicated_metric_records"] == 1
+
+
+def test_scheduler_counts_global_samples_rather_than_optimizer_updates(
+    tmp_path: Path,
+) -> None:
+    run = _make_run(tmp_path)
+    path = run / "metrics/metrics.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    for record in records:
+        record["metrics"]["train/global_batch_size"] = 8
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(AuditError, match="scheduler"):
+        audit_run(run)
+
+
+def test_scheduler_sample_count_accepts_deduplication_and_resumed_history(
+    tmp_path: Path,
+) -> None:
+    run = _make_run(tmp_path)
+    path = run / "metrics/metrics.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    for record in records:
+        record["metrics"]["train/global_batch_size"] = 8
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    common = run / "checkpoints/iter_0000002/common.pt"
+    state = torch.load(common, weights_only=False)
+    state["opt_param_scheduler"]["num_steps"] = 40
+    torch.save(state, common)
+    assert audit_run(run)["successful_optimizer_updates"] == 3
+
+
+def test_known_sample_counts_are_kept_when_legacy_steps_have_no_count(
+    tmp_path: Path,
+) -> None:
+    run = _make_run(tmp_path)
+    path = run / "metrics/metrics.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records[0]["metrics"]["train/global_batch_size"] = 8
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(AuditError, match="scheduler"):
+        audit_run(run)
+
+
+@pytest.mark.parametrize("count", [True, 0, -1, "8", 8.0])
+def test_audit_rejects_invalid_native_global_batch_size(tmp_path: Path, count) -> None:
+    run = _make_run(tmp_path)
+    path = run / "metrics/metrics.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records[0]["metrics"]["train/global_batch_size"] = count
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with pytest.raises(AuditError, match="invalid global batch size"):
+        audit_run(run)
+
+
+def test_weights_audit_uses_explicit_rollout_identity_for_uneven_updates(tmp_path, monkeypatch):
+    run = _weights_run(tmp_path, monkeypatch, iteration=1)
+    records = [
+        {
+            "metrics": {
+                "train/step": rollout * steps + step,
+                "train/rollout_id": rollout,
+                "train/step_in_rollout": step,
+                "train/steps_in_rollout": steps,
+                "train/optimizer_update_successful": 1,
+            }
+        }
+        for rollout, steps in enumerate([2, 1])
+        for step in range(steps)
+    ]
+    (run / "metrics/metrics.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records)
+    )
+    result = audit_run(run)
+    assert result["successful_optimizer_updates"] == 3
+    assert result["deduplicated_metric_records"] == 0
+    assert result["checkpoint"]["iteration"] == 1
+    assert result["checkpoint"]["resumable"] is False

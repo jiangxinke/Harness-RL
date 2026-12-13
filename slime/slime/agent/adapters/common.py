@@ -15,9 +15,11 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
 import aiohttp
@@ -25,6 +27,9 @@ from aiohttp import web
 
 from slime.agent.parsing import parse_model_output
 from slime.agent.trajectory import TrajectoryManager, TurnRecord
+from slime.backends.sglang_utils.response import parse_generate_response
+from slime.utils.types import Sample
+
 
 __all__ = ["TurnRecord"]
 
@@ -147,23 +152,40 @@ class BaseAdapter:
         *,
         tokenizer,
         sglang_url,
+        rollout_args: Any = None,
         tool_parser=None,
         reasoning_parser=None,
+        signal_terminal_sessions: bool = False,
         max_turns_per_sid: int | None = None,
+        max_concurrent_generations: int = 0,
         fork_threshold_tokens: int | None = None,
         debug_callback: Callable[..., None] | None = None,
         turn_annotator: Callable[..., dict[str, list[Any]]] | None = None,
         generation_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self.tokenizer = tokenizer
+        self.rollout_args = rollout_args
+        if getattr(rollout_args, "use_rollout_routing_replay", False):
+            for name in ("num_layers", "moe_router_topk"):
+                value = getattr(rollout_args, name, None)
+                if type(value) is not int or value <= 0:
+                    raise ValueError(f"R3 requires positive {name}")
         self.sglang_url = sglang_url.rstrip("/") if isinstance(sglang_url, str) else sglang_url
         self.tool_parser = tool_parser
         self.reasoning_parser = reasoning_parser
         self.store: dict[str, Any] = {}
         self.inflight: dict[str, set[asyncio.Task]] = {}
+        self._session_lock = threading.Lock()
+        self._drains = {}
+        self.signal_terminal_sessions = signal_terminal_sessions
         self.closed: set[str] = set()
         self._failed_sessions: set[str] = set()
+        if type(max_concurrent_generations) is not int or max_concurrent_generations < 0:
+            raise ValueError("max_concurrent_generations must be a nonnegative integer")
+        self.max_concurrent_generations = max_concurrent_generations
+        self._generation_client = None
         self.app = web.Application(client_max_size=64 * 1024 * 1024)
+        self.app.cleanup_ctx.append(self._generation_pool)
 
         # one manager shared across all sids; per-sid trees live inside it.
         # fork_threshold_tokens left None means the manager uses its own default.
@@ -184,6 +206,27 @@ class BaseAdapter:
         self.app.router.add_get("/healthz", _health)
         self.app.router.add_get("/v1/models", _health)
         self._register_routes(self.app)
+
+    async def _generation_pool(self, _app):
+        """One router client per serving loop. No cookies cross sessions."""
+        async def before_send(_client, ctx, _params):
+            dispatch = ctx.trace_request_ctx
+            if dispatch["sid"] in self.closed:
+                raise RuntimeError("session closed while waiting for generation")
+            dispatch["sent"] = True
+
+        trace = aiohttp.TraceConfig()
+        trace.on_request_headers_sent.append(before_send)
+        async with aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=self.max_concurrent_generations),
+            cookie_jar=aiohttp.DummyCookieJar(),
+            trace_configs=[trace],
+        ) as client:
+            self._generation_client = client
+            try:
+                yield
+            finally:
+                self._generation_client = None
 
     # -- wire hooks (subclass overrides) -------------------------------------
 
@@ -235,28 +278,53 @@ class BaseAdapter:
             annotation_context=dict(annotation_context or {}),
         )
 
-    async def shutdown_session(self, sid: str, *, wait_timeout: float = 5.0) -> None:
-        """Mark a sid closed and drain its in-flight turn tasks."""
-        self.closed.add(sid)
-        tasks = [t for t in self.inflight.pop(sid, ()) if not t.done()]
-        if not tasks:
-            self._sid_turn_count.pop(sid, None)
-            return
-
-        async def _drain() -> None:
-            _, pending = await asyncio.wait(tasks, timeout=wait_timeout)
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-
+    def _start_drain(self, sid, tasks, wait_timeout):
         loop = tasks[0].get_loop()
-        try:
-            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_drain(), loop))
-        except Exception:
-            self.logger.exception("[%s] sid=%s shutdown drain failed", self.log_prefix, sid)
-        finally:
+        if not loop.is_running():
+            raise RuntimeError("Cannot drain a session on a stopped adapter loop")
+        remaining = set(tasks)
+
+        def cancel_once():
+            # Both the timeout and a cancelled waiter can request an abort.
+            # Never cancel a second time while the handler is releasing its upstream request.
+            while remaining:
+                task = remaining.pop()
+                if not task.done() and not getattr(task, "cancelling", lambda: 0)():
+                    task.cancel()
+
+        async def drain():
+            try:
+                _, pending = await asyncio.wait(tasks, timeout=wait_timeout)
+                if pending:
+                    cancel_once()
+                    await asyncio.gather(*pending, return_exceptions=True)
+            finally:
+                with self._session_lock:
+                    self._drains.pop(sid, None)
+
+        return asyncio.run_coroutine_threadsafe(drain(), loop), loop, cancel_once
+
+    async def shutdown_session(self, sid: str, *, wait_timeout: float = 5.0) -> None:
+        """Seal admission and join the same drain even if a previous caller was cancelled."""
+        with self._session_lock:
+            self.closed.add(sid)
             self._sid_turn_count.pop(sid, None)
+            if sid not in self._drains:
+                tasks = tuple(self.inflight.get(sid, ()))
+                if not tasks:
+                    return
+                self._drains[sid] = self._start_drain(sid, tasks, wait_timeout)
+            future, loop, cancel_once = self._drains[sid]
+
+        try:
+            await asyncio.shield(asyncio.wrap_future(future))
+        except asyncio.CancelledError:
+            self._failed_sessions.add(sid)
+            try:
+                loop.call_soon_threadsafe(cancel_once)
+            except RuntimeError:
+                self.logger.warning("Adapter loop stopped during session cancellation")
+            raise
 
     async def finish_session(
         self,
@@ -333,7 +401,7 @@ class BaseAdapter:
             self.logger.exception("debug_callback failed (sid=%s)", sid)
 
     async def _run_turn(self, request: web.Request) -> web.StreamResponse:
-        """One full agent turn: translate -> sglang -> parse -> append -> respond.
+        """Translate, generate and flush a reply before recording its training turn.
 
         The wire-specific steps are delegated to the subclass hooks; the rest
         (sid resolution, closed/cap guards, inflight tracking, record_turn) is
@@ -342,17 +410,19 @@ class BaseAdapter:
         body = await request.json()
         self._preprocess_body(body)
         sid = self._session_id(request, body)
-        if sid in self.closed:  # session drained; refuse stragglers
-            self.logger.debug("[%s] sid=%s request after session closed", self.log_prefix, sid)
-            return web.Response(status=503, text="session closed")
-        capped = self._check_turn_cap(sid)
-        if capped is not None:
-            return capped
-
-        tok = self.tokenizer
-        s = self.store.setdefault(sid, Session())
         task = asyncio.current_task()
-        self.inflight.setdefault(sid, set()).add(task)
+        # The episode owner may close a session from another thread.
+        with self._session_lock:
+            if sid in self.closed:
+                self.logger.debug("[%s] sid=%s request after session closed", self.log_prefix, sid)
+                return web.Response(status=410 if self.signal_terminal_sessions else 503, text="session closed")
+            capped = self._check_turn_cap(sid)
+            if capped is not None:
+                return capped
+            s = self.store.setdefault(sid, Session())
+            self.inflight.setdefault(sid, set()).add(task)
+        tok = self.tokenizer
+        response_started = False
         t0 = time.monotonic()
         try:
             translated, tools_schema = self._translate(body)
@@ -404,11 +474,14 @@ class BaseAdapter:
             in_tok, out_tok = len(prompt_ids), len(turn.output_ids)
             stream = body.get("stream") is True or "text/event-stream" in request.headers.get("Accept", "")
 
-            # Flush the response before recording the trajectory: a client that
-            # disconnected during generation makes _respond raise here, and we
-            # must not record a turn the client never received.
+            # aiohttp normally sends buffered JSON after the handler returns.
+            # Finish both JSON and SSE writes while the session is still tracked
+            # so a failed write cannot leave a trainable turn for a later retry.
+            response_started = True
             try:
                 response = await self._respond(request, body, reply, in_tok, out_tok, stream)
+                await response.prepare(request)
+                await response.write_eof()
             except (ConnectionResetError, asyncio.CancelledError) as e:
                 self.logger.warning(
                     "[%s] sid=%s client disconnected before response flush: %s after %.1fs",
@@ -439,12 +512,24 @@ class BaseAdapter:
                 metadata={"sid": sid},
             )
             return response
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as exc:
             self._failed_sessions.add(sid)
             self.closed.add(sid)
+            # A closed session can never serve another turn. Report that on
+            # the first failure for clients that retry transient HTTP errors.
+            if (
+                self.signal_terminal_sessions
+                and not response_started
+                and not isinstance(exc, (asyncio.CancelledError, web.HTTPException))
+            ):
+                self.logger.warning("[%s] session interrupted (%s)", self.log_prefix, type(exc).__name__)
+                return web.Response(status=410, text="session interrupted")
             raise
         finally:
-            self.inflight.get(sid, set()).discard(task)
+            with self._session_lock:
+                self.inflight[sid].discard(task)
+                if not self.inflight[sid]:
+                    self.inflight.pop(sid)
 
 
 def sid_from_bearer(request: web.Request) -> str | None:
@@ -511,7 +596,7 @@ async def call_sglang_generate(
     adapter: BaseAdapter,
     session_id: str | None = None,
 ) -> TurnRecord:
-    """POST one turn to sglang /generate and pack the reply into a TurnRecord.
+    """Generate one turn, continuing interrupted R3 requests only with partial rollout.
 
     Module-level (not a method) so tests can monkeypatch it.
     """
@@ -532,38 +617,103 @@ async def call_sglang_generate(
         sp["max_new_tokens"] = min(int(sp.get("max_new_tokens", remaining_context)), remaining_context)
 
     sglang_url = adapter.sglang_url
-    rid = uuid.uuid4().hex
+    rid = None
     headers = {"X-SMG-Routing-Key": session_id} if session_id and session_id != "default" else None
+    client = getattr(adapter, "_generation_client", None)
     timeout = aiohttp.ClientTimeout(total=None, sock_read=900)
+    # R3 subset of THUDM/slime 2f4280e3. A continuation is part of this
+    # invocation, never a replay of the agent graph or its tool calls.
+    rollout_args = getattr(adapter, "rollout_args", None)
+    r3 = getattr(rollout_args, "use_rollout_routing_replay", False)
+    partial_rollout = r3 and getattr(rollout_args, "partial_rollout", False)
+    publication = None
+    if getattr(rollout_args, "actor_lora_sync", None) == "adapter":
+        from slime_plugins.peft.sync import active_adapter
+
+        publication = active_adapter(rollout_args)
+    # Keep the selected policy stable for every chunk of the same turn.
+    generation_kwargs = dict(getattr(adapter, "generation_kwargs", {}))
+    if publication and generation_kwargs.get("lora_path", publication["name"]) != publication["name"]:
+        raise ValueError("lora_path conflicts with the committed actor adapter")
+    captured = Sample(tokens=list(prompt_ids))
+    max_new_tokens = int(sp["max_new_tokens"])
+    metadata = {}
+    finish = "length"
+    dispatch = None
+    # Direct utility calls can run without the adapter application.
+    context = nullcontext(client) if client is not None else aiohttp.ClientSession()
     try:
-        async with (
-            aiohttp.ClientSession(timeout=timeout) as sess,
-            sess.post(
-                f"{sglang_url}/generate",
-                json={
-                    **getattr(adapter, "generation_kwargs", {}),
+        async with context as sess:
+            while captured.response_length < max_new_tokens:
+                rid = uuid.uuid4().hex
+                remaining = max_new_tokens - captured.response_length
+                payload = {
+                    **generation_kwargs,
                     "rid": rid,
-                    "input_ids": prompt_ids,
-                    "sampling_params": sp,
+                    "input_ids": captured.tokens,
+                    "sampling_params": {**sp, "max_new_tokens": remaining},
                     "return_logprob": True,
-                },
-                headers=headers,
-            ) as r,
-        ):
-            if r.status >= 400:
-                text = await r.text()
-                logger.warning(
-                    "[%s] sid=%s rid=%s sglang upstream %d: %.200s",
-                    adapter.log_prefix,
-                    session_id,
-                    rid,
-                    r.status,
-                    text,
-                )
-                raise RuntimeError(f"sglang upstream {r.status}: {text[:400]}")
-            data = await r.json(content_type=None)
-        turn = _turn_from_sglang_response(prompt_ids, data, rid=rid)
+                }
+                if publication:
+                    payload["lora_path"] = publication["name"]
+                if r3:
+                    payload["return_routed_experts"] = True
+                    if captured.response_length:
+                        start = len(captured.rollout_routed_experts)
+                        if start != len(captured.tokens) - 1:
+                            raise ValueError("R3 continuation must preserve every historical routing row")
+                        payload["routed_experts_start_len"] = start
+                # A continuation has a new rid. Cancellation in the pool queue or
+                # between chunks must never abort a completed or unsent request.
+                dispatch = {"sid": session_id, "sent": client is None}
+                async with sess.post(
+                    f"{sglang_url}/generate",
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
+                    trace_request_ctx=dispatch,
+                ) as r:
+                    if r.status >= 400:
+                        text = await r.text()
+                        logger.warning(
+                            "[%s] sid=%s rid=%s sglang upstream %d: %.200s",
+                            adapter.log_prefix, session_id, rid, r.status, text,
+                        )
+                        raise RuntimeError(f"sglang upstream {r.status}: {text[:400]}")
+                    data = await r.json(content_type=None)
+                dispatch = None
+                turn = _turn_from_sglang_response(captured.tokens, data, rid=rid, allow_abort=partial_rollout)
+                if publication and str(data["meta_info"].get("weight_version")) != str(publication["version"]):
+                    raise RuntimeError("Rollout adapter version differs from the committed actor")
+                if not r3:
+                    return turn
+                if len(turn.output_ids) > remaining:
+                    raise ValueError("SGLang output exceeds the remaining turn budget")
+                meta = data["meta_info"]
+                start = payload.get("routed_experts_start_len", 0)
+                if meta.setdefault("routed_experts_start_len", start) != start:
+                    raise ValueError("SGLang routed_experts_start_len differs from the request")
+                finish = turn.finish_reason
+                if turn.output_ids:
+                    if meta.get("routed_experts") is None:
+                        raise ValueError("SGLang must return routed_experts for R3")
+                    captured.append_response_tokens(
+                        rollout_args, tokens=turn.output_ids, log_probs=turn.output_log_probs, meta_info=meta
+                    )
+                    for key, values in turn.output_token_metadata.items():
+                        metadata.setdefault(key, []).extend(values)
+                if finish != "abort":
+                    break
+                if captured.response_length >= max_new_tokens:
+                    finish = "length"
+                    break
+                if not turn.output_ids:
+                    await asyncio.sleep(0.1)
     except (asyncio.CancelledError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+        if dispatch is None or not dispatch["sent"]:
+            # Cancellation or connection failure before dispatch has no upstream rid.
+            raise
+        # Abort on a separate client even when all generation slots are busy.
         # free the sglang slot eagerly on client cancel/timeout, else the
         # orphaned generation keeps occupying KV until its own length cap
         logger.debug("[%s] sid=%s rid=%s turn aborted: %s", adapter.log_prefix, session_id, rid, type(e).__name__)
@@ -574,10 +724,21 @@ async def call_sglang_generate(
             pass
         raise
 
-    return turn
+    routes = captured.rollout_routed_experts
+    return TurnRecord(
+        prompt_ids=list(prompt_ids),
+        output_ids=captured.tokens[len(prompt_ids) :],
+        finish_reason=finish,
+        output_log_probs=captured.rollout_log_probs or [],
+        output_token_metadata=metadata,
+        replay={"rollout_routed_experts": routes} if routes is not None else None,
+        weight_versions=captured.weight_versions,
+    )
 
 
-def _turn_from_sglang_response(prompt_ids: list[int], data: Any, *, rid: str | None = None) -> TurnRecord:
+def _turn_from_sglang_response(
+    prompt_ids: list[int], data: Any, *, rid: str | None = None, allow_abort: bool = False
+) -> TurnRecord:
     """Validate one ``/generate`` response before it enters a trajectory.
 
     The adapter requests exact rollout log probabilities.  Treat a missing or
@@ -587,61 +748,8 @@ def _turn_from_sglang_response(prompt_ids: list[int], data: Any, *, rid: str | N
     supported. Text is not re-tokenized: EOS and matched stop text may be hidden
     by the upstream detokenizer while their sampled ids must stay trainable.
     """
-    if not isinstance(data, dict) or not isinstance(data.get("meta_info"), dict):
-        raise RuntimeError("sglang response missing object meta_info")
+    output_ids, output_log_probs, finish = parse_generate_response(data, allow_abort=allow_abort)
     meta = data["meta_info"]
-    if "output_token_logprobs" not in meta or meta["output_token_logprobs"] is None:
-        raise RuntimeError("sglang response missing output_token_logprobs despite return_logprob=True")
-    pairs = meta["output_token_logprobs"]
-    if not isinstance(pairs, list):
-        raise RuntimeError("sglang output_token_logprobs must be a list")
-
-    output_ids: list[int] = []
-    output_log_probs: list[float] = []
-    for position, pair in enumerate(pairs):
-        if not isinstance(pair, (list, tuple)) or len(pair) < 2:
-            raise RuntimeError(f"sglang output_token_logprobs[{position}] must contain logprob and token id")
-        logprob, token_id = pair[0], pair[1]
-        if isinstance(token_id, bool) or not isinstance(token_id, int):
-            raise RuntimeError(f"sglang output_token_logprobs[{position}] has invalid token id {token_id!r}")
-        try:
-            output_log_probs.append(float(logprob))
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError(f"sglang output_token_logprobs[{position}] has invalid log probability {logprob!r}") from exc
-        output_ids.append(token_id)
-
-    if "output_ids" in data:
-        reference_ids = data["output_ids"]
-        if not isinstance(reference_ids, list):
-            raise RuntimeError("sglang output_ids must be a list when supplied")
-        for position, token_id in enumerate(reference_ids):
-            if isinstance(token_id, bool) or not isinstance(token_id, int):
-                raise RuntimeError(f"sglang output_ids[{position}] has invalid token id type")
-        if len(reference_ids) != len(output_ids):
-            raise RuntimeError(
-                "sglang output token/logprob count mismatch: "
-                f"{len(reference_ids)} output_ids vs {len(output_ids)} output_token_logprobs"
-            )
-        for position, (reference_id, logprob_id) in enumerate(zip(reference_ids, output_ids, strict=True)):
-            if reference_id != logprob_id:
-                raise RuntimeError(f"sglang output token/logprob id mismatch at output position {position}")
-
-    if "completion_tokens" in meta:
-        completion_tokens = meta["completion_tokens"]
-        if type(completion_tokens) is not int or completion_tokens < 0:
-            raise RuntimeError("sglang meta_info.completion_tokens must be a nonnegative integer when supplied")
-        if completion_tokens != len(output_ids):
-            raise RuntimeError(
-                "sglang completion token/logprob count mismatch: "
-                f"{completion_tokens} completion_tokens vs {len(output_ids)} output_token_logprobs"
-            )
-
-    finish_reason = meta.get("finish_reason")
-    if not isinstance(finish_reason, dict):
-        raise RuntimeError("sglang meta_info.finish_reason must be an object")
-    finish = finish_reason.get("type")
-    if finish not in ("stop", "length"):
-        raise RuntimeError(f"sglang response has incomplete or unsupported finish_reason {finish!r}")
     response_rid = meta.get("id")
     if response_rid is not None:
         if not isinstance(response_rid, str) or not response_rid:
@@ -650,8 +758,6 @@ def _turn_from_sglang_response(prompt_ids: list[int], data: Any, *, rid: str | N
             raise RuntimeError("sglang response id differs from the requested rid")
     call_id = rid if rid is not None else response_rid
     version = meta.get("weight_version")
-    if version is not None and (isinstance(version, bool) or not isinstance(version, (str, int)) or version == ""):
-        raise RuntimeError("sglang weight_version must be a nonempty string or integer")
     return TurnRecord(
         prompt_ids=list(prompt_ids),
         output_ids=output_ids,

@@ -1,17 +1,11 @@
-import logging
-
 from slime.utils.mask_utils import MultiTurnLossMaskGenerator
 from slime.utils.processing_utils import load_processor, load_tokenizer
 
 __all__ = ["generate_rollout"]
 
-logger = logging.getLogger(__name__)
-
-
 TOKENIZER = None
 PROCESSOR = None
 MASK_GENERATOR = None
-SAMPLE_PRINTED = False
 
 
 def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
@@ -29,7 +23,7 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
     assert not evaluation
     assert args.rollout_global_dataset
 
-    global TOKENIZER, PROCESSOR, MASK_GENERATOR, SAMPLE_PRINTED
+    global TOKENIZER, PROCESSOR, MASK_GENERATOR
     if TOKENIZER is None:
         TOKENIZER = load_tokenizer(args.hf_checkpoint, trust_remote_code=True)
 
@@ -41,8 +35,7 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
 
     samples = data_buffer.get_samples(args.rollout_batch_size)
 
-    for i, sample in enumerate(samples):
-        (sample,) = sample
+    for (sample,) in samples:
         messages = sample.prompt
         tools = sample.metadata.get("tools", None)
 
@@ -57,12 +50,6 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
         sample.tokens = token_ids
         sample.response_length = response_length
         sample.reward = 0
-        sample.loss_mask = loss_mask[-response_length:]
-
-        if i == 0 and not SAMPLE_PRINTED:
-            logger.info(
-                f"sft_rollout::generate_rollout example data: {sample=} (raw){messages=} (raw){token_ids=} (raw){loss_mask=} {response_length=}"
-            )
-            SAMPLE_PRINTED = True
+        sample.loss_mask = loss_mask[-response_length:] if response_length else []
 
     return samples

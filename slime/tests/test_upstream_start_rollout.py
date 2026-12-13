@@ -90,3 +90,39 @@ def test_fully_async_group_prefetch_factor_rejects_non_integer_cli_value(monkeyp
         parser.parse_args(["--rollout-batch-size", "1", "--fully-async-group-prefetch-factor", "1.5"])
 
     assert exc_info.value.code == 2
+
+
+@pytest.mark.parametrize("value", [None, 0, 2, -1])
+def test_fully_async_optional_lookahead(monkeypatch, value):
+    module = load_slime_arguments_module(monkeypatch)
+    parser = module.get_slime_extra_args_provider()(argparse.ArgumentParser())
+    argv = ["--rollout-batch-size", "1"]
+    if value is not None:
+        argv.extend(["--fully-async-max-ahead-groups", str(value)])
+    assert parser.parse_args(argv).fully_async_max_ahead_groups == value
+    args = make_slime_validate_args(fully_async_max_ahead_groups=value)
+    if value == -1:
+        with pytest.raises(ValueError, match="--fully-async-max-ahead-groups"):
+            module.slime_validate_args(args)
+    else:
+        module.slime_validate_args(args)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("explicit", [None, "custom.evaluate"])
+def test_continuous_training_defaults_to_native_eval(monkeypatch, custom, explicit):
+    module = load_slime_arguments_module(monkeypatch)
+    rollout = "custom.train" if custom else "slime.rollout.fully_async_rollout.generate_rollout_fully_async"
+    args = make_slime_validate_args(rollout_function_path=rollout, eval_function_path=explicit)
+    module.slime_validate_args(args)
+    expected = rollout if custom else "slime.rollout.sglang_rollout.generate_rollout"
+    assert args.eval_function_path == (explicit or expected)
+    assert args.rollout_function_path == rollout
+
+
+@pytest.mark.parametrize("kind", ["canonical", "fused"])
+def test_native_bridge_rejects_weights_only_save(monkeypatch, kind):
+    module = load_slime_arguments_module(monkeypatch)
+    args = make_slime_validate_args(checkpoint_save_mode="weights_only", actor_lora_rank=4, actor_lora_type=kind)
+    with pytest.raises(ValueError, match="checkpoint-save-mode full"):
+        module.slime_validate_args(args)

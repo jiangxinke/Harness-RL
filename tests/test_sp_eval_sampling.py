@@ -27,9 +27,14 @@ def test_evaluation_sampling_rejects_invalid_values(key, value):
         TrainingConfig.from_mapping({"run_id": "sampling", key: value})
 
 
+def test_eval_top_p_does_not_relax_training_replay_requirements():
+    with pytest.raises(ValueError, match="requires top_p=1.0"):
+        TrainingConfig.from_mapping({"run_id": "sampling", "top_p": 0.8, "eval_top_p": 0.95})
+
+
 def test_legacy_eval_defaults_and_training_sampling_remain_separate():
     config = TrainingConfig.from_mapping(
-        {"run_id": "sampling", "temperature": 0.7, "top_p": 0.8}
+        {"run_id": "sampling", "temperature": 0.7, "top_p": 1.0}
     )
     legacy = _model_kwargs(config, evaluation=True)
     assert legacy["temperature"] == 0.0 and legacy["top_p"] == 1.0
@@ -37,7 +42,7 @@ def test_legacy_eval_defaults_and_training_sampling_remain_separate():
     config.eval_temperature, config.eval_top_p = 0.6, 0.95
     config.eval_top_k, config.eval_min_p = 20, 0.0
     trained = _model_kwargs(config)
-    assert trained["temperature"] == 0.7 and trained["top_p"] == 0.8
+    assert trained["temperature"] == 0.7 and trained["top_p"] == 1.0
     assert "seed" not in trained
     assert trained["extra_body"] == {"chat_template_kwargs": {"enable_thinking": True}}
     assert (
@@ -56,7 +61,7 @@ def test_role_sampling_reaches_actual_openai_request_and_actor_sampler(
         {
             "run_id": "sampling",
             "temperature": 0.7,
-            "top_p": 0.8,
+            "top_p": 1.0,
             "frozen_use_eval_sampling": frozen_use_eval_sampling,
             "eval_temperature": 0.6,
             "eval_top_p": 0.95,
@@ -109,7 +114,7 @@ def test_role_sampling_reaches_actual_openai_request_and_actor_sampler(
     uses_eval = evaluation or (frozen and frozen_use_eval_sampling)
     expected = (
         {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "seed": 17}
-        if uses_eval else {"temperature": 0.7, "top_p": 0.8}
+        if uses_eval else {"temperature": 0.7, "top_p": 1.0}
     )
     sampling_keys = ("temperature", "top_p", "top_k", "min_p", "seed")
     assert {key: body[key] for key in sampling_keys if key in body} == expected
@@ -117,7 +122,7 @@ def test_role_sampling_reaches_actual_openai_request_and_actor_sampler(
     assert body.get("repetition_penalty") == (1.05 if frozen else None)
     if not frozen:
         params = _sampling_params(
-            SimpleNamespace(sampling_defaults={"temperature": 0.8, "top_p": 1.0}),
+            SimpleNamespace(sampling_defaults={"temperature": 0.8, "top_p": 0.75}),
             body,
             max_token_keys=("max_tokens", "max_completion_tokens"),
             stop_keys=("stop",),

@@ -6,6 +6,8 @@ import asyncio
 import json
 import threading
 import weakref
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import urldefrag
 
 from langchain.tools import ToolRuntime, tool
@@ -13,7 +15,38 @@ from langchain.tools import ToolRuntime, tool
 from dcc_harness.tools import InfrastructureError, WebTools
 
 _clients = weakref.WeakKeyDictionary()
+_episode_clients = ContextVar("benchmark_episode_clients")
+_client_lock = threading.Lock()
 _lock = threading.Lock()
+
+
+class SearchUnavailable(RuntimeError):
+    """The native search provider failed during a training episode."""
+
+
+@contextmanager
+def training_web_scope():
+    """Own retrieval state until native specialists finish, including on abort."""
+    from dcc_harness.search_r1 import SEARCH_R1_FAILURES
+
+    clients, failures = {}, []
+    cache_token = _episode_clients.set(clients)
+    token = SEARCH_R1_FAILURES.set(failures)
+    try:
+        try:
+            yield
+        except Exception:
+            if not failures:
+                raise
+        # A provider outage must not turn into a policy target, even if the
+        # graph later hit a policy deadline. Never propagate raw diagnostics.
+        if failures:
+            raise SearchUnavailable("benchmark search provider unavailable")
+    finally:
+        SEARCH_R1_FAILURES.reset(token)
+        _episode_clients.reset(cache_token)
+        with _client_lock:
+            clients.clear()
 
 
 def _identity(runtime: ToolRuntime[dict | None]) -> str:
@@ -24,13 +57,15 @@ def _identity(runtime: ToolRuntime[dict | None]) -> str:
     return str(identity)
 
 
-def _client(thread_id: str) -> WebTools:
-    # Native specialists run on isolated event loops. Do not share an asyncio
-    # semaphore/client across those loops, or share page caches across tasks.
+def _client(identity) -> WebTools:
+    # Each loop owns its semaphore. Training also isolates concurrent episodes
+    # when a user or thread identifier is reused.
     loop = asyncio.get_running_loop()
-    with _lock:
-        clients = _clients.setdefault(loop, {})
-        return clients.setdefault(thread_id, WebTools())
+    with _client_lock:
+        clients = _episode_clients.get(_clients).setdefault(loop, {})
+        if identity not in clients:
+            clients[identity] = WebTools()
+        return clients[identity]
 
 
 def _fetch_observation(result: dict, source: str) -> dict:
@@ -64,10 +99,14 @@ def _fetch_observation(result: dict, source: str) -> dict:
 async def _invoke(name: str, runtime: ToolRuntime[dict | None], arguments: dict) -> str:
     from deerflow.config.paths import get_paths
     from deerflow.config.tool_output_config import ToolOutputConfig
+    from deerflow.runtime.user_context import get_current_user, resolve_runtime_user_id
 
     thread_id = _identity(runtime)
+    context = runtime.context or {}
+    # Preserve the legacy anonymous trace layout only when no user is bound.
+    user_id = resolve_runtime_user_id(runtime) if context.get("user_id") or get_current_user() else None
     try:
-        client = _client(thread_id)
+        client = _client((user_id, thread_id, context.get("run_id"), context.get("episode_id")))
         if name == "web_search":
             result = await client.web_search(**arguments)
             if result.get("results") == [] and not result.get("error"):
@@ -108,7 +147,7 @@ async def _invoke(name: str, runtime: ToolRuntime[dict | None], arguments: dict)
         # failure as a real tool observation; native SP decides how to recover.
         result = {"error": "WEB_SEARCH_UNAVAILABLE" if name == "web_search" else "retrieval_infrastructure_error", "detail": str(exc), "retryable": True}
     event = {"tool": name, "arguments": arguments, "result": result}
-    path = get_paths().thread_dir(thread_id, user_id=(runtime.context or {}).get("user_id")) / "benchmark-tools.jsonl"
+    path = get_paths().thread_dir(thread_id, user_id=user_id) / "benchmark-tools.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     with _lock, path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n")

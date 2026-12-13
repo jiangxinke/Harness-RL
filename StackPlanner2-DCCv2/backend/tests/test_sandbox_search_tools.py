@@ -184,6 +184,17 @@ def test_grep_tool_case_sensitive(tmp_path, monkeypatch) -> None:
     assert "todo: also fix" not in result
 
 
+def test_grep_file_input_suggests_an_explicit_retry_without_searching_siblings(tmp_path, monkeypatch):
+    runtime = _make_runtime(tmp_path)
+    (tmp_path / "workspace" / "one.txt").write_text("first")
+    (tmp_path / "workspace" / "other.txt").write_text("second")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: LocalSandbox(id="local"))
+    result = grep_tool.func(runtime, "find terms", "second", "/mnt/user-data/workspace/one.txt")
+    assert result.startswith("Error: Path is not a directory")
+    assert "glob" in result and "read_file" in result
+    assert "second" not in result and str(tmp_path) not in result
+
+
 def test_grep_tool_invalid_regex_returns_error(tmp_path, monkeypatch) -> None:
     runtime = _make_runtime(tmp_path)
 

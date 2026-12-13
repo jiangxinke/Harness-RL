@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -97,6 +99,38 @@ def _call(factory, role, **overrides):
     }
     values.update(overrides)
     return factory(**values)
+
+
+@pytest.mark.parametrize("closing", ["abort", "finish"])
+def test_close_sees_specialist_session_before_builder_runs(monkeypatch, closing):
+    factory, adapter, _ = _factory(TrainingMode.SHARED_ALL_AGENTS)
+    opened, resume = threading.Event(), threading.Event()
+    open_session = factory._open_actor_session
+
+    def pause_after_open(**kwargs):
+        result = open_session(**kwargs)
+        opened.set()
+        assert resume.wait(5)
+        return result
+
+    monkeypatch.setattr(factory, "_open_actor_session", pause_after_open)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        building = worker.submit(_call, factory, "researcher")
+        try:
+            assert opened.wait(5)
+            if closing == "abort":
+                asyncio.run(factory.abort())
+            else:
+                asyncio.run(factory.finish(base_sample=FakeSample(), rollout_id=1, group_index=0, reward=1.0))
+        finally:
+            resume.set()
+        building.result(timeout=5)
+
+    closed = adapter.dropped if closing == "abort" else adapter.finished
+    assert len(adapter.opened) == len(closed) == 1
+    assert closed[0][0] in adapter.opened
+    assert not factory.sessions.open_sessions()
+    assert not factory._actor_sessions
 
 
 def test_unused_openai_builder_allows_missing_frozen_endpoint():

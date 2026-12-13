@@ -29,6 +29,7 @@ try:
 except ImportError:
     from megatron.core.utils import unwrap_model
 from slime.utils import logging_utils
+from slime.utils.local_metrics import record_train_batch_materialized
 from slime.utils.memory_utils import clear_memory
 
 from .checkpoint import load_checkpoint, save_checkpoint
@@ -431,6 +432,8 @@ def forward_only(
         if batch["multimodal_train_inputs"] is not None:
             forward_kwargs.update(batch["multimodal_train_inputs"])
         output_tensor = model(**forward_kwargs)
+        if batch.get("dp_padding"):
+            return output_tensor, lambda logits: (logits.new_empty(0), {})
 
         output_kwargs = {
             "args": args,
@@ -487,6 +490,8 @@ def forward_only(
     rollout_data = {}
     # Store the results on the last stage
     if mpu.is_pipeline_last_stage():
+        # Empty scheduling slots have no log-probs, values or sample indices.
+        forward_data_store = [item for item in forward_data_store if item]
         keys = forward_data_store[0].keys()
         for key in keys:
             values = []
@@ -557,6 +562,11 @@ def train_one_step(
         custom_before_train_step_hook = load_function(args.custom_megatron_before_train_step_hook_path)
         custom_before_train_step_hook(args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
 
+    # Native schedules pair model chunks with distinct iterators in this order.
+    metrics_iterator = data_iterator[0]
+    metrics_start_offset = metrics_iterator.offset
+    metrics_role = getattr(model[0], "role", "actor")
+
     def forward_step(
         data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False
     ) -> tuple[
@@ -600,6 +610,16 @@ def train_one_step(
             ),
             args.data_pad_size_multiplier,
             args.allgather_cp,
+        )
+        record_train_batch_materialized(
+            batch,
+            rollout_id=rollout_id,
+            step_id=step_id,
+            microbatch_ordinal=data_iterator.offset - metrics_start_offset - 1,
+            first_model_chunk=data_iterator is metrics_iterator,
+            schedule_plan=return_schedule_plan,
+            parallel_state=mpu,
+            role=metrics_role,
         )
         if args.custom_megatron_train_batch_hook_path:
             from slime.utils.misc import load_function
@@ -896,6 +916,10 @@ def train(
                 for key, val in loss_dict.items()
             }
             log_dict[f"train/{role_tag}grad_norm"] = grad_norm
+            if grad_norm is not None:
+                log_dict[f"train/{role_tag}nonzero_grad_step"] = int(
+                    optimizer_update_successful and 0 < float(grad_norm) < math.inf
+                )
             if args.enable_mtp_training:
                 log_dict[f"train/{role_tag}mtp_loss"] = mtp_losses
 
@@ -904,8 +928,12 @@ def train(
 
             # Per-step gbs — uneven step sizes are easy to miss without this.
             log_dict[f"train/{role_tag}global_batch_size"] = global_batch_sizes[step_id]
+            log_dict[f"train/{role_tag}scheduler_samples"] = int(opt_param_scheduler.num_steps)
             log_dict["train/step"] = accumulated_step_id
-            log_dict["train/optimizer_update_successful"] = int(optimizer_update_successful)
+            log_dict[f"train/{role_tag}rollout_id"] = rollout_id
+            log_dict[f"train/{role_tag}step_in_rollout"] = step_id
+            log_dict[f"train/{role_tag}steps_in_rollout"] = num_steps_per_rollout
+            log_dict[f"train/{role_tag}optimizer_update_successful"] = int(optimizer_update_successful)
             logging_utils.log(args, log_dict, step_key="train/step")
 
             if args.ci_test and "train/train_rollout_logprob_abs_diff" in log_dict:
@@ -1010,12 +1038,21 @@ def initialize_model_and_optimizer(
     model[0].role = role
     reinit_critic_output_layer = _critic_output_layer_needs_reinit(args, model, role)
     clear_memory()
+    expected_iteration = getattr(args, "expected_checkpoint_iteration", None) if role in ("actor", "critic") else None
+    if (
+        role == "actor"
+        and expected_iteration is not None
+        and getattr(args, "use_critic", False)
+        and expected_iteration < args.num_critic_only_steps
+    ):
+        expected_iteration = None
     iteration, _ = load_checkpoint(
         model,
         optimizer,
         opt_param_scheduler,
         checkpointing_context={},
         skip_load_to_model_and_opt=False,
+        expected_iteration=expected_iteration,
     )
     if reinit_critic_output_layer:
         _reinitialize_critic_output_layer(args, model)

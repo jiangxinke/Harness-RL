@@ -1,11 +1,36 @@
 from __future__ import annotations
 
+import pytest
+import torch
+
 from slime.agent.trajectory import TrajectoryManager, TurnRecord
 from slime.utils.types import Sample
 
 
 def _base() -> Sample:
     return Sample(index=1, group_index=0, rollout_id=1, prompt="prompt", label="label")
+
+
+@pytest.mark.parametrize("second_prefix", [[1, 2, 3, 4], [1, 2, 8, 4]])
+def test_r3_keeps_each_call_aligned_across_tool_turns_and_rewrites(second_prefix):
+    manager = TrajectoryManager()
+    prompt = [{"role": "user", "content": "question"}]
+    answer = {"role": "assistant", "content": "search"}
+    for ids, output, messages, reply, expert in (
+        ([1, 2], [3], prompt, answer, 1),
+        (second_prefix, [5, 6], prompt + [answer, {"role": "tool", "content": "result"}],
+         {"role": "assistant", "content": "done"}, 2),
+    ):
+        manager.record_turn("sid", turn=TurnRecord(
+            prompt_ids=ids, output_ids=output, output_log_probs=[-0.5] * len(output), finish_reason="stop",
+            replay={"rollout_routed_experts": torch.full((len(ids) + len(output) - 1, 1, 1), expert, dtype=torch.int32)},
+        ), prompt_messages=messages, response_message=reply)
+    first, second = manager.get_trajectory("sid", base_sample=_base(), max_sample_tokens=5)
+    assert first.tokens == [1, 2, 3] and first.loss_mask == [1]
+    assert second.tokens == second_prefix + [5] and second.loss_mask == [1]
+    assert first.rollout_routed_experts.flatten().tolist() == [1, 1]
+    assert second.rollout_routed_experts.flatten().tolist() == [2] * 4
+    assert first.rollout_id == second.rollout_id == 1
 
 
 def test_token_metadata_follows_exact_generated_ids_into_sample():

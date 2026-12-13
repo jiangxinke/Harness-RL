@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -397,6 +398,10 @@ async def task_tool(
     from deerflow.runtime.tool_budget import resolve_run_tool_budget
 
     executor_kwargs["run_tool_budget"] = resolve_run_tool_budget(parent_context)
+    # Capture before parent polling batches messages. Keep clocks separate from
+    # message payloads so id-less deduplication and shared tool budgets are retained.
+    step_observed_at: dict[int, float] = {}
+    executor_kwargs["step_observer"] = lambda _message, index: step_observed_at.setdefault(index, time.monotonic())
     executor = SubagentExecutor(**executor_kwargs)
 
     # Start background execution (always async to prevent blocking)
@@ -454,8 +459,13 @@ async def task_tool(
                 last_status = result.status
 
             # Check for new AI messages and send task_running events
+            poll_status = result.status
             ai_messages = result.ai_messages or []
             current_message_count = len(ai_messages)
+            if poll_status in (SubagentStatus.PENDING, SubagentStatus.RUNNING):
+                # The worker appends first and timestamps in the step callback.
+                # Defer an unstamped tail until the next poll or final drain.
+                current_message_count = min(current_message_count, len(step_observed_at))
             if current_message_count > last_message_count:
                 # Send task_running event for each new message
                 for i in range(last_message_count, current_message_count):
@@ -466,6 +476,7 @@ async def task_tool(
                             "task_id": tool_call_id,
                             "message": message,
                             "message_index": i + 1,  # 1-based index for display
+                            "message_observed_at": step_observed_at.get(i + 1),
                             "total_messages": current_message_count,
                             "subagent_type": subagent_type,
                             "occurred_at": _task_event_time(),
@@ -474,9 +485,12 @@ async def task_tool(
                     logger.info(f"[trace={trace_id}] Task {task_id} sent message #{i + 1}/{current_message_count}")
                 last_message_count = current_message_count
 
-            # Check if task completed, failed, or timed out
+            # A live holder may finish while the writer is forwarding events.
+            # Re-read its final tail before publishing the terminal event.
+            if result.status != poll_status:
+                continue
             usage = _summarize_usage(getattr(result, "token_usage_records", None))
-            if result.status == SubagentStatus.COMPLETED:
+            if poll_status == SubagentStatus.COMPLETED:
                 _cache_subagent_usage(tool_call_id, usage, enabled=cache_token_usage, context=parent_context)
                 _report_subagent_usage(runtime, result)
                 writer(
@@ -501,7 +515,7 @@ async def task_tool(
                     result=result.result,
                     stop_reason=result.stop_reason,
                 )
-            elif result.status == SubagentStatus.FAILED:
+            elif poll_status == SubagentStatus.FAILED:
                 _cache_subagent_usage(tool_call_id, usage, enabled=cache_token_usage, context=parent_context)
                 _report_subagent_usage(runtime, result)
                 writer(
@@ -526,7 +540,7 @@ async def task_tool(
                     error=result.error,
                     stop_reason=result.stop_reason,
                 )
-            elif result.status == SubagentStatus.CANCELLED:
+            elif poll_status == SubagentStatus.CANCELLED:
                 _cache_subagent_usage(tool_call_id, usage, enabled=cache_token_usage, context=parent_context)
                 _report_subagent_usage(runtime, result)
                 writer(
@@ -546,7 +560,7 @@ async def task_tool(
                     status="cancelled",
                     error=result.error,
                 )
-            elif result.status == SubagentStatus.TIMED_OUT:
+            elif poll_status == SubagentStatus.TIMED_OUT:
                 _cache_subagent_usage(tool_call_id, usage, enabled=cache_token_usage, context=parent_context)
                 _report_subagent_usage(runtime, result)
                 writer(

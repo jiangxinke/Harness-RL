@@ -293,7 +293,8 @@ def process_rollout_data(args, rollout_data_ref, dp_rank, dp_size):
     assert len(rollout_data_ref) == dp_size
     rollout_data = ray.get(rollout_data_ref[dp_rank].inner)
 
-    partition = rollout_data.pop("partition")
+    # Keep the local-to-global row map for diagnostics; raw_reward stays global.
+    partition = rollout_data["partition"]
     total_lengths = rollout_data["total_lengths"]
 
     # save the seqlen of the whole rollout batch

@@ -434,3 +434,13 @@ def test_real_loop_opt_in_exhaustion_preserves_all_rounds_and_refuses_an_update(
     status = json.loads((loop.root / "status.json").read_text())
     assert status["phase"] == "needs_diagnosis" and status["zero_variance"] and status["skipped_update"]
     assert status["completed_updates"] == 0 and status["sampled_episodes"] == 192
+
+
+@pytest.mark.parametrize("override", [
+    {"mode": "shared-all-agents"},
+    {"role_overrides": {"specialist": {"trainable": True}}},
+    {"advantage_protocol": "classification-components-v2"},
+])
+def test_standalone_trainer_rejects_incompatible_protocols_before_model_load(override):
+    with pytest.raises(ValueError, match="StackPlanner"):
+        training.validate_rollout_environment(override)

@@ -1,4 +1,11 @@
-"""Prepare host-only CLAUSE, FinAuditing or NBA training JSONL using native plugins.
+"""Prepare host-only CLAUSE, FinAuditing, NBA or WideSearch training JSONL.
+
+For WideSearch use --bundle with the dcc_prepare_web_curriculum.py output
+directory, --tasks with its train.jsonl, and --held-out for validation and
+official test manifests. Use benchmark_data:dcc_reward with reward_config.bundle
+set to the same root on each worker. Only independent training sources qualify.
+The proxy rewards item F1 and preserves literal text such as NULL. It does not measure citation quality
+or provide an official WideSearch score.
 
 Set PYTHONPATH to the selected DCCv2 root, its backend/packages/harness, and
 this repository's slime directory. Output contains private gold: host use only.
@@ -16,7 +23,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tasks", required=True, type=Path, help="native private train manifest")
     parser.add_argument("--held-out", action="append", default=[], type=Path, help="native validation/test manifest; repeat to check both")
-    parser.add_argument("--bundle", type=Path, help="exported FinAuditing/NBA train bundle; its sibling test partition is checked automatically")
+    parser.add_argument("--bundle", type=Path, help="exported FinAuditing/NBA train bundle (sibling test checked) or WideSearch curriculum root")
     parser.add_argument("--output", required=True, type=Path, help="new private JSONL file (must not exist; create its parent directory first)")
     args = parser.parse_args(argv)
     if args.output.exists():

@@ -11,6 +11,89 @@ from slime.utils.types import Sample
 NUM_GPUS = 0
 
 
+@pytest.fixture
+def resume_request(monkeypatch):
+    tokenizer = SimpleNamespace(decode=lambda tokens, **kwargs: "".join(map(str, tokens)))
+    state = SimpleNamespace(tokenizer=tokenizer, processor=None)
+    monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: state)
+    args = SimpleNamespace(
+        ci_test=False, sglang_router_ip="worker.example", sglang_router_port=0, use_rollout_routing_replay=False
+    )
+    sample = Sample(
+        tokens=[1, 2],
+        response="a",
+        response_length=1,
+        loss_mask=[1],
+        rollout_log_probs=[-0.1],
+        weight_versions=["initial"],
+        status=Sample.Status.ABORTED,
+    )
+
+    def resume(output):
+        async def post(url, payload, **kwargs):
+            assert payload["input_ids"] == [1, 2]
+            return output
+
+        monkeypatch.setattr(sglang_rollout, "post", post)
+        return asyncio.run(sglang_rollout.generate(args, sample, {"max_new_tokens": 3}))
+
+    return sample, resume
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"output_token_logprobs": None},
+        {"output_token_logprobs": []},
+        {"output_token_logprobs": [[float("nan"), 3]]},
+        {"output_token_logprobs": [[-0.2, True]]},
+        {"output_token_logprobs": [[-0.2, -1]]},
+        {"output_token_logprobs": [[-0.2, 3], [-0.3, 4], [-0.4, 5]]},
+        {"output_token_logprobs_length": 2},
+        {"completion_tokens": True},
+        {"finish_reason": {"type": "unknown"}},
+        {"top_p_token_ids": [3], "top_p_token_offsets": [0, 1, 2]},
+        {
+            "output_token_logprobs": [[-0.2, 3], [-0.3, 4]],
+            "top_p_token_ids": [3],
+            "top_p_token_offsets": [0, 2, 1],
+        },
+    ],
+)
+def test_invalid_continuation_preserves_prefix_for_retry(resume_request, overrides):
+    sample, resume = resume_request
+    meta = {"finish_reason": {"type": "stop"}, "output_token_logprobs": [[-0.2, 3]], "weight_version": "next"}
+    with pytest.raises((ValueError, RuntimeError)):
+        resume({"text": "b", "meta_info": meta | overrides})
+    assert sample.status is Sample.Status.ABORTED
+    assert sample.response == "a" and sample.tokens == [1, 2]
+    assert sample.response_length == 1 and sample.loss_mask == [1]
+    assert sample.rollout_log_probs == [-0.1] and sample.weight_versions == ["initial"]
+    assert resume({"text": "b", "meta_info": meta}) is sample
+    assert sample.status is Sample.Status.COMPLETED
+    assert sample.response == "ab" and sample.tokens == [1, 2, 3]
+    assert sample.rollout_log_probs == [-0.1, -0.2] and sample.weight_versions == ["initial", "next"]
+
+
+@pytest.mark.parametrize("pairs", [None, [], [[-0.2, 3]]])
+def test_server_abort_can_retain_only_verified_tokens(resume_request, pairs):
+    sample, resume = resume_request
+    meta = {"finish_reason": {"type": "abort"}, "completion_tokens": int(bool(pairs))}
+    if pairs is not None:
+        meta["output_token_logprobs"] = pairs
+    resume({"text": "b" if pairs else "", "meta_info": meta})
+    assert sample.status is Sample.Status.ABORTED
+    assert sample.response == ("ab" if pairs else "a")
+    assert sample.tokens == ([1, 2, 3] if pairs else [1, 2])
+
+
+def test_response_without_text_decodes_only_new_tokens(resume_request):
+    sample, resume = resume_request
+    meta = {"finish_reason": {"type": "length"}, "output_token_logprobs": [[-0.2, 3], [-0.3, 4]]}
+    resume({"output_ids": [3, 4], "meta_info": meta})
+    assert sample.response == "a34" and sample.status is Sample.Status.TRUNCATED
+
+
 @pytest.mark.parametrize("generated,remaining", [(2, 3), (5, 0)])
 def test_resumed_request_preserves_total_response_budget(monkeypatch, generated, remaining):
     state = SimpleNamespace(tokenizer=None, processor=None)
@@ -106,6 +189,43 @@ def test_expanded_harness_groups_survive_checkpoint_without_replaying_tools(tmp_
     result = restored.get_samples(1)[0]
     assert result[0][0].metadata == group[0].metadata
     assert [[sample.index for sample in branch] for branch in result] == [[0], [1]]
+
+
+def test_failed_save_preserves_previous_cursor_and_buffer(tmp_path, monkeypatch):
+    source = RolloutDataSourceWithBuffer(source_args(tmp_path))
+    source.add_samples(source.get_samples(1))
+    source.save(3)
+    source.get_samples(2)
+    folder = tmp_path / "rollout"
+    committed = folder / "global_dataset_state_dict_3.pt"
+
+    def interrupted_write(state, path):
+        with open(path, "wb") as stream:
+            stream.write(b"incomplete checkpoint")
+        raise OSError("simulated storage failure")
+
+    monkeypatch.setattr(torch, "save", interrupted_write)
+    with pytest.raises(OSError, match="storage failure"):
+        source.save(3)
+    assert list(folder.iterdir()) == [committed]
+    restored = RolloutDataSourceWithBuffer(source_args(tmp_path, load=str(tmp_path)))
+    restored.load(3)
+    assert restored.get_buffer_length() == 1
+    assert [g[0].index for g in restored.get_samples(2)] == [0, 2]
+
+
+def test_rejected_consumer_can_retry_loading_the_same_checkpoint(tmp_path):
+    source = RolloutDataSourceWithBuffer(source_args(tmp_path))
+    source.load_state_dict({"consumers": {"queue": {"offset": 23}}})
+
+    def reject(state):
+        raise ValueError("incompatible queue")
+
+    with pytest.raises(ValueError, match="incompatible queue"):
+        source.register_consumer("queue", SimpleNamespace(load_state_dict=reject))
+    received = []
+    source.register_consumer("queue", SimpleNamespace(load_state_dict=received.append))
+    assert received == [{"offset": 23}]
 
 
 def test_old_checkpoint_without_buffer_remains_loadable(tmp_path):

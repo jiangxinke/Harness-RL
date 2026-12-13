@@ -3,10 +3,11 @@
 NBA partial credit uses the three original answer fields, not heuristic rule IDs
 or an extra judge. FinRE partial credit distinguishes presentation errors from
 dimensional errors. Every valid official success gets 1; incorrect answers get
-at most 0.3. Ambiguous multi-answer strings cannot exploit substring parsers.
+at most 0.3. The v3 guard rejects ambiguous values despite substring matches.
 Gold remains in the host-side native bundle and never becomes model feedback.
-The default guard/entry point stays v1. The explicit v2 guard only recovers
-native-correct repeated declarations of one complete, consistent answer.
+The historical v1/v2 entry points retain their original semantics. The explicit
+v3 guard requires one canonical declaration and rejects alternatives inside a
+field, which can otherwise exploit the native substring matcher.
 """
 
 from __future__ import annotations
@@ -150,6 +151,27 @@ def _nba_consistent_fields(text):
     }
 
 
+def _nba_canonical_single_fields(text):
+    plain = text.replace("**", "")
+    markers = list(re.finditer(
+        r"\b(Answer|Illegal Operation|Problematic Team):",
+        plain, flags=re.IGNORECASE,
+    ))
+    names = [marker.group(1).casefold() for marker in markers]
+    if names.count("answer") != 1 or any(names.count(name) > 1 for name in names):
+        return None
+    for index, marker in enumerate(markers):
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(plain)
+        for line in plain[marker.end():end].lstrip().splitlines()[1:]:
+            line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line)
+            line = line.strip("()[]{}\"' .\t\r")
+            if re.fullmatch(r"(?:(?:Team|Operation)\s*:?\s*)?(?:True|False|[A-Z])", line, flags=re.IGNORECASE):
+                return None
+    # This parser checks entire field values and continuation lines. A prefix
+    # match such as "B/C" must not become the single selection "B".
+    return _nba_consistent_fields(text)
+
+
 def classification_partial_weight(dataset, partial_weight=None):
     if dataset not in {"rulearena_nba", "finauditing_finre"}:
         raise ValueError("classification shaping is restricted to NBA and FinRE")
@@ -161,7 +183,7 @@ def classification_partial_weight(dataset, partial_weight=None):
 
 
 def classification_credit(dataset, text, gold, accuracy, *, partial_weight=None, guard_protocol="single-fields-v1"):
-    if guard_protocol not in ("single-fields-v1", "consistent-fields-v2"):
+    if guard_protocol not in ("single-fields-v1", "consistent-fields-v2", "canonical-single-fields-v3"):
         raise ValueError("unsupported classification guard protocol")
     weight = classification_partial_weight(dataset, partial_weight)
     if accuracy not in (0, 1):
@@ -170,7 +192,8 @@ def classification_credit(dataset, text, gold, accuracy, *, partial_weight=None,
     if dataset == "rulearena_nba":
         if type(gold.get("answer")) is not bool:
             raise ValueError("NBA gold decision must be Boolean")
-        fields = _nba_fields(text)
+        fields = (_nba_canonical_single_fields(text)
+                  if guard_protocol == "canonical-single-fields-v3" else _nba_fields(text))
         if fields is None and accuracy == 1 and guard_protocol == "consistent-fields-v2":
             consistent = _nba_consistent_fields(text)
             if consistent is not None and consistent["answer"] == gold["answer"] and (
@@ -239,6 +262,8 @@ def _classification_reward(outcome: EpisodeOutcome, config: dict, guard_protocol
     detail = "classification-shaping-v1; native accuracy retained; bounded train-only field/family credit"
     if guard_protocol == "consistent-fields-v2":
         detail = "classification-shaping-v2; consistent-fields-v2; native accuracy retained; bounded train-only field/family credit"
+    elif guard_protocol == "canonical-single-fields-v3":
+        detail = "classification-shaping-v3; canonical-single-fields-v3; native accuracy retained; bounded train-only field/family credit"
     return replace(native, value=value, components={**native.components, **components}, detail=detail)
 
 
@@ -250,3 +275,8 @@ def classification_reward(outcome: EpisodeOutcome, config: dict) -> RewardResult
 def classification_reward_v2(outcome: EpisodeOutcome, config: dict) -> RewardResult:
     """Explicit v2 entry point; only native-correct consistent duplicates recover."""
     return _classification_reward(outcome, config, "consistent-fields-v2")
+
+
+def classification_reward_v3(outcome: EpisodeOutcome, config: dict) -> RewardResult:
+    """Explicit v3 entry point: one canonical NBA answer with no alternatives."""
+    return _classification_reward(outcome, config, "canonical-single-fields-v3")

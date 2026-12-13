@@ -7,6 +7,36 @@ from collections.abc import Mapping
 from typing import Any
 
 
+def is_computational_file_audit(contract: Any) -> bool:
+    """Recognize only the trusted host's immutable benchmark data-audit scope."""
+    from jsonschema import Draft202012Validator, SchemaError
+
+    from deerflow.sp.output_contract import _has_external_ref
+
+    if not isinstance(contract, Mapping) or not (
+        contract.get("mode") == "benchmark" and contract.get("authoritative") is True and contract.get("immutable") is True and contract.get("delivery_mode") == "inline" and contract.get("output_parse_mode") in {"text", "json"}
+    ):
+        return False
+    sources = contract.get("source_requirements")
+    if not isinstance(sources, Mapping) or not (
+        sources.get("audit_agent") == "coder"
+        and sources.get("task_kind") == "data_processing"
+        and sources.get("document_ids") == []
+        and isinstance(sources.get("files"), list)
+        and sources["files"]
+        and all(isinstance(item, Mapping) and isinstance(item.get("path"), str) and item["path"].startswith("/mnt/user-data/uploads/") and type(item.get("total_lines")) is int and item["total_lines"] >= 0 for item in sources["files"])
+    ):
+        return False
+    schema = contract.get("output_schema")
+    if not isinstance(schema, dict) or _has_external_ref(schema):
+        return False
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError:
+        return False
+    return True
+
+
 def merge_source_access(left: dict | None, right: dict | None) -> dict:
     left, right = left or {}, right or {}
     if right.get("run_id") and left.get("run_id") != right["run_id"]:
@@ -90,15 +120,15 @@ def collect_source_access(messages: list | None) -> dict:
     return {"reads": reads, "pages": pages}
 
 
-def _covers(ranges: list, start: int, end: int) -> bool:
+def _first_missing(ranges: list, start: int, end: int) -> tuple[int, int] | None:
     current = start
     for lower, upper in sorted(ranges):
-        if lower > current:
-            break
-        current = max(current, upper + 1)
         if current > end:
-            return True
-    return end < start
+            return None
+        if lower > current:
+            return current, min(end, lower - 1)
+        current = max(current, upper + 1)
+    return (current, end) if current <= end else None
 
 
 def public_audit_completion_gaps(state: Mapping[str, Any]) -> list[str]:
@@ -143,14 +173,20 @@ def source_access_gaps(state: Mapping[str, Any]) -> list[str]:
     reads = access.get("reads") or {}
     gaps = []
     for file in required.get("files", []):
-        if not _covers(reads.get(file["path"], []), 1, file["total_lines"]):
-            gaps.append(f"Required public source file remains unread or truncated: {file['path']} (lines 1..{file['total_lines']}).")
+        missing = _first_missing(reads.get(file["path"], []), 1, file["total_lines"])
+        if missing:
+            start, end = missing
+            gaps.append(
+                f"Required public source file remains unread or truncated: {file['path']}. "
+                f"Next missing range spans lines {start}..{end} of {file['total_lines']}. "
+                f"Continue read_file at start_line={start}. Use smaller end_line values if truncated."
+            )
     for document_id in required.get("document_ids", []):
         pages = [page for page in access.get("pages", []) if page.get("document_id") == document_id]
         totals, chunks = set(), set()
         for page in pages:
             path, lines = page.get("externalized_path"), page.get("content_lines") or []
-            complete = page.get("inline_complete") or (path and lines and all(_covers(reads.get(path, []), line, line) for line in lines))
+            complete = page.get("inline_complete") or (path and lines and all(_first_missing(reads.get(path, []), line, line) is None for line in lines))
             if not complete or not isinstance(page.get("total"), int) or page["total"] < 0:
                 continue
             if page["total"] == 0 and page.get("document_bytes") != 0:

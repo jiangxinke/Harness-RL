@@ -75,12 +75,23 @@ def test_current_runtime_scripts_select_only_nested_native_source():
     assert 'StackPlanner2.0/backend' not in install
 
 
-def test_ray_whitelists_dcc_configuration_and_key_file_paths_without_raw_secrets():
-    import ast
+def test_benchmark_workers_receive_configuration_and_key_file_paths_without_raw_secrets(monkeypatch):
+    from slime.ray.utils import add_default_ray_env_vars
+    from slime_plugins.stackplanner.cli import _harness_environment, _worker_environment
+    from slime_plugins.stackplanner.config import TrainingConfig
 
-    path = ROOT / "slime/slime/ray/utils.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    node = next(node for node in tree.body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "RAY_INHERITED_ENV_VARS" for target in node.targets))
-    names = ast.literal_eval(node.value)
-    assert {"DCC_CONFIG", "RAGFLOW_API_KEY_FILE", "DCC_JUDGE_API_KEY_FILE"} <= set(names)
-    assert "RAGFLOW_API_KEY" not in names and "DCC_JUDGE_API_KEY" not in names
+    config = TrainingConfig.from_mapping({
+        "experiment": "BENCHMARK",
+        "run_id": "environment",
+        "custom_generate_function": "slime_plugins.stackplanner.benchmark_training:generate",
+    })
+    paths = {"DCC_CONFIG", "RAGFLOW_API_KEY_FILE", "DCC_JUDGE_API_KEY_FILE", "SP_EPISODE_STAGING_ROOT"}
+    secrets = {"RAGFLOW_API_KEY", "DCC_JUDGE_API_KEY"}
+    monkeypatch.delenv("SLIME_RAY_INHERITED_ENV_VARS", raising=False)
+    for name in paths | secrets:
+        monkeypatch.setenv(name, "fixture")
+    settings = _harness_environment(config)
+    for environment in (_worker_environment(settings), add_default_ray_env_vars(settings)):
+        assert all(environment[name] == "fixture" for name in paths)
+        assert secrets.isdisjoint(environment)
+    assert paths.isdisjoint(add_default_ray_env_vars())
