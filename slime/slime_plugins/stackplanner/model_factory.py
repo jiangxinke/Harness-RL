@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
+import json
+import logging
 import os
 import re
 import threading
@@ -76,6 +79,20 @@ def _loop_local_async_client(*, timeout: Any) -> Any:
         return client
 
 
+async def close_current_loop_client() -> None:
+    """Close this loop's pool after its owner has finished all model requests.
+
+    Shared episode loops must keep the pool until their own shutdown boundary.
+    Remove the entry under the lock, then perform asynchronous IO outside it.
+    """
+
+    loop = asyncio.get_running_loop()
+    with _LOOP_ASYNC_CLIENTS_LOCK:
+        client = _LOOP_ASYNC_CLIENTS.pop(loop, None)
+    if client is not None:
+        await client.aclose()
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class ActorSession:
     session_id: str
@@ -95,6 +112,84 @@ class ProviderCall:
     state: str = "pending"
     error_type: str | None = None
     status_code: int | None = None
+    call_ordinal: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    finish_reason: str | None = None
+
+
+def _provider_completion(response: Any) -> dict[str, Any]:
+    """Read only returned usage and termination metadata, never model content."""
+
+    def count(value):
+        return value if type(value) is int and value >= 0 else None
+
+    groups = getattr(response, "generations", None)
+    generations = [item for group in groups if isinstance(group, (list, tuple)) for item in group] if isinstance(groups, (list, tuple)) else []
+    reasons = []
+    for generation in generations:
+        info = getattr(generation, "generation_info", None) or {}
+        metadata = getattr(getattr(generation, "message", None), "response_metadata", None) or {}
+        info = info if isinstance(info, Mapping) else {}
+        metadata = metadata if isinstance(metadata, Mapping) else {}
+        reason = info.get("finish_reason")
+        if reason is None:
+            reason = metadata.get("finish_reason")
+        if reason is None:
+            reasons.append(None)
+        else:
+            reasons.append(reason if isinstance(reason, str) and reason in {"stop", "length", "tool_calls", "function_call", "content_filter", "error", "cancelled", "abort"} else "other")
+    output = getattr(response, "llm_output", None) or {}
+    output = output if isinstance(output, Mapping) else {}
+    usage = output.get("token_usage") or {}
+    usage = usage if isinstance(usage, Mapping) else {}
+    input_tokens, output_tokens = count(usage.get("prompt_tokens")), count(usage.get("completion_tokens"))
+    if len(generations) == 1:
+        message = getattr(generations[0], "message", None)
+        usage = getattr(message, "usage_metadata", None) or {}
+        usage = usage if isinstance(usage, Mapping) else {}
+        if input_tokens is None:
+            input_tokens = count(usage.get("input_tokens"))
+        if output_tokens is None:
+            output_tokens = count(usage.get("output_tokens"))
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "finish_reason": reasons[0] if reasons and len(set(reasons)) == 1 else "mixed" if reasons and None not in reasons else None,
+    }
+
+
+def _record_provider_call(factory: EpisodeModelFactory, record: ProviderCall) -> None:
+    if not os.environ.get("SLIME_METRICS_JSONL"):
+        return
+    from slime.utils.local_metrics import append_local_metrics
+
+    def identity(kind, value):
+        if value is None:
+            return None
+        raw = json.dumps((kind, value), ensure_ascii=True, separators=(",", ":")).encode()
+        return hashlib.sha256(raw).hexdigest()
+
+    values = {
+        "episode_hash": identity("episode", factory.episode_id),
+        "sample_index": factory.sample_index,
+        "group_index": factory.group_index,
+        "call_hash": identity("provider-call", record.run_id),
+        "parent_call_hash": identity("provider-call", record.parent_run_id),
+        "call_ordinal": record.call_ordinal,
+        "role": record.route.role if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", record.route.role) else "other",
+        "backend": record.route.backend.value,
+        "state": record.state,
+        "error_type": record.error_type,
+        "status_code": record.status_code,
+        "input_tokens": record.input_tokens,
+        "output_tokens": record.output_tokens,
+        "finish_reason": record.finish_reason,
+    }
+    try:
+        append_local_metrics({f"provider_call/{key}": value for key, value in values.items()}, "provider_call/sample_index")
+    except OSError:
+        logging.getLogger(__name__).warning("Could not append local provider outcome metrics")
 
 
 def _provider_error(error: BaseException) -> tuple[str, str, int | None]:
@@ -137,18 +232,29 @@ def _provider_callback(factory: EpisodeModelFactory, route: RoleRoute) -> Any:
             record = ProviderCall(route, str(run_id), str(parent_run_id) if parent_run_id is not None else None)
             with factory._lock:
                 if not factory._sealed:
-                    factory._provider_calls.setdefault(record.run_id, record)
+                    factory._provider_calls.setdefault(record.run_id, dataclasses.replace(record, call_ordinal=len(factory._provider_calls)))
 
-        def _complete(self, run_id, state, error_type=None, status_code=None):
+        def _complete(self, run_id, state, error_type=None, status_code=None, **completion):
+            completed = None
             with factory._lock:
                 record = factory._provider_calls.get(str(run_id))
                 if not factory._sealed and record is not None and record.route == route and record.state == "pending":
-                    factory._provider_calls[record.run_id] = dataclasses.replace(
-                        record, state=state, error_type=error_type, status_code=status_code,
+                    completed = factory._provider_calls[record.run_id] = dataclasses.replace(
+                        record, state=state, error_type=error_type, status_code=status_code, **completion,
                     )
+            if completed is not None:
+                try:
+                    _record_provider_call(factory, completed)
+                except Exception:
+                    logging.getLogger(__name__).warning("Could not record local provider outcome metadata")
 
         def on_llm_end(self, response, *, run_id, **kwargs):
-            self._complete(run_id, "completed")
+            completion = {}
+            try:
+                completion = _provider_completion(response)
+            except Exception:
+                logging.getLogger(__name__).warning("Could not parse provider outcome metadata")
+            self._complete(run_id, "completed", **completion)
 
         def on_llm_error(self, error, *, run_id, **kwargs):
             self._complete(run_id, *_provider_error(error))
@@ -263,9 +369,13 @@ class EpisodeModelFactory:
         frozen_model_builder: ModelBuilder,
         model_version: str | None = None,
         checkpoint_identity: str | None = None,
+        sample_index: int | None = None,
+        group_index: int | None = None,
     ) -> None:
         self.config = config
         self.episode_id = episode_id
+        self.sample_index = sample_index if type(sample_index) is int and sample_index >= 0 else None
+        self.group_index = group_index if type(group_index) is int and group_index >= 0 else None
         self.adapter = adapter
         self.actor_model_builder = actor_model_builder
         self.frozen_model_builder = frozen_model_builder

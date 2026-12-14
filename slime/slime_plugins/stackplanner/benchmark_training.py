@@ -43,7 +43,7 @@ from .generate import (
     _rollout_id,
     _runtime_id,
 )
-from .model_factory import EpisodeModelFactory, make_openai_model_builder
+from .model_factory import EpisodeModelFactory, close_current_loop_client, make_openai_model_builder
 from .rewards import EpisodeOutcome, RewardResult
 from .routing import Backend
 from .sampling import validate_builtin_sampling
@@ -505,7 +505,13 @@ def _isolated_worker():
 
 
 def _run_isolated(args, sample, evaluation):
-    return asyncio.run(_run_local(args, sample, evaluation, _load_training_config()))
+    async def run_owned():
+        try:
+            return await _run_local(args, sample, evaluation, _load_training_config())
+        finally:
+            await close_current_loop_client()
+
+    return asyncio.run(run_owned())
 
 
 async def _run_local(args, sample, evaluation, config):
@@ -582,6 +588,8 @@ async def _generate_episode(args, base_sample, evaluation, config):
         factory = EpisodeModelFactory(
             config=config,
             episode_id=episode_id,
+            sample_index=getattr(base_sample, "index", None),
+            group_index=getattr(base_sample, "group_index", None),
             policy_roles=set(SP_SUBAGENT_REGISTRY_NAMES),
             adapter=service.adapter,
             checkpoint_identity=str(args.hf_checkpoint),

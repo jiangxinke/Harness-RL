@@ -491,6 +491,8 @@ async def generate(
         factory = EpisodeModelFactory(
             config=config,
             episode_id=episode_id,
+            sample_index=getattr(base_sample, "index", None),
+            group_index=getattr(base_sample, "group_index", None),
             policy_roles=set(SP_SUBAGENT_REGISTRY_NAMES),
             adapter=service.adapter,
             actor_model_builder=actor_builder,

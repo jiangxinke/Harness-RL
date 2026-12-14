@@ -88,8 +88,8 @@ class MessageNode:
         self.children: list[MessageNode] = []
         self.turn: TurnRecord | None = None  # the generated TurnRecord, else None (routing-only)
         self.turn_index: int | None = None
-        # Shared by sibling leaf paths; the first to reach it trains on it, the rest
-        # re-emit it as loss_mask=0 context -- so each response is trained exactly once.
+        # The first leaf that preserves this response trains on it. A drifted
+        # echo may be masked out before that leaf finishes packing.
         self.response_trained: bool = False
 
     @property
@@ -112,11 +112,14 @@ class MessageNode:
         return chain
 
     def leaves(self) -> Iterator[MessageNode]:
-        if not self.children:
-            yield self
-            return
-        for c in self.children:
-            yield from c.leaves()
+        # Preserve DFS order even when tool history exceeds the recursion limit.
+        stack = [self]
+        while stack:
+            node = stack.pop()
+            if node.children:
+                stack.extend(reversed(node.children))
+            else:
+                yield node
 
 
 # ===========================================================================
@@ -218,10 +221,13 @@ class _SampleBuilder:
         turn's prompt tail."""
         assert kind is not DriftKind.FORK, "append_turn called on a builder that would fork"
 
-        is_first_turn = self.last_response_start_idx is None
-
-        # --- append this turn's prompt tail (loss_mask=0) ---
-        if kind is DriftKind.REALIGN:
+        # The leading prompt can be long. Only tokens need that prefix, all
+        # supervision arrays start at the first generated token.
+        if self.last_response_start_idx is None:
+            self.leading_prompt_len = len(turn.prompt_ids)
+            self.tokens.extend(turn.prompt_ids)
+            self.replay = turn.replay
+        elif kind is DriftKind.REALIGN:
             self._align_to_prompt(turn.prompt_ids)  # drop the drifted tail, re-append from prompt
         else:  # CLEAN: held tokens are an exact prefix of prompt_ids; append the tail beyond them
             self._append_tokens(turn.prompt_ids[len(self.tokens) :], loss_mask=0)
@@ -235,21 +241,18 @@ class _SampleBuilder:
             token_metadata=turn.output_token_metadata if trained else None,
         )
 
-        if is_first_turn:
-            self.leading_prompt_len = len(turn.prompt_ids)
-            self.replay = turn.replay
-
     def _align_to_prompt(self, prompt_ids: list[int]) -> None:
         """Heal REALIGN drift by overwriting the most-recent response span with
         ``prompt_ids`` as loss_mask=0: the drifted tokens carry no signal, and re-appending
         from the prompt keeps the builder contiguous. Earlier turns are untouched."""
         response_start = self.last_response_start_idx
+        offset = response_start - self.leading_prompt_len
         tail = prompt_ids[response_start:]
         self.tokens[response_start:] = tail
-        self.loss_mask[response_start:] = [0] * len(tail)
-        self.logprobs[response_start:] = [0.0] * len(tail)
+        self.loss_mask[offset:] = [0] * len(tail)
+        self.logprobs[offset:] = [0.0] * len(tail)
         for values in self.token_metadata.values():
-            values[response_start:] = [None] * len(tail)
+            values[offset:] = [None] * len(tail)
 
     def _append_tokens(
         self,
@@ -259,7 +262,7 @@ class _SampleBuilder:
         logprobs: list[float] | None = None,
         token_metadata: dict[str, list[Any]] | None = None,
     ) -> None:
-        old_length = len(self.tokens)
+        old_length = len(self.loss_mask)
         self.tokens.extend(ids)
         self.loss_mask.extend([loss_mask] * len(ids))
         self.logprobs.extend(logprobs if logprobs else [0.0] * len(ids))
@@ -274,37 +277,37 @@ class _SampleBuilder:
         for key, values in self.token_metadata.items():
             values.extend(list(supplied[key]) if key in supplied else [None] * len(ids))
 
-    def has_trained_response(self) -> bool:
-        return any(self.loss_mask[self.leading_prompt_len :])
-
     def to_sample(
         self, base_sample: Sample, extra_metadata: dict[str, Any] | None, max_sample_tokens: int = 0
-    ) -> Sample:
-        """Emit the accumulated tokens as one ``Sample``, stripping the first-turn
-        prompt so loss_mask / logprobs cover only the response region."""
-        start = self.leading_prompt_len  # first-turn prompt stripped; response region starts here
-        tokens = list(self.tokens)
+    ) -> Sample | None:
+        """Hand the finished buffers to a Sample if a trainable token survives the cap."""
+        tokens = self.tokens
         loss_mask = self.loss_mask
         logprobs = self.logprobs
-        if max_sample_tokens and len(tokens) > max_sample_tokens:
+        train_metadata = self.token_metadata
+        md = dict(extra_metadata or {})
+        if max_sample_tokens > 0 and len(tokens) > max_sample_tokens:
+            kept = max_sample_tokens - self.leading_prompt_len
+            if kept <= 0:
+                return None
             tokens = tokens[:max_sample_tokens]
-            loss_mask = loss_mask[:max_sample_tokens]
-            logprobs = logprobs[:max_sample_tokens]
-        train_metadata = {
-            key: list(values[start : len(tokens)]) for key, values in self.token_metadata.items()
-        }
+            loss_mask = loss_mask[:kept]
+            logprobs = logprobs[:kept]
+            train_metadata = {key: values[:kept] for key, values in train_metadata.items()}
+            md["truncated"] = True
+        if not any(loss_mask):
+            return None
         weight_versions = []
         seen_calls = set()
         for call_id, version, trained in zip(
             train_metadata.get("generation_call_id", []),
             train_metadata.get("weight_version", []),
-            loss_mask[start:],
+            loss_mask,
             strict=False,
         ):
             if trained and call_id is not None and version is not None and call_id not in seen_calls:
                 weight_versions.append(version)
                 seen_calls.add(call_id)
-        md = dict(extra_metadata or {})
         sample = Sample(
             index=base_sample.index,
             group_index=base_sample.group_index,
@@ -312,11 +315,11 @@ class _SampleBuilder:
             prompt=base_sample.prompt,
             label=base_sample.label,
             tokens=tokens,
-            response_length=len(loss_mask) - start,
-            loss_mask=loss_mask[start:],
-            rollout_log_probs=logprobs[start:],
+            response_length=len(loss_mask),
+            loss_mask=loss_mask,
+            rollout_log_probs=logprobs,
             reward=0.0,
-            status=Sample.Status.COMPLETED,
+            status=Sample.Status.TRUNCATED if md.get("truncated") else Sample.Status.COMPLETED,
             metadata=md,
             train_metadata=train_metadata or None,
             weight_versions=weight_versions,
@@ -530,7 +533,7 @@ class TrajectoryManager:
         node.add_child(asst)
         self._turn_count[sid] = asst.turn_index
 
-    def _split_chain_into_builders(self, chain: list[MessageNode]) -> list[_SampleBuilder]:
+    def _split_chain_into_builders(self, asst_nodes: list[MessageNode]) -> Iterator[_SampleBuilder]:
         """Pack the chain's generated turns into per-Sample token builders.
 
         Turns flow into the current builder until one can't extend it as an
@@ -539,19 +542,21 @@ class TrajectoryManager:
         is trained only on the first leaf to claim it; later leaves re-emit it
         as loss_mask=0 context so the shared prefix isn't double-counted.
         """
-        asst_nodes = [n for n in chain if n.role == "assistant" and n.turn is not None]
-
-        builders: list[_SampleBuilder] = []
-        for asst_node in asst_nodes:
-            trained = not asst_node.response_trained
-            asst_node.response_trained = True
-
-            if not builders or (kind := builders[-1].classify_token_drift(asst_node.turn)) is DriftKind.FORK:
-                builders.append(_SampleBuilder(self._fork_threshold))
-                builders[-1].append_turn(asst_node.turn, DriftKind.CLEAN, trained=trained)
-            else:
-                builders[-1].append_turn(asst_node.turn, kind, trained=trained)
-        return builders
+        builder = _SampleBuilder(self._fork_threshold)
+        for i, node in enumerate(asst_nodes):
+            kind = builder.classify_token_drift(node.turn) if i else DriftKind.CLEAN
+            # Only the next turn can overwrite a generated span. Defer the
+            # claim until then so a clean sibling can still train that span.
+            if i and kind is not DriftKind.REALIGN:
+                asst_nodes[i - 1].response_trained = True
+            if kind is DriftKind.FORK:
+                yield builder
+                builder = _SampleBuilder(self._fork_threshold)
+                kind = DriftKind.CLEAN
+            builder.append_turn(node.turn, kind, trained=not node.response_trained)
+        if asst_nodes:
+            asst_nodes[-1].response_trained = True
+            yield builder
 
     def _chain_to_samples(
         self,
@@ -572,14 +577,11 @@ class TrajectoryManager:
             "use_tool": use_tool,
             "ill_formed": ill_formed,
         }
-        samples = [
-            builder.to_sample(base_sample, md, max_sample_tokens)
-            for builder in self._split_chain_into_builders(chain)
-            if builder.has_trained_response()
-        ]
-        if truncated:
-            for sample in samples:
-                sample.status = Sample.Status.TRUNCATED
+        samples = []
+        for builder in self._split_chain_into_builders(asst_nodes):
+            sample = builder.to_sample(base_sample, md, max_sample_tokens)
+            if sample is not None:
+                samples.append(sample)
         return samples
 
 
