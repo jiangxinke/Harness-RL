@@ -105,3 +105,104 @@ def test_misaligned_turn_token_metadata_fails_closed():
         assert "output_ids length" in str(exc)
     else:
         raise AssertionError("misaligned token metadata was accepted")
+
+
+def _record(manager, sid, messages, prompt, reply, output):
+    manager.record_turn(
+        sid,
+        turn=TurnRecord(
+            prompt_ids=prompt,
+            output_ids=output,
+            output_log_probs=[-token / 100 for token in output],
+            finish_reason="stop",
+            output_token_metadata={"generation_call_id": [reply] * len(output), "weight_version": [7] * len(output)},
+        ),
+        prompt_messages=messages,
+        response_message={"role": "assistant", "content": reply},
+    )
+
+
+@pytest.mark.parametrize("order", [("drift", "a", "b"), ("a", "drift", "b")])
+def test_realign_leaves_shared_turn_for_first_faithful_sibling(order):
+    manager = TrajectoryManager()
+    messages = [{"role": "user", "content": "question"}]
+    _record(manager, "sid", messages, [1], "search", [2, 3])
+    for name in order:
+        prefix = [1, 2, 9 if name == "drift" else 3, 4]
+        history = [*messages, {"role": "assistant", "content": "search"}, {"role": "tool", "content": name}]
+        _record(manager, "sid", history, prefix, name, [5])
+
+    samples = manager.get_trajectory("sid", base_sample=_base())
+    assert len(samples) == len(order)
+    for name, sample in zip(order, samples, strict=True):
+        owns_prefix = name == "a"
+        assert sample.loss_mask == [int(owns_prefix), int(owns_prefix), 0, 1]
+        assert sample.rollout_log_probs == ([-0.02, -0.03] if owns_prefix else [0.0, 0.0]) + [0.0, -0.05]
+        assert sample.train_metadata["generation_call_id"] == ["search" if owns_prefix else None] * 2 + [None, name]
+        assert sample.weight_versions == ([7, 7] if owns_prefix else [7])
+
+
+@pytest.mark.parametrize("cap", [1, 2, 3, 4, 5])
+def test_context_cap_never_exports_prompt_only_or_fully_masked_rows(cap):
+    manager = TrajectoryManager()
+    messages = [{"role": "user", "content": "question"}]
+    _record(manager, "sid", messages, [1, 2], "search", [3, 4])
+    for name in ("a", "b"):
+        history = [*messages, {"role": "assistant", "content": "search"}, {"role": "tool", "content": name}]
+        _record(manager, "sid", history, [1, 2, 3, 4, 5], name, [6])
+    samples = manager.get_trajectory("sid", base_sample=_base(), max_sample_tokens=cap)
+    if cap <= 2:
+        assert samples == []
+        return
+    [sample] = samples
+    assert sample.tokens == [1, 2, 3, 4, 5][:cap]
+    assert sample.response_length == cap - 2
+    assert sample.loss_mask == [1, 1, 0][: cap - 2]
+    assert sample.rollout_log_probs == [-0.03, -0.04, 0.0][: cap - 2]
+    assert sample.train_metadata["generation_call_id"] == ["search", "search", None][: cap - 2]
+    assert sample.status == Sample.Status.TRUNCATED and sample.metadata["truncated"]
+
+
+def test_exact_forest_gradient_matches_independent_calls_even_for_identical_role_prefixes():
+    manager = TrajectoryManager(fork_threshold_tokens=0)
+    question = [{"role": "user", "content": "question"}]
+    history = [*question, {"role": "assistant", "content": "search"}]
+    calls = [
+        ("planner", question, [1], "search", [2, 3]),
+        ("specialist", question, [1], "search", [2, 3]),
+        ("planner", [*history, {"role": "tool", "content": "a"}], [1, 2, 3, 4], "a", [5]),
+        ("planner", [*history, {"role": "tool", "content": "b"}], [1, 2, 3, 6], "b", [7]),
+        ("planner", [*history, {"role": "tool", "content": "c"}], [1, 2, 9, 4], "c", [8]),
+    ]
+    for call in calls:
+        _record(manager, *call)
+    samples = [
+        sample
+        for sid in ("planner", "specialist")
+        for sample in manager.get_trajectory(sid, base_sample=_base(), reward=1.0, extra_metadata={"role": sid})
+    ]
+    assert [s.metadata["role"] for s in samples] == ["planner"] * 3 + ["specialist"]
+    assert all(s.rollout_id == 1 and s.reward == 1.0 for s in samples)
+
+    # A tiny causal policy makes every target depend on its entire served prefix.
+    def gradient(rows):
+        policy = (torch.arange(100, dtype=torch.float64).reshape(10, 10) / 100).requires_grad_()
+        total = 0
+        for tokens, mask in rows:
+            ids = torch.tensor(tokens)
+            logits = policy[ids[:-1]].cumsum(0)[-len(mask):]
+            losses = torch.nn.functional.cross_entropy(logits, ids[-len(mask):], reduction="none")
+            total += (losses * torch.tensor(mask)).sum()
+        return torch.autograd.grad(total, policy)[0]
+
+    packed = [(s.tokens, s.loss_mask) for s in samples]
+    separate = [(prompt + output, [1] * len(output)) for _, _, prompt, _, output in calls]
+    torch.testing.assert_close(gradient(packed), gradient(separate), rtol=1e-12, atol=1e-12)
+
+
+def test_long_tool_history_drains_without_recursion():
+    manager = TrajectoryManager()
+    messages = [{"role": "tool", "content": str(i)} for i in range(1500)]
+    _record(manager, "sid", messages, [1] * len(messages), "done", [2])
+    [sample] = manager.get_trajectory("sid", base_sample=_base())
+    assert sample.loss_mask == [1]

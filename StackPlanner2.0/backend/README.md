@@ -84,7 +84,7 @@ The `community/search_r1` provider exposes a local Wikipedia retriever as
 JSON errors. An optional episode-local failure context also reports these
 errors to the Harness-RL runner, so failures hidden inside specialist results
 cannot become policy training examples. Empty result sets remain ordinary
-search outcomes.
+search outcomes. The provider tests mock the retriever and run without a live service.
 
 ### Subagent System
 

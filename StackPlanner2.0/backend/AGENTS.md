@@ -456,7 +456,8 @@ Scheduled-task runtime note:
   shapes invalidate an episode before reward or policy-failure draining.
   Empty results do not invalidate an episode. Coverage lives in
   `tests/test_search_r1_tools.py` and the repository-root
-  `tests/test_sp_training_generate_lifecycle.py`.
+  `tests/test_sp_training_generate_lifecycle.py`. Use a reserved `.invalid` host
+  for mocked retrieval requests.
 - `aio_sandbox/` - Docker-based isolation (`AioSandboxProvider`)
 
 Additional providers also live here (`boxlite`, `brave`, `browserless`, `crawl4ai`, `ddg_search`, `e2b_sandbox`, `exa`, `fastcrw`, `groundroute`, `infoquest`, `searxng`, `serper`); see each subpackage for specifics.

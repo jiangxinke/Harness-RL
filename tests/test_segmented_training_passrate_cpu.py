@@ -213,6 +213,51 @@ def test_multiple_explicit_prompts_and_reordered_siblings(native):
     assert actual["pass@8"] == 0.5
 
 
+def test_prompt_local_episode_ids_keep_separate_loss_denominators_and_steps(native):
+    manager = native.manager
+    manager.args.rollout_batch_size = 2
+    manager.args.rewards_normalization = True
+    manager.args.grpo_std_normalization = False
+    samples = rows(groups=2)
+    for sample in samples:
+        # Every prompt numbers its own episodes from zero. Each episode has
+        # several segments, with a different number of trained tokens per prompt.
+        sample.rollout_id %= 8
+        if sample.group_index:
+            sample.loss_mask = [0, 1]
+    original = [sample.rollout_id for sample in samples]
+    converted = manager._convert_samples_to_train_data(samples)
+    assert [sample.rollout_id for sample in samples] == original
+    assert len(set(converted["rollout_ids"])) == 16
+    assert converted["rollout_ids"][:17] == original[:17]
+    assert converted["rollout_mask_sums"] == [6] * 3 + [4] * 14 + [3] * 3 + [2] * 14
+    assert converted["rewards"] == [0.75] * 5 + [-0.25] * 12 + [0.0] * 17
+    refs = manager._split_train_data_by_dp(converted)
+    local = [native.process(manager.args, refs, rank, 2) for rank in range(2)]
+    assert all(rank["global_batch_sizes"] == [8, 8] for rank in local)
+    assert sorted(index for rank in local for index in rank["partition"]) == list(range(len(samples)))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_interleaved_retained_segments_keep_prompt_and_mask_ownership(native, reverse):
+    manager = native.manager
+    manager.args.log_passrate = False
+    samples = rows()[:8]
+    identities = [(9, 0), (2, 0), (2, None), (4, 1), (9, 0), (2, 0), (2, None), (2, 0)]
+    for sample, (group, episode) in zip(samples, identities, strict=True):
+        sample.group_index, sample.rollout_id = group, episode
+    samples[1].metadata = {"infrastructure_failure": {"kind": "fixture"}}
+    samples[5].remove_sample = True
+    samples[7].loss_mask = [0, 1]
+    converted = manager._convert_samples_to_train_data(samples[::-1] if reverse else samples)
+    direction = -1 if reverse else 1
+    ids = converted["rollout_ids"][::direction]
+    assert ids[0] == ids[4] and ids[1] == ids[5] == ids[7]
+    assert len(set(ids)) == 5 and ids[3] == 1
+    assert converted["rollout_mask_sums"][::direction] == [4, 1, 2, 2, 4, 1, 2, 1]
+    assert [(s.group_index, s.rollout_id) for s in samples] == identities
+
+
 def test_zero_mask_failed_and_removed_outcomes_remain_in_denominator(native):
     samples = rows()
     for sample in samples:

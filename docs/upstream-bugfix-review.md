@@ -7,9 +7,9 @@ OLE integration remains intact.
 
 | Branch | Reviewed revision | Applicable fixes |
 | --- | --- | --- |
-| [Search](https://github.com/EunTilofy/StackPlanner-RL-Training/tree/756d681cd2560651c17f628208cc5cf5dd48496e) | `756d681c` | Episode-local recording of Search-R1 infrastructure failures, including failures handled inside frozen specialists; invalidate the episode before rewards or policy-failure draining. |
-| [ALFW](https://github.com/EunTilofy/StackPlanner-RL-Training/tree/6cea845a2f9e7757189933a4aaa27bb981ea1ca6) | `6cea845a` | Preserve cancellation during policy-failure draining; log actor cleanup errors without replacing the original failure or cancellation. |
-| [WebS](https://github.com/EunTilofy/StackPlanner-RL-Training/tree/352fb1866f7aade66b9fb519730b0b48606eae6d) | `352fb186` | Same active runtime fixes as ALFW. Both branches also retain a greedy evaluation fix in `strategies/interactor_mixed_memory/overlay/slime/slime_plugins/stackplanner/generate.py`; that fix is ported to actor and frozen model builders. |
+| Search | `756d681c` | Episode-local recording of Search-R1 infrastructure failures, including failures handled inside frozen specialists; invalidate the episode before rewards or policy-failure draining. |
+| ALFW | `6cea845a` | Preserve cancellation during policy-failure draining; log actor cleanup errors without replacing the original failure or cancellation. |
+| WebS | `352fb186` | Same active runtime fixes as ALFW. Both branches also retain a greedy evaluation fix in `strategies/interactor_mixed_memory/overlay/slime/slime_plugins/stackplanner/generate.py`; that fix is ported to actor and frozen model builders. |
 
 The evaluation sampling fix was checked against the adapter's actual sampling
 precedence: OpenAI request temperature and top-p override session defaults.

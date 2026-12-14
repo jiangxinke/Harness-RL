@@ -764,15 +764,28 @@ class RolloutManager:
         assert len(raw_rewards) == len(samples)
         assert len(rewards) == len(samples)
 
-        rollout_ids = [sample.rollout_id for sample in samples]
-        existed_rollout_id_values = set(rid for rid in rollout_ids if rid is not None)
-        tmp_id = 0
-        for i in range(len(rollout_ids)):
-            if rollout_ids[i] is None:
-                while tmp_id in existed_rollout_id_values:
-                    tmp_id += 1
-                rollout_ids[i] = tmp_id
-                existed_rollout_id_values.add(tmp_id)
+        # Reward normalization identifies an episode by (prompt, rollout).
+        # DP scheduling and loss denominators use one ID. Keep existing IDs
+        # where possible and resolve collisions only in this training batch.
+        reserved = {sample.rollout_id for sample in samples}
+        first_group = {}
+        aliases = {}
+        rollout_ids = []
+        next_id = 0
+        for sample in samples:
+            rid = sample.rollout_id
+            group = getattr(sample, "group_index", None)
+            if rid is not None and first_group.setdefault(rid, group) == group:
+                rollout_ids.append(rid)
+                continue
+            key = (group, rid)
+            if rid is None or key not in aliases:
+                # Each unannotated sample is an independent rollout.
+                while next_id in reserved:
+                    next_id += 1
+                aliases[key] = next_id
+                next_id += 1
+            rollout_ids.append(aliases[key])
 
         train_data = {
             "tokens": [sample.tokens for sample in samples],
@@ -930,8 +943,8 @@ class RolloutManager:
         into a Ray Box. The schedule itself is computed by
         :func:`build_dp_schedule` so it stays unit-testable without Ray/sglang.
 
-        Step split is by rollout id (``samples[i].rollout_id``, falling back
-        to ``samples[i].index``); each step holds exactly
+        Step split uses the batch-local episode IDs from conversion.
+        Each step holds exactly
         ``args.global_batch_size`` rollouts so the training-step count per
         rollout is fixed at ``rollout_batch_size * n_samples_per_prompt //
         global_batch_size`` regardless of how many training samples each
