@@ -574,7 +574,7 @@ async def call_sglang_generate(
     adapter: BaseAdapter,
     session_id: str | None = None,
 ) -> TurnRecord:
-    """Generate one turn, continuing interrupted R3 requests only with partial rollout.
+    """Return one complete turn even if a policy change interrupted generation.
 
     Module-level (not a method) so tests can monkeypatch it.
     """
@@ -603,7 +603,8 @@ async def call_sglang_generate(
     # invocation, never a replay of the agent graph or its tool calls.
     rollout_args = getattr(adapter, "rollout_args", None)
     r3 = getattr(rollout_args, "use_rollout_routing_replay", False)
-    partial_rollout = r3 and getattr(rollout_args, "partial_rollout", False)
+    gate = getattr(rollout_args, "_policy_gate", None)
+    partial_rollout = gate is not None or (r3 and getattr(rollout_args, "partial_rollout", False))
     publication = None
     if getattr(rollout_args, "actor_lora_sync", None) == "adapter":
         from slime_plugins.peft.sync import active_adapter
@@ -638,27 +639,51 @@ async def call_sglang_generate(
                         payload["routed_experts_start_len"] = start
                 # A continuation has a new rid. Cancellation in the pool queue or
                 # between chunks must never abort a completed or unsent request.
+                if gate is not None:
+                    expected = await gate.enter(rid)
                 dispatch = {"sid": session_id, "sent": client is None}
-                async with sess.post(
-                    f"{sglang_url}/generate",
-                    json=payload,
-                    headers=headers,
-                    timeout=timeout,
-                    trace_request_ctx=dispatch,
-                ) as r:
-                    if r.status >= 400:
-                        text = await r.text()
-                        logger.warning(
-                            "[%s] sid=%s rid=%s sglang upstream %d: %.200s",
-                            adapter.log_prefix, session_id, rid, r.status, text,
-                        )
-                        raise RuntimeError(f"sglang upstream {r.status}: {text[:400]}")
-                    data = await r.json(content_type=None)
-                dispatch = None
-                turn = _turn_from_sglang_response(captured.tokens, data, rid=rid, allow_abort=partial_rollout)
+                try:
+                    async with sess.post(
+                        f"{sglang_url}/generate",
+                        json=payload,
+                        headers=headers,
+                        timeout=timeout,
+                        trace_request_ctx=dispatch,
+                    ) as r:
+                        if r.status >= 400:
+                            text = await r.text()
+                            logger.warning(
+                                "[%s] sid=%s rid=%s sglang upstream %d: %.200s",
+                                adapter.log_prefix, session_id, rid, r.status, text,
+                            )
+                            raise RuntimeError(f"sglang upstream {r.status}: {text[:400]}")
+                        data = await r.json(content_type=None)
+                    dispatch = None
+                finally:
+                    if gate is not None:
+                        interrupted = gate.leave(rid)
                 if publication and str(data["meta_info"].get("weight_version")) != str(publication["version"]):
                     raise RuntimeError("Rollout adapter version differs from the committed actor")
-                if not r3:
+                if gate is not None:
+                    meta = data["meta_info"]
+                    aborted = meta["finish_reason"]["type"] == "abort"
+                    if aborted and not interrupted:
+                        raise RuntimeError("Unexpected abort outside a bounded weight publication")
+                    if meta.get("id", rid) != rid:
+                        raise RuntimeError("SGLang returned another request's response")
+                    if aborted and (not meta.get("output_token_logprobs") or meta.get("weight_version") is None
+                                    or (r3 and meta.get("routed_experts") is None)):
+                        # Nothing from this request has reached the agent. Preserve
+                        # earlier verified chunks, never re-invoke the graph or tools.
+                        gate.record("retried_chunks")
+                        continue
+                    if str(meta.get("weight_version")) != str(expected):
+                        gate.fail()
+                        raise RuntimeError("SGLang returned an uncommitted policy version")
+                    if aborted:
+                        gate.record("continued_chunks")
+                turn = _turn_from_sglang_response(captured.tokens, data, rid=rid, allow_abort=partial_rollout)
+                if not r3 and gate is None:
                     return turn
                 if len(turn.output_ids) > remaining:
                     raise ValueError("SGLang output exceeds the remaining turn budget")
@@ -668,7 +693,7 @@ async def call_sglang_generate(
                     raise ValueError("SGLang routed_experts_start_len differs from the request")
                 finish = turn.finish_reason
                 if turn.output_ids:
-                    if meta.get("routed_experts") is None:
+                    if r3 and meta.get("routed_experts") is None:
                         raise ValueError("SGLang must return routed_experts for R3")
                     captured.append_response_tokens(
                         rollout_args, tokens=turn.output_ids, log_probs=turn.output_log_probs, meta_info=meta

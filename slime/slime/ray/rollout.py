@@ -19,6 +19,7 @@ from slime.backends.sglang_utils.external import start_external_rollout_servers
 from slime.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
 from slime.backends.sglang_utils.sglang_engine import SGLangEngine
 from slime.rollout.base_types import call_rollout_fn
+from slime.rollout.bounded import PolicyGate, is_sp_partial_rollout
 from slime.rollout.reward_normalization import excluded_from_actor_loss, post_process_rewards
 from slime.rollout.sample_metrics import compute_actor_sample_metrics, compute_group_reward_metrics, project_eval_rewards
 from slime.rollout.sample_hooks import evaluation_rollout, set_current_rollout_id
@@ -453,6 +454,8 @@ class RolloutManager:
 
         data_source_cls = load_function(self.args.data_source_path)
         self.data_source = data_source_cls(args)
+        if is_sp_partial_rollout(args):
+            self.data_source.policy_gate = PolicyGate()
 
         self.generate_rollout = load_function(self.args.rollout_function_path)
         self.eval_generate_rollout = load_function(self.args.eval_function_path)
@@ -613,6 +616,33 @@ class RolloutManager:
 
     def load(self, rollout_id=None):
         self.data_source.load(rollout_id)
+
+    def begin_policy_update(self):
+        gate = self.data_source.policy_gate
+        worker = getattr(self.data_source, "consumers", {}).get("fully_async")
+        self._previous_pause = worker.pause(drain=False) if worker else True
+        pending = gate.begin(self.args.partial_rollout_grace_seconds)
+        # A request may still be in transit via the router on the first abort.
+        # Require HTTP completion before allowing any actor to send weights.
+        deadline = time.monotonic() + 30
+        engines = self._get_updatable_server().engines
+        if not engines:
+            raise RuntimeError("No managed SGLang engine available")
+        while pending:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("SGLang did not acknowledge interrupted SP requests")
+            ray.get([e.abort_rollout_requests.remote(pending) for e in engines], timeout=left)
+            pending = gate.remaining(0.1)
+
+    def commit_policy_update(self, version):
+        engines = self._get_updatable_server().engines
+        observed = ray.get([e.get_weight_version.remote() for e in engines], timeout=30)
+        self.data_source.policy_gate.commit(version, observed)
+        self.resume_rollout_admission(self._previous_pause)
+
+    def fail_policy_update(self):
+        self.data_source.policy_gate.fail()
 
     def pause_rollout_admission(self):
         worker = getattr(self.data_source, "consumers", {}).get("fully_async")

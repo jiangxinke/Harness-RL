@@ -29,9 +29,12 @@ import os
 import queue
 import threading
 import time
+from collections import Counter
+from copy import copy
 
 from slime.rollout.sglang_rollout import GenerateState, _is_finished, generate_and_rm_group, validate_resumable_group
-from slime.rollout.base_types import iter_samples
+from slime.rollout.base_types import RolloutFnTrainOutput, iter_samples
+from slime.rollout.bounded import filter_group, is_sp_partial_rollout
 from slime.rollout.filter_hub.base_types import call_dynamic_filter, should_drop_dynamic_filter_output
 from slime.utils.async_utils import get_async_loop, run
 from slime.utils.http_utils import get_rollout_num_engines
@@ -112,6 +115,12 @@ class AsyncRolloutWorker:
         self.data_buffer = data_buffer
         self.concurrency = max(1, concurrency // getattr(args, "n_samples_per_prompt", 1))
         self.concurrency *= getattr(args, "fully_async_group_prefetch_factor", 1)
+        if is_sp_partial_rollout(args):
+            self.args = copy(args)
+            self.args._policy_gate = data_buffer.policy_gate
+            self.concurrency = min(self.concurrency, 2 * args.rollout_batch_size)
+            if self.concurrency < 2:
+                raise ValueError("Bounded rollout needs capacity for two groups; increase --sglang-server-concurrency")
         self.running = True
         self.paused = False
         self.condition = threading.Condition()
@@ -323,6 +332,11 @@ class AsyncRolloutWorker:
                     for group in groups:
                         gid = self.next_group_id
                         self.next_group_id += 1
+                        if is_sp_partial_rollout(self.args) and any(
+                            getattr(s, "generate_function_path", None) not in (None, self.args.custom_generate_function_path)
+                            for s in iter_samples(group)
+                        ):
+                            raise ValueError("Bounded SP cannot use a per-sample generator outside the policy gate")
                         request = self._generate_group(group)
                         if self._generation_loop is None:
                             task = asyncio.create_task(request)
@@ -409,7 +423,7 @@ class AsyncRolloutWorker:
         return _cb
 
 
-async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> list[list[Sample]]:
+async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> list[list[Sample]] | RolloutFnTrainOutput:
     assert args.rollout_global_dataset
     if getattr(args, "num_rollout", None) is not None and rollout_id >= args.num_rollout:
         raise ValueError("Rollout index exceeds the configured training horizon")
@@ -422,7 +436,8 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> list[li
     worker = _get_global_worker(args, data_buffer, rollout_id)
 
     try:
-        return await _collect(args, rollout_id, worker, dynamic_filter, sample_filter)
+        return await _collect(args, rollout_id, worker, dynamic_filter, sample_filter,
+                              gate=getattr(data_buffer, "policy_gate", None))
     except asyncio.CancelledError:
         worker._stop_admission(RuntimeError("Continuous rollout collection was cancelled"))
         raise
@@ -433,8 +448,9 @@ async def _generate_rollout_async(args, rollout_id: int, data_buffer) -> list[li
         raise
 
 
-async def _collect(args, rollout_id, worker, dynamic_filter, sample_filter):
+async def _collect(args, rollout_id, worker, dynamic_filter, sample_filter, *, gate=None):
     target = args.rollout_batch_size
+    stats = Counter()
     logger.info(
         "fully-async rollout %d: target=%d queue_warm=%d",
         rollout_id,
@@ -449,6 +465,8 @@ async def _collect(args, rollout_id, worker, dynamic_filter, sample_filter):
     LOG_EVERY = 30.0
 
     while len(collected) < target:
+        if gate is not None:
+            gate.check()
         if worker.error is not None:
             raise worker.error
         if not worker.running:
@@ -468,6 +486,13 @@ async def _collect(args, rollout_id, worker, dynamic_filter, sample_filter):
                 candidates -= 1
                 dropped = True
                 continue
+            if gate is not None:
+                if not filter_group(group, args.n_samples_per_prompt, gate.version, args.max_policy_lag, stats):
+                    stats["dropped_groups"] += 1
+                    if stats["dropped_groups"] >= max(8, 4 * target):
+                        raise RuntimeError("Unable to refill GRPO batch: excessive stale or invalid groups")
+                    dropped = True
+                    continue
             collected[gid] = group
         if dropped:
             # Recompute from accepted demand. Restored ready groups may
@@ -512,6 +537,11 @@ async def _collect(args, rollout_id, worker, dynamic_filter, sample_filter):
         time.monotonic() - started,
         worker.queue_size(),
     )
+    if gate is not None:
+        # The worker's admission limit already accounts for the final batch.
+        stats.update(gate.metrics())
+        stats["stale_fraction"] = stats["stale_tokens"] / max(stats["candidate_tokens"], 1)
+        return RolloutFnTrainOutput(samples=out, metrics={f"bounded/{k}": v for k, v in stats.items()})
     return out
 
 

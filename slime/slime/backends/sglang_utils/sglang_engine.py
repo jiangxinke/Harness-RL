@@ -442,6 +442,15 @@ class SGLangEngine(RayActor):
             payload,
         )
 
+    def abort_rollout_requests(self, rids):
+        if self.node_rank != 0:
+            return
+        url = f"http://{self.server_host}:{self.server_port}/abort_request"
+        with requests.Session() as client:
+            for rid in rids:
+                response = client.post(url, json={"rid": rid}, timeout=5)
+                response.raise_for_status()
+
     def pause_generation(self):
         if self.node_rank != 0:
             return

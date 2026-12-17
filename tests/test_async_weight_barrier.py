@@ -10,6 +10,7 @@ import copy
 import json
 import logging
 import threading
+import time
 from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
@@ -20,6 +21,7 @@ import torch
 
 from slime.rollout import fully_async_rollout
 from slime.utils.local_metrics import measure_phase
+from slime.rollout.bounded import PolicyGate
 from slime.utils.types import Sample
 
 NUM_GPUS = 0
@@ -111,6 +113,40 @@ def make_manager(worker=None, consumers=True):
     if consumers:
         manager.data_source.consumers = {} if worker is None else {"fully_async": worker}
     return manager
+
+
+def test_bounded_publication_interrupts_only_requests_outliving_grace():
+    gate = PolicyGate()
+    gate.begin(0)
+    gate.commit(1, ["1"])
+    worker = Worker([])
+    manager = load_methods(
+        "slime/slime/ray/rollout.py", "RolloutManager",
+        {"begin_policy_update", "commit_policy_update", "resume_rollout_admission"},
+        dict(time=time, ray=SimpleNamespace(get=lambda values, timeout: values)),
+    )()
+    manager.data_source = SimpleNamespace(policy_gate=gate, consumers={"fully_async": worker})
+    manager.args = SimpleNamespace(partial_rollout_grace_seconds=0.05)
+    aborted = []
+
+    def abort(rids):
+        aborted.extend(rids)
+        for rid in rids:
+            assert gate.leave(rid)
+
+    engine = SimpleNamespace(abort_rollout_requests=remote(abort), get_weight_version=remote(lambda: "2"))
+    manager._get_updatable_server = lambda: SimpleNamespace(engines=[engine])
+    for rid in ("fast", "slow"):
+        assert asyncio.run(gate.enter(rid)) == 1
+    timer = threading.Timer(0.005, gate.leave, args=("fast",))
+    timer.start()
+    manager.begin_policy_update()
+    timer.join(1)
+    assert aborted == ["slow"] and worker.events == [("pause", False)]
+    assert worker.active == 1 and worker.paused
+    assert gate.metrics()["grace_seconds"] >= 0.04
+    manager.commit_policy_update(2)
+    assert not worker.paused and gate.version == 2
 
 
 def make_actor(

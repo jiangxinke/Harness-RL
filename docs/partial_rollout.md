@@ -4,6 +4,61 @@ The existing slime trainer and its data source own training and buffering.
 Harness-specific generation remains a `--custom-generate-function-path` hook;
 the scheduler does not inspect StackPlanner roles, tools, or topology.
 
+## Opt-in bounded SP rollout
+
+Enable SP partial rollout with `--partial-rollout` or `partial_rollout: true`
+in the training config. It is off by default. Unsupported configurations fail
+instead of silently waiting.
+
+Preview one actor GPU plus one **separate** resident rollout GPU. Substitute
+the actual paths. Use an existing Ray cluster for training. The example uses
+the smoke fixture and does not start a job.
+
+```bash
+python train_stackplanner.py --config configs/qwen3_8b_joint_lora.yaml \
+  --megatron-path "$MEGATRON_PATH" --hf-checkpoint "$QWEN_PATH" --reference-checkpoint "$QWEN_PATH" \
+  --no-colocate --no-offload --partial-rollout \
+  --partial-rollout-grace-seconds 10 --max-policy-lag 1 \
+  --sglang-server-concurrency 8 --train-steps 5 --save-interval 5 --dry-run
+```
+
+Use `--no-dry-run` with a fresh `--run-id` for actual training. The SP launcher
+selects native `train.py`, continuous collection, partial rollout and
+`--use-rollout-logprobs`. It supports GRPO A/D and full NCCL publication
+(full parameters or merged LoRA). Do not combine with `--fully-async`,
+adapter-only publication, TIS, CAPO, OLE, evaluation or offloading. With one
+node per role the launcher reserves separate GPU bundles on one host by default;
+specify distinct actor and rollout IPs to split across two hosts.
+
+1. A batch contains `rollout_batch_size` complete prompt groups, each with
+   `samples_per_prompt` roots. Their product is one GBS. No partial groups
+   or extra subagent segments count toward GBS. Allow concurrency for at least
+   two groups; the pool caps active plus ready groups at twice the batch.
+2. During training, the previous policy can keep generating. Just before
+   publication, stop admitting groups and actor requests. The grace timer is
+   **per publication**, not per request. After it expires, abort remaining
+   managed request IDs only. A separate 30 s acknowledgement timeout fails
+   the update if requests don't leave. Weight transfer time is additional.
+3. Keep live SP graphs and tools. After all actor ranks and engines confirm the
+   version, continue the unfinished call with its verified prefix, logprobs,
+   token versions, remaining budget and R3 routes when enabled. Without a
+   usable prefix retry only the uncommitted chunk. Never deliver a partial
+   tool call to SP. A failed publication leaves admission closed.
+4. Consume finished groups FIFO, possibly later than the next step. Lag 1
+   trains current and previous policy tokens. Older tokens remain context
+   with zero loss. A removed root or one with no eligible token invalidates
+   the group; refill with another complete group. Excessive drops fail the
+   batch. The outer episode timeout excludes publication pauses; independent
+   tool and subagent deadlines still apply.
+
+Data checkpoints and shutdown still drain live sessions. Saving every step can
+eliminate the overlap. No live sandbox is restored after a process crash.
+Review `bounded/` metrics: `policy_version`, `interrupt_requests`,
+`continued_chunks`, `retried_chunks`, `grace_seconds`, `publication_seconds`,
+`max_lag`, `stale_fraction`, `dropped_groups`. Publication counters appear
+on the next collection. Verify real GPU performance and weight transfer
+separately from the CPU tests.
+
 ## Complete-group ownership
 
 - The standard `slime.rollout.sglang_rollout.generate_rollout` path retains
@@ -121,9 +176,9 @@ resume contract preserves state and side effects. Continuous-worker weight
 updates and live GPU cancellation require separate validation; queue retention
 alone does not establish those guarantees.
 
-## Weight publication boundary
+## Generic continuous workers outside SP
 
-The existing Megatron actor now pauses admission and drains live complete groups
+For other generators, the Megatron actor pauses admission and drains live complete groups
 before its weight updater publishes a new policy. The manager hooks reuse pinned
 upstream `pause_rollout_admission` / `resume_rollout_admission`, with `drain=True`
 for the local worker. Its existing engine pause/flush/continue and distributed
@@ -145,6 +200,7 @@ off-policy learning from queued older-policy groups.
 ## Verification
 
 ```bash
+PYTHONPATH=slime python -m pytest tests/test_bounded_partial_rollout.py tests/test_async_weight_barrier.py -q
 PYTHONPATH=slime python -m pytest slime/tests/test_rollout_queue_retention.py -q
 PYTHONPATH=slime python -m pytest slime/tests/test_partial_rollout_state.py -q
 PYTHONPATH=slime python -m pytest slime/tests/test_fully_async_lifecycle.py -q

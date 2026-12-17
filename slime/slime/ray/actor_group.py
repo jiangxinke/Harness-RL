@@ -8,6 +8,7 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from slime.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, add_default_ray_env_vars
+from slime.rollout.bounded import is_sp_partial_rollout
 
 
 class RayTrainGroup:
@@ -163,6 +164,18 @@ class RayTrainGroup:
 
     def update_weights(self):
         """Broadcast weights from rank 0 to all other ranks."""
+        if is_sp_partial_rollout(getattr(self, "args", None)):
+            manager = self._rollout_manager
+            try:
+                ray.get(manager.begin_policy_update.remote())
+                result = ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
+                self._refresh_publication_state()
+                version = self._publication_state["last_completed_publication"]
+                ray.get(manager.commit_policy_update.remote(version))
+                return result
+            except BaseException:
+                ray.get(manager.fail_policy_update.remote())
+                raise
         if not self._full_disk_weight_update_enabled():
             try:
                 return ray.get([actor.update_weights.remote() for actor in self._actor_handlers])

@@ -3,6 +3,7 @@ import logging
 import ray
 
 from slime.ray.placement_group import create_placement_groups, create_rollout_manager, create_training_models
+from slime.rollout.bounded import is_sp_partial_rollout
 from slime.utils.arguments import parse_args
 from slime.utils.local_metrics import measure_phase
 from slime.utils.logging_utils import configure_logger, finish_tracking, init_tracking
@@ -11,6 +12,8 @@ from slime.utils.misc import should_run_periodic_action
 
 # The framework supports other asynchronous approaches such as fully async (which is shown in examples/full_async).
 def train(args):
+    if is_sp_partial_rollout(args):
+        raise ValueError("Use train.py for bounded partial rollout; the worker already prefetches live groups")
     assert not args.colocate, "Colocation is not supported for async training."
     if getattr(args, "actor_lora_sync", None) == "adapter":
         raise ValueError("Async training requires merged LoRA weight synchronization")

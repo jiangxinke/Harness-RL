@@ -38,6 +38,7 @@ from slime.ray.node_probe import (
     run_node_probe as _run_node_probe,
     sha256 as _sha256,
 )
+from slime.rollout.bounded import CONTINUOUS_ROLLOUT
 
 from .config import DecouplingScope, Experiment, TrainingConfig, TrainingMode
 from .routing import Backend, RoleRouter
@@ -141,6 +142,10 @@ def build_parser() -> argparse.ArgumentParser:
     add("models", "--actor-model-name")
     add("models", "--actor-base-url")
     add("rollout", "--custom-generate-function")
+    add("rollout", "--partial-rollout", action=argparse.BooleanOptionalAction,
+        help="SP: overlap generation and training on separate GPUs")
+    add("rollout", "--partial-rollout-grace-seconds", type=float)
+    add("rollout", "--max-policy-lag", type=int)
     add("reward", "--reward-post-process-function")
     add("data", "--data-path")
     add("data", "--input-key")
@@ -498,7 +503,8 @@ def _is_routable(host: str) -> bool:
 def _endpoint_check(config: TrainingConfig) -> CheckResult:
     if config.train_only:
         return CheckResult("adapter endpoint", True, "training replay does not start an adapter")
-    multiple_hosts = config.num_nodes > 1 or config.effective_rollout_nodes > 1 or not config.colocate
+    multiple_hosts = (config.num_nodes > 1 or config.effective_rollout_nodes > 1
+                      or (not config.colocate and not config.bounded_single_node))
     if config.adapter_host in {"0.0.0.0", "::", ""}:
         return CheckResult("adapter endpoint", False, "adapter_host is also advertised as a URL and cannot be a wildcard")
     if multiple_hosts and not _is_routable(config.adapter_host):
@@ -554,14 +560,19 @@ def _select_cluster_nodes(config: TrainingConfig, nodes: list[dict[str, Any]]) -
         requested = config.rollout_node_ips or (config.actor_node_ips if config.colocate else [])
         return {"actor": [], "rollout": select(requested,
                 config.effective_rollout_nodes, config.effective_rollout_gpus_per_node, set())}
-    explicit_overlap = bool(config.actor_node_ips and config.rollout_node_ips)
-    rollout_addresses = {socket.gethostbyname(host) for host in config.rollout_node_ips} if not config.colocate and not config.train_only and not explicit_overlap else set()
-    excluded = {node["NodeID"] for node in live if node["NodeManagerAddress"] in rollout_addresses}
-    actor = select(config.actor_node_ips, config.num_nodes, config.gpus_per_node, excluded)
-    rollout = actor if config.colocate or config.train_only else select(
-        config.rollout_node_ips, config.effective_rollout_nodes, config.effective_rollout_gpus_per_node,
-        set() if explicit_overlap else {node["NodeID"] for node in actor},
-    )
+    if config.bounded_single_node:
+        shared = select(config.actor_node_ips or config.rollout_node_ips, 1,
+                        config.gpus_per_node + config.effective_rollout_gpus_per_node, set())
+        actor = rollout = shared
+    else:
+        explicit_overlap = bool(config.actor_node_ips and config.rollout_node_ips)
+        rollout_addresses = {socket.gethostbyname(host) for host in config.rollout_node_ips} if not config.colocate and not config.train_only and not explicit_overlap else set()
+        excluded = {node["NodeID"] for node in live if node["NodeManagerAddress"] in rollout_addresses}
+        actor = select(config.actor_node_ips, config.num_nodes, config.gpus_per_node, excluded)
+        rollout = actor if config.colocate or config.train_only else select(
+            config.rollout_node_ips, config.effective_rollout_nodes, config.effective_rollout_gpus_per_node,
+            set() if explicit_overlap else {node["NodeID"] for node in actor},
+        )
     layout = {"actor": actor, "rollout": rollout}
     requirements = _node_resource_requirements(config, layout)
     for node in {node["NodeID"]: node for node in actor + rollout}.values():
@@ -1013,6 +1024,13 @@ def build_slime_command(config: TrainingConfig) -> tuple[str, ...]:
         args.extend(("--sglang-router-ip", config.sglang_router_host))
     if config.eval_interval > 0:
         args.extend(("--eval-interval", str(config.eval_interval)))
+    if config.partial_rollout:
+        args.append("--partial-rollout")
+    if config.sp_partial_rollout:
+        args.extend(("--use-rollout-logprobs",
+                     "--partial-rollout-grace-seconds", str(config.partial_rollout_grace_seconds),
+                     "--max-policy-lag", str(config.max_policy_lag),
+                     "--rollout-function-path", CONTINUOUS_ROLLOUT))
     if config.ole_enabled:
         args.extend(
             (
@@ -1166,6 +1184,10 @@ def _print_plan(plan: LaunchPlan) -> None:
         print(f"LoRA: {plan.config.lora_type}, rank={plan.config.lora_rank}, alpha={plan.config.lora_alpha}, sync={plan.config.lora_sync}")
     print(f"run directory: {plan.config.run_dir}")
     print(f"resources: {plan.config.num_nodes} node(s) x {plan.config.gpus_per_node} GPU(s)")
+    if plan.config.sp_partial_rollout:
+        print(f"additional rollout resources: {plan.config.effective_rollout_nodes} node(s) x "
+              f"{plan.config.effective_rollout_gpus_per_node} GPU(s); "
+              f"grace={plan.config.partial_rollout_grace_seconds}s, max_policy_lag={plan.config.max_policy_lag}")
     print("routes:")
     for route in plan.route_table:
         backend = route["backend"].value if isinstance(route["backend"], Backend) else route["backend"]

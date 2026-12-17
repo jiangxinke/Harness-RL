@@ -465,6 +465,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
 
             # partial rollout
+            parser.add_argument("--partial-rollout-grace-seconds", type=float, default=10.0)
+            parser.add_argument("--max-policy-lag", type=int, default=1)
             parser.add_argument(
                 "--partial-rollout",
                 action="store_true",
@@ -1594,7 +1596,10 @@ def _pre_parse_mode():
     temp_parser.add_argument("--debug-rollout-only", action="store_true", default=False)
     temp_parser.add_argument("--debug-train-only", action="store_true", default=False)
     temp_parser.add_argument("--load-debug-rollout-data", type=str, default=None)
-    temp_args, _ = temp_parser.parse_known_args()
+    from slime.rollout.bounded import check_rollout_options
+
+    temp_args, remaining = temp_parser.parse_known_args()
+    check_rollout_options(remaining)
     return temp_args
 
 
@@ -1766,6 +1771,9 @@ def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
 
 
 def slime_validate_args(args):
+    from slime.rollout.bounded import is_sp_partial_rollout, resolve_sp_rollout
+
+    resolve_sp_rollout(args)
     args.eval_datasets = _resolve_eval_datasets(args)
 
     if getattr(args, "fully_async_group_prefetch_factor", 1) <= 0:
@@ -2059,6 +2067,11 @@ def slime_validate_args(args):
         assert (
             args.rollout_max_prompt_len <= args.rollout_max_context_len - 1
         ), f"args.rollout_max_prompt_len ({args.rollout_max_prompt_len}) must be smaller than args.rollout_max_context_len ({args.rollout_max_context_len}) so that there is at least one generated token to compute loss."
+
+    if is_sp_partial_rollout(args):
+        from slime.rollout.bounded import validate_bounded
+
+        validate_bounded(args)
 
     if args.only_train_params_name_list and args.freeze_params_name_list:
         raise ValueError("You can only specify ONE of: --only-train-params-name-list, or --freeze-params-name-list.")

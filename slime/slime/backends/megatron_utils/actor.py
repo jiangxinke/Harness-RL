@@ -651,7 +651,10 @@ class MegatronTrainRayActor(TrainRayActor):
         with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
             print_memory("before update_weights")
             was_paused = True
-            if dist.get_rank() == 0:
+            # Bounded mode coordinates the gate outside all ranks, through RayTrainGroup.
+            from slime.rollout.bounded import is_sp_partial_rollout
+
+            if dist.get_rank() == 0 and not is_sp_partial_rollout(self.args):
                 pause_admission = getattr(self.rollout_manager, "pause_rollout_admission", None)
                 if pause_admission is not None:
                     was_paused = ray.get(pause_admission.remote())

@@ -336,6 +336,8 @@ def _adapter_service(args: Any, config: TrainingConfig) -> _WorkerAdapterService
     if getattr(args, "use_rollout_routing_replay", False):
         replay_key = (args.num_layers, args.moe_router_topk, getattr(args, "partial_rollout", False))
     key = (str(args.sglang_router_ip), int(args.sglang_router_port), replay_key)
+    if getattr(args, "_policy_gate", None) is not None:
+        key += (args._policy_gate,)
     if getattr(args, "actor_lora_sync", None) == "adapter":
         key += (args.save,)
     with _SERVICES_LOCK:
@@ -421,6 +423,8 @@ async def generate(
 ) -> list[Any]:
     """Run one token-correct production StackPlanner episode for slime."""
 
+    if getattr(args, "partial_rollout", False) and getattr(args, "_policy_gate", None) is None:
+        raise RuntimeError("SP partial rollout requires the continuous worker's policy gate")
     validate_builtin_sampling(args, sampling_params, evaluation=evaluation)
     del sampling_params
     config = _load_training_config()
@@ -447,10 +451,14 @@ async def generate(
         from langchain_core.messages import HumanMessage
 
         actor_endpoint = f"http://{config.adapter_host}:{service.app_handle.port}/v1"
+        gate = getattr(args, "_policy_gate", None)
+        actor_kwargs = _model_kwargs(config, evaluation=evaluation)
+        if gate is not None:
+            actor_kwargs["timeout"] = None  # The episode clock below excludes publication pauses.
         actor_builder = make_openai_model_builder(
             base_url=actor_endpoint,
             model=config.actor_model_name,
-            model_kwargs=_model_kwargs(config, evaluation=evaluation),
+            model_kwargs=actor_kwargs,
         )
         frozen_builder = make_openai_model_builder(
             base_url=config.frozen_base_url,
@@ -488,7 +496,9 @@ async def generate(
             },
         }
         graph = make_sp_agent(runtime_config, app_config=app_config)
-        state = await asyncio.wait_for(
+        from slime.rollout.bounded import wait_episode
+
+        state = await wait_episode(
             _invoke_episode(
                 graph,
                 {
@@ -516,6 +526,7 @@ async def generate(
                 episode_id=episode_id,
             ),
             timeout=config.episode_timeout_seconds,
+            gate=gate,
         )
         if search_failures:
             raise RuntimeError(f"search infrastructure failure: {search_failures[:3]}")
@@ -591,7 +602,3 @@ async def generate(
     finally:
         if search_failure_token is not None:
             SEARCH_R1_FAILURES.reset(search_failure_token)
-
-
-# Stateful tools must finish once; an interrupted graph cannot replay a token prefix.
-generate.abort_mode = "drain"

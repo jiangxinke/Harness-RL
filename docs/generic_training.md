@@ -204,7 +204,7 @@ configured algorithm's behavior; the check does not add zero-advantage filtering
 
 ## Partial rollout and restart contracts
 
-`--partial-rollout` and `--mask-offpolicy-in-partial-rollout` retain their native meaning. Native
+For non-SP generators, `--partial-rollout` and `--mask-offpolicy-in-partial-rollout` retain their native meaning. Native
 single-agent generation can resume supported token prefixes. A custom generator handling interrupted
 samples must explicitly declare `resume_mode = "token_prefix"` or `"turn_boundary"` and implement
 that promise, preserving tokens, response-aligned logprobs/masks, request identity, and tool state
@@ -212,8 +212,10 @@ as applicable. Merely adding the attribute does not make a generator resumable.
 
 Segmented SP/tool episodes cannot be reconstructed by replaying their inputs after their live
 sandbox has closed. The existing SP hook is not declared prefix-resumable. The continuous scheduler
-preserves live episode tasks across ordinary batch boundaries and drains them for task checkpoints
-and weight updates. Checkpoints save completed task/queue state, not live Ray threads, external tool
+preserves live episode tasks across ordinary batch boundaries and drains them for task checkpoints.
+For SP, `--partial-rollout` always selects [bounded publication](partial_rollout.md#opt-in-bounded-sp-rollout):
+it can interrupt individual actor requests at publication while keeping the episode alive.
+Checkpoints save completed task/queue state, not live Ray threads, external tool
 processes, or sandbox sessions. See [partial rollout](partial_rollout.md) and
 [async checkpoint boundaries](async_checkpoint.md) for the existing contracts and limits.
 

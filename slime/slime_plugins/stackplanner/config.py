@@ -10,9 +10,12 @@ import re
 from pathlib import Path
 from typing import Any
 
+from slime.rollout.bounded import CONTINUOUS_ROLLOUT, SP_GENERATOR, check_rollout_options, validate_limits
+
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 
 _MANAGED_SLIME_OPTIONS = {
+    "--partial-rollout", "--partial-rollout-grace-seconds", "--max-policy-lag",
     "--actor-lora-rank", "--actor-lora-alpha", "--actor-lora-type", "--actor-lora-targets",
     "--actor-lora-dropout", "--actor-lora-sync",
     "--expected-checkpoint-iteration",
@@ -72,7 +75,7 @@ class TrainingConfig:
     frozen_api_key_env: str = ""
     actor_model_name: str = "slime-actor"
     actor_base_url: str = "http://127.0.0.1:18001/v1"
-    custom_generate_function: str = "slime_plugins.stackplanner.generate.generate"
+    custom_generate_function: str = SP_GENERATOR
     reward_post_process_function: str = "slime_plugins.stackplanner.rewards.normalize_by_episode"
     train_steps: int = 100
     algorithm: str = "grpo"
@@ -135,6 +138,9 @@ class TrainingConfig:
     colocate: bool = True
     offload: bool = False
     fully_async: bool = False
+    partial_rollout: bool = False
+    partial_rollout_grace_seconds: float = 10.0
+    max_policy_lag: int = 1
     reward_function: str = "slime_plugins.stackplanner.rewards:deterministic_reward"
     reward_config: dict[str, Any] = dataclasses.field(default_factory=dict)
     infrastructure_failure_policy: str = "remove"
@@ -180,6 +186,10 @@ class TrainingConfig:
         legacy_generate = values.pop("rollout_function", None)
         if legacy_generate and "custom_generate_function" not in values:
             values["custom_generate_function"] = legacy_generate
+        extra = values.get("extra_slime_args", [])
+        if "--partial-rollout" in extra:
+            values.setdefault("partial_rollout", True)
+            values["extra_slime_args"] = [arg for arg in extra if arg != "--partial-rollout"]
         if "mode" in values:
             values["mode"] = TrainingMode(values["mode"])
         if "experiment" in values:
@@ -230,7 +240,7 @@ class TrainingConfig:
                 raise ValueError("lora_export_hf requires export_hf_checkpoint=true")
             if self.lora_sync == "adapter" and (
                 self.fully_async or self.effective_rollout_tp != 1 or self.effective_rollout_nodes != 1
-                or self.num_nodes != 1 or self.custom_generate_function != "slime_plugins.stackplanner.generate.generate"
+                or self.num_nodes != 1 or self.custom_generate_function != SP_GENERATOR
             ):
                 raise ValueError("Adapter sync requires single-node synchronous SP and rollout TP=1")
             if self.capability_decoupling or self.algorithm == "ppo":
@@ -270,7 +280,7 @@ class TrainingConfig:
             raise ValueError("ray_address must identify an existing cluster (auto or host:port)")
         if not isinstance(self.cluster_preflight, bool):
             raise ValueError("cluster_preflight must be a boolean")
-        for name in ("colocate", "fully_async", "offload"):
+        for name in ("colocate", "fully_async", "offload", "partial_rollout"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a boolean")
         for name, count in (("actor_node_ips", self.num_nodes), ("rollout_node_ips", self.effective_rollout_nodes)):
@@ -287,6 +297,20 @@ class TrainingConfig:
             raise ValueError("colocate requires identical actor and rollout nodes and GPU counts")
         if self.fully_async and self.colocate:
             raise ValueError("fully_async requires colocate=false")
+        check_rollout_options(self.extra_slime_args)
+        if self.sp_partial_rollout:
+            validate_limits(self.partial_rollout_grace_seconds, self.max_policy_lag)
+            if self.colocate or self.offload or self.fully_async:
+                raise ValueError("bounded mode requires train.py, separate resident GPUs: --no-colocate --no-offload")
+            if (self.algorithm != "grpo" or self.ole_enabled or self.capability_decoupling
+                    or self.rollout_only or self.train_only or self.eval_interval or self.samples_per_prompt < 2
+                    or self.lora_sync == "adapter"):
+                raise ValueError("bounded mode requires native SP GRPO (A/D), merged or full, without eval or OLE")
+        if self.custom_generate_function == SP_GENERATOR and any(
+            arg in (CONTINUOUS_ROLLOUT, "--rollout-function-path=" + CONTINUOUS_ROLLOUT)
+            for arg in self.extra_slime_args
+        ):
+            raise ValueError("Use --partial-rollout to select continuous SP training and its GPU placement")
         options = [arg.split("=", 1)[0].replace("_", "-") for arg in self.extra_slime_args if arg.startswith("--")]
         managed = self._managed_slime_options
         if any(name.startswith(option) for option in options for name in managed):
@@ -310,7 +334,7 @@ class TrainingConfig:
             raise ValueError("training_force_initial_delegate must be a boolean")
         if not 0 < self.top_p <= 1:
             raise ValueError("top_p must be in (0, 1]")
-        if (self.custom_generate_function == "slime_plugins.stackplanner.generate.generate"
+        if (self.custom_generate_function == SP_GENERATOR
                 and not self.train_only and self.top_p != 1.0):
             raise ValueError(
                 "The built-in StackPlanner rollout currently requires top_p=1.0; "
@@ -366,9 +390,15 @@ class TrainingConfig:
 
     @property
     def _managed_slime_options(self) -> set[str]:
+        managed = _MANAGED_SLIME_OPTIONS.copy()
         if self.finetune_method == "lora":
-            return _MANAGED_SLIME_OPTIONS | {"--finetune"}
-        return _MANAGED_SLIME_OPTIONS
+            managed.add("--finetune")
+        if self.sp_partial_rollout:
+            managed.update({"--rollout-function-path", "--data-source-path", "--use-tis",
+                            "--mask-offpolicy-in-partial-rollout", "--disable-rollout-global-dataset",
+                            "--update-weight-mode", "--update-weight-transport", "--release-train",
+                            "--offload-train", "--offload-rollout", "--custom-generate-function-path"})
+        return managed
 
     @property
     def protected_custom_config_keys(self) -> set[str]:
@@ -387,6 +417,15 @@ class TrainingConfig:
         raw["experiment"] = self.experiment.value
         raw["decoupling_scope"] = self.decoupling_scope.value
         return raw
+
+    @property
+    def sp_partial_rollout(self) -> bool:
+        return self.partial_rollout and self.custom_generate_function == SP_GENERATOR
+
+    @property
+    def bounded_single_node(self) -> bool:
+        return (self.sp_partial_rollout and self.num_nodes == self.effective_rollout_nodes == 1
+                and (not self.actor_node_ips or not self.rollout_node_ips or self.actor_node_ips == self.rollout_node_ips))
 
     @property
     def effective_rollout_nodes(self) -> int:

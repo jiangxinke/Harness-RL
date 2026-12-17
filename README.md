@@ -144,14 +144,15 @@ settings. Use a new run ID. B and C retain their existing CAPO contracts.
 ```bash
 python train_stackplanner.py --config configs/experiment_a_central.yaml \
   --experiment D --mode shared-all-agents --run-id d-baseline \
-  --partial-rollout --dry-run
+  --no-colocate --no-offload --partial-rollout --dry-run
 ```
 
 Registered policy roles share the actor; non-policy helpers stay frozen.
-With `--partial-rollout`, started SP episodes finish before the batch drains.
-Completed segments are reused and queued siblings start once in the next batch.
-This may wait for a slow episode; it does not resume a cancelled tool session.
-For continuous scheduling on separate GPUs see [the scheduler guide](docs/generic_training.md#batch-prefetch-and-the-continuous-scheduler).
+SP `--partial-rollout` uses [bounded publication](docs/partial_rollout.md#opt-in-bounded-sp-rollout)
+on separate actor and rollout GPUs. A full batch can train while other groups
+remain live. Publication gives outstanding actor requests 10 seconds by default,
+then interrupts only remaining requests. For ordinary colocated training omit
+`--partial-rollout`, `--no-colocate` and `--no-offload` from the example.
 
 Only for a configured MoE model: use `--use-routing-replay` (R2, records
 routes during a training forward) **or** `--use-rollout-routing-replay`
