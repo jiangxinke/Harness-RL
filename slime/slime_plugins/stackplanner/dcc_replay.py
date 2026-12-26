@@ -16,6 +16,7 @@ from math import isfinite
 from typing import Any
 
 from .dcc_central_state import visible_observations
+from .evidence_share import evidence_links
 from .dcc_delegate_evidence import delegated_evidence
 from .dcc_environment import (
     Observation,
@@ -1681,6 +1682,9 @@ def _replay_episode(episode, trajectories, checks):
                           termination=episode.get("termination"), terminal_score=episode["terminal_score"],
                           missing=["model_trace_unavailable"]))
     root = next(lane for lane in lanes if lane["role"] == "central")
+    # Retrospective evidence candidates are episode metadata only. They never
+    # modify PFV signatures, delivery, rewards or the actor's request messages.
+    root["evidence_links"] = list(evidence_links(episode.get("trace") or ()))
     root["additional_proofs"] = added_proofs
     root.setdefault("missing", []).extend(episode.get("missing", ()))
     if unowned:

@@ -416,3 +416,27 @@ def test_finre_assignment_pair_is_ordered_and_independent_of_phrasing():
         ("AlphaMember", "BetaAxis"),)
     assert pair("Determine the relationship between AlphaMember and BetaAxis.") != pair(
         "Determine the relationship between BetaAxis and AlphaMember.")
+
+
+def test_replay_records_evidence_sources_without_changing_credit(monkeypatch):
+    from slime_plugins.stackplanner import dcc_replay
+
+    trace = []
+    messages = [{"type": "human", "content": "Read the rules."}]
+    for i in range(3):
+        call = {"name": "read_file", "args": {"path": "rules.txt"}, "id": f"call-{i}"}
+        response = {"type": "ai", "content": "", "tool_calls": [call]}
+        receipt = {"type": "tool", "tool_call_id": call["id"], "name": "read_file",
+                   "content": "same receipt", "status": "success"}
+        trace.extend(_turn("central", f"d{i}", list(messages), response))
+        trace.append(_tool_result("central", f"d{i}", call, receipt))
+        messages.extend([response, receipt])
+    trace.extend(_turn("central", "d3", messages, {"type": "ai", "content": "Done."}))
+    lanes, checks = replay_group([_episode(trace)])
+    links = lanes[0].pop("evidence_links")
+    assert links == [dict(scope="central", decision_id="d3", source_decision_id="d2",
+                          action='read_file{"path": "rules.txt"}')]
+    monkeypatch.setattr(dcc_replay, "evidence_links", lambda trace: ())
+    baseline, baseline_checks = replay_group([_episode(trace)])
+    assert baseline[0].pop("evidence_links") == []
+    assert (lanes, checks) == (baseline, baseline_checks)
