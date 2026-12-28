@@ -54,6 +54,9 @@ else:
                                 max_context_tokens=73728, max_response_tokens=16384)
         disabled = training.native_execution_budgets(config)
         assert disabled["sp_max_actions"] == 40
+        assert disabled["sp_skip_empty_memory_preflight"] and disabled["sp_dedup_duplicate_query"]
+        assert disabled["sp_enable_post_read_verification"] and disabled["sp_monotonic_post_read_fallback"]
+        assert disabled["sp_max_post_read_verifications"] == 2
         assert disabled["sp_source_prefetch_enabled"] is False
         assert "sp_source_prefetch_tokenizer" not in disabled
         config.prefetch_public_sources = True

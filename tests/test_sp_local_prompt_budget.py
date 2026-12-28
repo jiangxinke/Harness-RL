@@ -597,3 +597,16 @@ def test_async_preflight_stop_never_creates_model_request(
     with models() as (model, _):
         asyncio.run(run(model))
     assert finished.is_set() and not sent and not created_requests
+
+
+def test_record_native_provider_once_without_alias_or_budget_regression(local_models, monkeypatch, tmp_path):
+    models, _, sent, _ = local_models
+    monkeypatch.setenv("SP_RECORD_INTERFACE_CALLS", "1")
+    monkeypatch.setenv("SP_INTERFACE_CALLS_DIR", str(tmp_path))
+    with models() as (model, _):
+        assert type(model) is training.BenchmarkTrainingModel
+        model.invoke([HumanMessage(content="count")])
+    assert len(sent) == 1
+    rows = [json.loads(line) for path in tmp_path.rglob("interface_calls.jsonl") for line in path.read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["role"] == "sp-coder"
+    assert rows[0]["request"]["messages"][-1]["content"] == "count"

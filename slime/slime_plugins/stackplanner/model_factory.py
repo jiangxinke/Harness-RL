@@ -300,7 +300,7 @@ def make_openai_model_builder(
         session_id: str | None,
         role: str,
         _provider_observer: Any = None,
-        **_: Any,
+        **context: Any,
     ) -> Any:
         # Shared-all-agents runs never call the frozen fallback. Keep endpoint
         # validation at route use rather than eagerly rejecting an otherwise
@@ -342,7 +342,12 @@ def make_openai_model_builder(
         # event loop its own explicit client; construction stays lazy and each
         # long-lived rollout/subagent loop reuses only its own pool.
         kwargs["http_async_client"] = _loop_local_async_client(timeout=kwargs.get("timeout"))
-        return ModelClass(
+        recording = os.environ.get("SP_RECORD_INTERFACE_CALLS") == "1" or os.environ.get("CLASP_RECORD_INTERFACE_CALLS") == "1"
+        if recording:
+            from deerflow.models.interface_recorder import wrap_recorded_model_class
+
+            ModelClass = wrap_recorded_model_class(ModelClass)
+        instance = ModelClass(
             model=model or requested_model,
             base_url=base_url,
             api_key=resolved_key,
@@ -350,6 +355,18 @@ def make_openai_model_builder(
             metadata={"stackplanner_role": role},
             **kwargs,
         )
+        if recording:
+            run = context.get("run_id") or context.get("episode_id")
+            wire_role = role
+            if role == "summarizer":
+                wire_role = "helper_summarizer"
+            elif role != "central" and not role.startswith(("sp-", "helper_")):
+                wire_role = f"sp-{role}"
+            object.__setattr__(instance, "_sp_session_meta", {
+                "run_id": run, "thread_id": context.get("thread_id"), "role": wire_role,
+                "session_id": f"{run}::{role}",
+            })
+        return instance
 
     build._stackplanner_provider_callbacks = True
     return build
@@ -490,6 +507,10 @@ class EpisodeModelFactory:
                         "action_id": action_id,
                         "task_id": task_id,
                         "continuation_attempt": continuation,
+                        "attempt": attempt,
+                        "run_id": run_id,
+                        "thread_id": thread_id,
+                        "parent_action_id": parent_action_id,
                     },
                 )
             except BaseException:

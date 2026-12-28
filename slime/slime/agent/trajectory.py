@@ -587,5 +587,77 @@ class TrajectoryManager:
 
 __all__ = [
     "TrajectoryManager",
+    "ExactTrajectoryManager",
     "TurnRecord",
 ]
+
+
+class ExactTrajectoryManager:
+    """StackPlanner: use delivered actor calls, never reconstructed assistant text."""
+
+    def __init__(self) -> None:
+        self._calls: dict[str, list[tuple[TurnRecord, bool]]] = {}
+
+    def has_session(self, sid: str) -> bool:
+        return sid in self._calls
+
+    def turn_count(self, sid: str) -> int:
+        return len(self._calls.get(sid, ()))
+
+    def drop_session(self, sid: str) -> None:
+        self._calls.pop(sid, None)
+
+    def record_turn(self, sid, *, turn, prompt_messages, response_message, metadata=None):
+        try:
+            turn.validate_finish()
+            size = len(turn.output_ids)
+            if not prompt_messages or not turn.prompt_ids or not size:
+                raise ValueError("empty StackPlanner prompt or output")
+            if len(turn.output_log_probs) != size:
+                raise ValueError("missing or misaligned actor logprobs")
+            for key, values in turn.output_token_metadata.items():
+                if len(values) != size:
+                    raise ValueError(f"misaligned actor token metadata: {key}")
+        except ValueError:
+            self.drop_session(sid)
+            raise
+        self._calls.setdefault(sid, []).append((turn, bool((response_message or {}).get("tool_calls"))))
+
+    def get_trajectory(self, sid, *, base_sample, reward=0.0, extra_metadata=None, max_sample_tokens=0):
+        from .sp_tito import exact_paths
+
+        calls = self._calls.pop(sid, [])
+        packable = []
+        paths = []
+        for i, (turn, _) in enumerate(calls):
+            if max_sample_tokens > 0 and len(turn.prompt_ids) + len(turn.output_ids) > max_sample_tokens:
+                raise ValueError("actor turn exceeds the served context budget")
+            if turn.replay:
+                # A routing snapshot belongs to the entire invocation, including its prompt.
+                paths.append([i])
+            else:
+                packable.append(i)
+        tokens = [(calls[i][0].prompt_ids, calls[i][0].output_ids) for i in packable]
+        paths.extend([packable[j] for j in path] for path in exact_paths(tokens))
+        samples = []
+        for path in sorted(paths, key=lambda p: p[-1]):
+            builder = _SampleBuilder(fork_threshold=0)
+            spans = []
+            for i in path:
+                turn = calls[i][0]
+                builder.append_turn(turn, DriftKind.CLEAN)
+                spans.append([len(turn.prompt_ids), len(builder.tokens)])
+            reasons = [calls[i][0].finish_reason for i in path]
+            metadata = {
+                **(extra_metadata or {}),
+                "session_call_indices": path,
+                "supervised_spans": spans,
+                "finish_reasons": reasons,
+                "truncated": "length" in reasons,
+                "use_tool": any(calls[i][1] for i in path),
+                "ill_formed": any(calls[i][0].ill_formed for i in path),
+            }
+            sample = builder.to_sample(base_sample, metadata)
+            sample.reward = reward
+            samples.append(sample)
+        return samples

@@ -123,6 +123,10 @@ def test_completed_public_text_audit_explains_unbound_finish_and_requires_direct
         state["sp_current_artifact_refs"] = {"generated_file": {"artifact_id": "incidental", "type": "generated_file", "run_id": "run", "virtual_path": "/mnt/user-data/outputs/audit.json", "metadata": {"completion_status": "complete"}}}
     request = _ModelRequestStub(tools=build_sp_control_tools(), state=state, messages=state["messages"])
     filtered = SPFinishAvailabilityMiddleware()._filter_request(request)
+    closed_loop = SPFinishAvailabilityMiddleware(enable_post_read_verification=True)._filter_request(request)
+    assert [tool.name for tool in closed_loop.tools] == ["sp_delegate"]
+    capped = SPFinishAvailabilityMiddleware(enable_post_read_verification=True, max_post_read_verifications=0)
+    assert capped._filter_request(request).tools == []
     assert filtered.tools == []
     assert filtered.messages[-1].name == "sp_text_delivery_protocol"
     assert "sp_finish is not bound" in filtered.messages[-1].content

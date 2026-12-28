@@ -362,7 +362,7 @@ def _adapter_service(args: Any, config: TrainingConfig) -> _WorkerAdapterService
     replay_key = None
     if getattr(args, "use_rollout_routing_replay", False):
         replay_key = (args.num_layers, args.moe_router_topk, getattr(args, "partial_rollout", False))
-    key = (str(args.sglang_router_ip), int(args.sglang_router_port), replay_key)
+    key = (str(args.sglang_router_ip), int(args.sglang_router_port), replay_key, str(args.hf_checkpoint), config.enable_thinking)
     if getattr(args, "actor_lora_sync", None) == "adapter":
         key += (args.save,)
     with _SERVICES_LOCK:
@@ -381,6 +381,8 @@ def _adapter_service(args: Any, config: TrainingConfig) -> _WorkerAdapterService
         if config.capability_decoupling:
             turn_annotator = _load_function(config.capability_annotator_function)
         adapter = OpenAIAdapter(
+            stackplanner_tito=True,
+            enable_thinking=config.enable_thinking,
             signal_terminal_sessions=True,
             max_concurrent_generations=config.actor_request_concurrency,
             tokenizer=tokenizer,
@@ -507,6 +509,12 @@ async def generate(
                 "run_id": run_id,
                 "max_concurrent_subagents": config.max_parallel_delegates,
                 "sp_max_loop_iterations": config.max_iterations,
+                "sp_max_actions": config.max_iterations,
+                "non_interactive": True,
+                "sp_skip_empty_memory_preflight": True,
+                "sp_dedup_duplicate_query": True,
+                "thinking_enabled": config.enable_thinking,
+                "sp_subagent_thinking_enabled": config.enable_thinking,
                 "sp_training_model_factory": factory,
                 "sp_training_force_initial_delegate": config.training_force_initial_delegate,
             },
@@ -532,10 +540,7 @@ async def generate(
                     "configurable": {
                         "thread_id": thread_id,
                     },
-                    "recursion_limit": max(
-                        100,
-                        config.max_iterations * 8,
-                    ),
+                    "recursion_limit": max(512, config.max_iterations * 32),
                 },
                 context={
                     "episode_id": episode_id,

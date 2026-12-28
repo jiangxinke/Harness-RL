@@ -17,7 +17,7 @@ import threading
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 from uuid import uuid4
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -61,6 +61,11 @@ def native_execution_budgets(config, *, public_files=(), app=None, max_read_char
     """Use the same trusted native action/recovery limits in train and eval."""
     budgets = {
         "sp_max_actions": config.max_iterations,
+        "sp_enable_post_read_verification": True,
+        "sp_max_post_read_verifications": 2,
+        "sp_monotonic_post_read_fallback": True,
+        "sp_skip_empty_memory_preflight": True,
+        "sp_dedup_duplicate_query": True,
         "sp_report_recovery_max_attempts": config.report_recovery_max_attempts,
         "sp_delegate_recovery_max_attempts": config.delegate_recovery_max_attempts,
         "sp_capped_delegate_recovery_max_attempts": config.capped_delegate_recovery_max_attempts,
@@ -122,7 +127,9 @@ def _local_prompt_tokens(model, messages, declaration, **kwargs):
     from deerflow.sp.source_prefetch import _TOKENIZER_LOCK, _cached_tokenizer
 
     bound = getattr(model, "bound", model)
-    if type(bound) is not VllmChatModel or bound.use_responses_api or bound.streaming:
+    from deerflow.models.interface_recorder import wrap_recorded_model_class
+
+    if type(bound) not in (VllmChatModel, wrap_recorded_model_class(VllmChatModel)) or bound.use_responses_api or bound.streaming:
         raise _LocalPromptBudgetError("unsupported local prompt provider")
     request_kwargs = {**getattr(model, "kwargs", {}), **kwargs}
     payload = bound._get_request_payload(messages, **request_kwargs)
@@ -250,6 +257,8 @@ class BenchmarkTrainingModel(BaseChatModel):
     Each provider instance gets a distinct factory attempt/session.
     """
 
+    # The delegate knows the final model payload; the outer alias does not.
+    records_at_provider: ClassVar[bool] = True
     provider_key: str
     local_prompt_token_counting: bool = False
     _delegate: object = PrivateAttr(default=None)
@@ -635,7 +644,7 @@ async def _generate_episode(args, base_sample, evaluation, config):
                           (output / "trace.jsonl").open("x", encoding="utf-8", buffering=1) as trace,
                           (output / "quote-review.jsonl").open("x", encoding="utf-8") as quote_trace,
                           (output / "semantic-review.jsonl").open("x", encoding="utf-8") as semantic_trace):
-                        async for kind, payload in graph.astream(inputs, config={"configurable": {"thread_id": thread_id}, "recursion_limit": max(256, config.max_iterations * 16)}, context=context, stream_mode=["values", "custom"]):
+                        async for kind, payload in graph.astream(inputs, config={"configurable": {"thread_id": thread_id}, "recursion_limit": max(512, config.max_iterations * 32)}, context=context, stream_mode=["values", "custom"]):
                             if kind == "values":
                                 state = payload
                             elif kind == "custom" and observe is not None:

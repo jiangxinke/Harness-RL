@@ -544,6 +544,66 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
 
     state_schema = AgentState
 
+    def __init__(
+        self,
+        *,
+        enable_post_read_verification: bool = False,
+        max_post_read_verifications: int = 2,
+        monotonic_post_read_fallback: bool = True,
+    ) -> None:
+        super().__init__()
+        self._enable_post_read_verification = bool(enable_post_read_verification)
+        self._max_post_read_verifications = max(0, int(max_post_read_verifications))
+        self._monotonic_post_read_fallback = bool(monotonic_post_read_fallback)
+
+    def _completed_deliverable_for_finish(self, state: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        direct = self._completed_deliverable_from_previous_delegate(state)
+        if direct is not None or not (self._enable_post_read_verification and self._monotonic_post_read_fallback):
+            return direct
+        if self._post_read_verification_count(state) < 1:
+            return None
+        current_run_id = str(state.get("sp_loop_run_id") or "")
+        for ref in reversed(list(self._artifact_candidates(state))):
+            artifact_type = str(ref.get("type") or "")
+            if artifact_type in _INTERMEDIATE_ARTIFACT_TYPES or artifact_type in _REPORT_ARTIFACT_TYPES or not _artifact_is_complete(ref):
+                continue
+            metadata = ref.get("metadata")
+            if not isinstance(metadata, Mapping):
+                continue
+            if current_run_id and str(ref.get("run_id") or "") != current_run_id:
+                continue
+            if not self._requires_artifact_delivery(state) and not self._requires_independent_code_verification(ref):
+                continue
+            if ref.get("artifact_id") or ref.get("virtual_path") or ref.get("artifact_url"):
+                return ref
+        return None
+
+    @staticmethod
+    def _post_read_verification_count(state: Mapping[str, Any]) -> int:
+        """Count delegations issued after the first complete specialist observation in this run."""
+        stack = TaskMemoryStack.from_dict(state.get("sp_task_memory"))
+        current_run_id = str(state.get("sp_loop_run_id") or "").strip()
+        first_complete_idx: int | None = None
+        for idx, entry in enumerate(stack.entries):
+            if current_run_id and str(entry.run_id or "") != current_run_id:
+                continue
+            if (
+                entry.action == "observe"
+                and entry.actor in _SP_SPECIALIST_ROLES
+                and entry.metadata.get("completion_status") == "complete"
+            ):
+                first_complete_idx = idx
+                break
+        if first_complete_idx is None:
+            return 0
+        count = 0
+        for entry in stack.entries[first_complete_idx + 1 :]:
+            if current_run_id and str(entry.run_id or "") != current_run_id:
+                continue
+            if entry.action == "delegate":
+                count += 1
+        return count
+
     @staticmethod
     def _latest_visible_human_message(state: Mapping[str, Any]) -> HumanMessage | None:
         messages = state.get("messages")
@@ -1125,6 +1185,8 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
             request = request.override(tools=[candidate for candidate in request.tools if getattr(candidate, "name", None) not in {"sp_ask_human", "ask_clarification"}])
         request = self._rejected_finish_feedback(request, state)
         previous = state.get("sp_last_handler_result")
+        if self._enable_post_read_verification and isinstance(previous, Mapping) and previous.get("action_type") == "THINK" and not previous.get("policy_checkpoint"):
+            request = request.override(tools=[candidate for candidate in request.tools if getattr(candidate, "name", None) != "sp_think"])
         if isinstance(previous, Mapping) and previous.get("policy_checkpoint") == "same_target_requires_intermediate_control_action":
             # The router records a rejected duplicate as an effective THINK
             # checkpoint, but leaving DELEGATE in the next model schema lets a
@@ -1220,7 +1282,7 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
                     )
                 )
             return request.override(tools=active_tools, messages=messages)
-        completed_deliverable = self._completed_deliverable_from_previous_delegate(state)
+        completed_deliverable = self._completed_deliverable_for_finish(state)
         if completed_deliverable is not None and self._incomplete_current_report(state) is None:
             if self._requires_independent_code_verification(completed_deliverable):
                 active_tools = [candidate for candidate in request.tools if getattr(candidate, "name", None) == "sp_delegate"]
@@ -1246,18 +1308,52 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
                         )
                     )
                 return request.override(tools=active_tools, messages=messages)
-            active_tools = [candidate for candidate in request.tools if getattr(candidate, "name", None) == "sp_finish"]
-            messages = list(request.messages)
-            if not any(getattr(message, "name", None) == _SP_ARTIFACT_FINALIZATION_MESSAGE_NAME for message in messages):
-                artifact_id = str(completed_deliverable.get("artifact_id") or completed_deliverable.get("virtual_path") or completed_deliverable.get("artifact_url") or "")
-                artifact_type = str(completed_deliverable.get("type") or "generated_file")
-                metadata = completed_deliverable.get("metadata")
-                preview = metadata.get("finalization_preview") if isinstance(metadata, Mapping) and not metadata.get("finalization_preview_truncated") else None
-                preview_instruction = (
-                    f"\nThe following artifact preview is authoritative. Make the summary agree exactly with it and ignore stale prior conclusions:\n<artifact-finalization-preview>\n{preview}\n</artifact-finalization-preview>\n"
-                    if isinstance(preview, str) and preview.strip()
-                    else ""
+            contract_map = state.get("sp_task_contract") if isinstance(state.get("sp_task_contract"), Mapping) else {}
+            source_reqs = contract_map.get("source_requirements") if isinstance(contract_map, Mapping) else None
+            has_source_audit_contract = bool(isinstance(source_reqs, Mapping) and source_reqs.get("audit_agent"))
+            previous_target = str(previous.get("target_agent") or "") if isinstance(previous, Mapping) else ""
+            can_verify_artifact = (
+                self._enable_post_read_verification
+                and self._post_read_verification_count(state) < self._max_post_read_verifications
+                and (has_source_audit_contract or previous_target in {"researcher", "reporter", "perception"})
+            )
+            artifact_id = str(completed_deliverable.get("artifact_id") or completed_deliverable.get("virtual_path") or completed_deliverable.get("artifact_url") or "")
+            artifact_type = str(completed_deliverable.get("type") or "generated_file")
+            metadata = completed_deliverable.get("metadata")
+            preview = metadata.get("finalization_preview") if isinstance(metadata, Mapping) and not metadata.get("finalization_preview_truncated") else None
+            preview_instruction = (
+                f"\nThe following artifact preview is authoritative. Make the summary agree exactly with it and ignore stale prior conclusions:\n<artifact-finalization-preview>\n{preview}\n</artifact-finalization-preview>\n"
+                if isinstance(preview, str) and preview.strip()
+                else ""
+            )
+            if can_verify_artifact:
+                active_tools = [
+                    candidate
+                    for candidate in request.tools
+                    if getattr(candidate, "name", None) in {"sp_finish", "sp_delegate"}
+                ]
+                note = HumanMessage(
+                    name="sp_artifact_verification_or_finish",
+                    content=(
+                        "<sp-artifact-verification-or-finish>\n"
+                        f'A current-run deliverable artifact is ready (final_artifact_ref="{artifact_id}", '
+                        f'required_artifact_type="{artifact_type}"). '
+                        "Before finalizing, evaluate whether candidate findings contain potential false positives, "
+                        "unsupported interpretations, arithmetic/rule errors, or missed distant sections:\n"
+                        f'- If the artifact is already verified and strictly faithful, call sp_finish now with final_artifact_ref="{artifact_id}", '
+                        f'required_artifact_type="{artifact_type}", and a concise `summary`.\n'
+                        f'- If verification or pruning is warranted, call sp_delegate (e.g. target_agent="coder" with stage="verification", '
+                        f'input_refs=["{artifact_id}"], and metadata={{"task_kind": "data_processing"}} for script/quote verification, '
+                        f"or sp_think before re-delegating to the auditor) to verify and write a cleaned deliverable.{preview_instruction}\n"
+                        "</sp-artifact-verification-or-finish>"
+                    ),
+                    additional_kwargs={"hide_from_ui": True},
                 )
+                messages = [m for m in request.messages if getattr(m, "name", None) not in {note.name, _SP_ARTIFACT_FINALIZATION_MESSAGE_NAME}]
+                return request.override(tools=active_tools, messages=[*messages, note])
+            active_tools = [candidate for candidate in request.tools if getattr(candidate, "name", None) == "sp_finish"]
+            messages = [m for m in request.messages if getattr(m, "name", None) != "sp_artifact_verification_or_finish"]
+            if not any(getattr(message, "name", None) == _SP_ARTIFACT_FINALIZATION_MESSAGE_NAME for message in messages):
                 messages.append(
                     HumanMessage(
                         name=_SP_ARTIFACT_FINALIZATION_MESSAGE_NAME,
@@ -1410,8 +1506,19 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
         if has_finalizable_artifact and not (contract.get("delivery_mode") == "inline" and audit_complete):
             return request
         active_tools = [candidate for candidate in request.tools if getattr(candidate, "name", None) != "sp_finish"]
-        if audit_complete:
+        can_verify_inline = (
+            audit_complete
+            and self._enable_post_read_verification
+            and self._post_read_verification_count(state) < self._max_post_read_verifications
+        )
+        if audit_complete and not can_verify_inline:
             active_tools = [candidate for candidate in active_tools if getattr(candidate, "name", None) not in SP_CONTROL_TOOL_NAMES]
+        elif can_verify_inline:
+            active_tools = [
+                candidate
+                for candidate in active_tools
+                if getattr(candidate, "name", None) in {"sp_delegate"}
+            ]
         note = HumanMessage(
             name="sp_text_delivery_protocol",
             content=(
@@ -1419,12 +1526,22 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
                 + ("sp_finish is not bound for this public inline-answer delivery. " if contract.get("delivery_mode") == "inline" else "sp_finish is not bound because no finalizable user-deliverable artifact exists. ")
                 + "For a completed conversational audit, deliver the answer as ordinary final assistant content in the exact requested public output shape. "
                 "Do not emit FINISH/sp_finish calls, control JSON, pseudo tools, or an outer action envelope. "
+                "When emitting the final answer, output ONLY the exact raw value matching the public output schema, "
+                "with no reasoning preamble, markdown bolding, or commentary. "
                 + (
-                    "The designated auditor has completed its current-run native audit and all required sources were read. Return the final answer now using that completed audit; no further control action is needed. "
-                    if audit_complete
+                    "The designated auditor has completed its initial source read. Before emitting the final answer, check whether the task "
+                    "involves multi-step arithmetic, cap/threshold comparisons, cross-file taxonomy checks, or ambiguous operation/entity "
+                    'localization that have not yet been independently verified: if so, call sp_delegate (for example target_agent="coder", '
+                    'stage="verification", metadata={"task_kind": "data_processing"} to run an exact Python check over /mnt/user-data/uploads/). '
+                    "If the conclusion is already verified and solid, emit the final answer directly now as ordinary assistant text without calling any tool. "
+                    if can_verify_inline
                     else (
-                        "If required work or source coverage remains incomplete, use the currently bound controls to complete it and do not claim success. "
-                        "Required file/artifact delivery still needs a real complete artifact before FINISH becomes available. "
+                        "The designated auditor has completed its current-run native audit and all required sources were read. Return the final answer now using that completed audit; no further control action is needed. "
+                        if audit_complete
+                        else (
+                            "If required work or source coverage remains incomplete, use the currently bound controls to complete it and do not claim success. "
+                            "Required file/artifact delivery still needs a real complete artifact before FINISH becomes available. "
+                        )
                     )
                 )
                 + "\n</sp-text-delivery-protocol>"
@@ -1726,13 +1843,35 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
         )
         return {"messages": [guarded]}
 
-    @hook_config(can_jump_to=["model"])
-    def after_model(self, state: AgentState, runtime: Any) -> dict[str, Any] | None:
+    def _monotonic_after_model_guard(self, state: AgentState, runtime: Any) -> dict[str, Any] | None:
+        if (
+            self._enable_post_read_verification
+            and self._monotonic_post_read_fallback
+            and isinstance(state, Mapping)
+            and self._post_read_verification_count(state) >= 1
+        ):
+            contract_update = self._output_contract_update(state)
+            if contract_update is not None:
+                return contract_update
+            if not self._requires_artifact_delivery(state):
+                if not source_access_gaps(state) and not public_audit_completion_gaps(state):
+                    contract = state.get("sp_task_contract") or {}
+                    if contract.get("delivery_mode") == "inline" and "output_schema" in contract:
+                        fmt_repair = public_format_repair_update(state, contract, central=True)
+                        if fmt_repair is not None:
+                            return fmt_repair
+                    return None
+            elif self._completed_deliverable_for_finish(state) is not None:
+                return None
         return self._after_model_update(state, runtime)
 
     @hook_config(can_jump_to=["model"])
+    def after_model(self, state: AgentState, runtime: Any) -> dict[str, Any] | None:
+        return self._monotonic_after_model_guard(state, runtime)
+
+    @hook_config(can_jump_to=["model"])
     async def aafter_model(self, state: AgentState, runtime: Any) -> dict[str, Any] | None:
-        return self._after_model_update(state, runtime)
+        return self._monotonic_after_model_guard(state, runtime)
 
     def wrap_model_call(
         self,

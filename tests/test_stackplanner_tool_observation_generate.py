@@ -43,6 +43,7 @@ def observed_harness(monkeypatch, stream_behavior, *, config=None):
     final_state = {"messages": [AIMessage(content="right")], "private_state": "PRIVATE_STATE"}
 
     def make_graph(*args, **kwargs):
+        probes["runtime"] = args[0]["configurable"]
         graph = original(*args, **kwargs)
 
         async def invoke(inputs, **invoke_kwargs):
@@ -98,7 +99,8 @@ def test_generate_opt_in_preserves_exact_final_state_reward_and_budget(monkeypat
     assert set(harness.adapter.finished) == set(harness.adapter.opened)
     assert probes["astream"] == int(enabled) and probes["ainvoke"] == int(not enabled)
     kwargs = probes["stream_kwargs" if enabled else "invoke_kwargs"]
-    assert kwargs["config"]["recursion_limit"] == 100
+    assert kwargs["config"]["recursion_limit"] == 512
+    assert probes["runtime"]["sp_max_actions"] == probes["runtime"]["sp_max_loop_iterations"] == 4
     assert set(kwargs["context"]) == {"episode_id", "thread_id", "run_id", "__run_abort_event"}
     assert kwargs["context"]["__run_abort_event"].is_set()
     if enabled:

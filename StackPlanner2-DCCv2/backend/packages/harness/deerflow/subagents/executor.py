@@ -598,6 +598,18 @@ class SubagentExecutor:
             attach_tracing=False,
             **model_kwargs,
         )
+        session_meta = {
+            "session_id": f"{self.run_id or self.thread_id}::sub::{self.trace_id}",
+            "role": str(self.config.name),
+            "trace_id": str(self.trace_id),
+            "thread_id": self.thread_id,
+            "run_id": self.run_id,
+        }
+        try:
+            object.__setattr__(model, "_sp_session_meta", session_meta)
+            object.__setattr__(model, "_clasp_session_meta", session_meta)
+        except Exception:
+            pass
 
         from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
 
@@ -936,6 +948,8 @@ class SubagentExecutor:
         processed_message_count = 0
 
         collector: SubagentTokenCollector | None = None
+        final_state: Any = None
+        final_tools: list[BaseTool] | None = None
         try:
             state, final_tools, deferred_setup = await self._build_initial_state(task)
             agent = self._create_agent(final_tools, deferred_setup=deferred_setup)
@@ -1175,6 +1189,15 @@ class SubagentExecutor:
                 token_usage_records=collector.snapshot_records() if collector is not None else None,
             )
 
+        from deerflow.models.interface_recorder import record_subagent_completion_async
+
+        await record_subagent_completion_async(
+            executor=self,
+            task_prompt=task,
+            final_state=final_state,
+            final_tools=final_tools,
+            result=result,
+        )
         return result
 
     def _execute_in_isolated_loop(self, task: str, result_holder: SubagentResult | None = None) -> SubagentResult:
