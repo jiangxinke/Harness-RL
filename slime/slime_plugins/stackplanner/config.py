@@ -103,6 +103,7 @@ class TrainingConfig:
     rollout_batch_size: int = 4
     temperature: float = 0.8
     top_p: float = 1.0
+    enable_thinking: bool = False
     max_context_tokens: int = 8192
     max_response_tokens: int = 1024
     episode_timeout_seconds: int = 900
@@ -330,6 +331,8 @@ class TrainingConfig:
             raise ValueError("rollout_batch_size and samples_per_prompt must be positive")
         if not isinstance(self.training_prompt_prefix, str):
             raise ValueError("training_prompt_prefix must be a string")
+        if type(self.enable_thinking) is not bool:
+            raise ValueError("enable_thinking must be a boolean")
         if not isinstance(self.training_force_initial_delegate, bool):
             raise ValueError("training_force_initial_delegate must be a boolean")
         if not 0 < self.top_p <= 1:

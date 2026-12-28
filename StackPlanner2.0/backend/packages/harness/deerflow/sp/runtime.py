@@ -729,7 +729,7 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
         max_central_actions = int(runtime.get("sp_max_actions") or DEFAULT_SP_ACTION_LIMIT)
     except (TypeError, ValueError):
         max_central_actions = DEFAULT_SP_ACTION_LIMIT
-    max_central_actions = max(2, min(max_central_actions, DEFAULT_SP_ACTION_LIMIT))
+    max_central_actions = max(2, min(max_central_actions, 256))
     metadata = dict(config.get("metadata") or {})
     metadata.update(
         {
@@ -804,18 +804,13 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
         )
 
     try:
-        max_loop_iterations = int(runtime.get("sp_max_loop_iterations") or 20)
+        max_loop_iterations = int(runtime.get("sp_max_loop_iterations") or max_central_actions)
     except (TypeError, ValueError):
         max_loop_iterations = 20
     max_loop_iterations = max(1, max_loop_iterations)
 
     sp_middlewares = [
         TaskMemoryMiddleware(context_builder=PromptContextBuilder(), inject_context=True),
-        SPCentralResilienceMiddleware(
-            initial_timeout_seconds=float(runtime.get("sp_central_timeout_seconds") or DEFAULT_CENTRAL_TIMEOUT_SECONDS),
-            retry_timeout_seconds=float(runtime.get("sp_central_retry_timeout_seconds") or DEFAULT_CENTRAL_RETRY_TIMEOUT_SECONDS),
-            retry_max_tokens=int(runtime.get("sp_central_retry_max_tokens") or 2048),
-        ),
         SPTerminalActionMiddleware(),
         SPAcknowledgementMiddleware(),
         SPFinishAvailabilityMiddleware(),
@@ -832,7 +827,14 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
         sp_middlewares.append(SPTrainingRouteBootstrapMiddleware())
     sp_middlewares.append(SPQwenActionNormalizationMiddleware())
 
+    # Injected actors use the episode clock (paused during policy publication).
+    # Native wall-clock retry and persistent user memory are not training events.
     if training_model_factory is None:
+        sp_middlewares.insert(1, SPCentralResilienceMiddleware(
+            initial_timeout_seconds=float(runtime.get("sp_central_timeout_seconds") or DEFAULT_CENTRAL_TIMEOUT_SECONDS),
+            retry_timeout_seconds=float(runtime.get("sp_central_retry_timeout_seconds") or DEFAULT_CENTRAL_RETRY_TIMEOUT_SECONDS),
+            retry_max_tokens=int(runtime.get("sp_central_retry_max_tokens") or 2048),
+        ))
         sp_middlewares.insert(1, MemoryMiddleware(
             agent_name=central_context.agent_name,
             memory_config=getattr(resolved_app_config, "memory", None),

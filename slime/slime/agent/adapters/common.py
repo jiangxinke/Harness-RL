@@ -26,7 +26,7 @@ import aiohttp
 from aiohttp import web
 
 from slime.agent.parsing import parse_model_output
-from slime.agent.trajectory import TrajectoryManager, TurnRecord
+from slime.agent.trajectory import ExactTrajectoryManager, TrajectoryManager, TurnRecord
 from slime.backends.sglang_utils.response import parse_generate_response
 from slime.utils.types import Sample
 
@@ -157,6 +157,9 @@ class BaseAdapter:
         max_turns_per_sid: int | None = None,
         max_concurrent_generations: int = 0,
         fork_threshold_tokens: int | None = None,
+        stackplanner_tito: bool = False,
+        enable_thinking: bool = False,
+        interface_callback: Callable[[dict], None] | None = None,
         debug_callback: Callable[..., None] | None = None,
         turn_annotator: Callable[..., dict[str, list[Any]]] | None = None,
     ) -> None:
@@ -189,7 +192,10 @@ class BaseAdapter:
         mgr_kwargs: dict[str, int] = {}
         if fork_threshold_tokens is not None:
             mgr_kwargs["fork_threshold_tokens"] = fork_threshold_tokens
-        self.manager = TrajectoryManager(**mgr_kwargs)
+        self.stackplanner_tito = stackplanner_tito
+        self.enable_thinking = enable_thinking
+        self.interface_callback = interface_callback
+        self.manager = ExactTrajectoryManager() if stackplanner_tito else TrajectoryManager(**mgr_kwargs)
 
         self.debug_callback: Callable[..., None] | None = debug_callback
         self.turn_annotator = turn_annotator
@@ -396,6 +402,26 @@ class BaseAdapter:
         except Exception:
             self.logger.exception("debug_callback failed (sid=%s)", sid)
 
+    def _prompt_ids(self, body, translated, tools_schema):
+        if not self.stackplanner_tito:
+            return _render_token_ids(translated, self.tokenizer, tools=tools_schema)
+        from slime.agent.sp_tito import merge_leading_system_messages, render_prompt
+
+        options = body.get("chat_template_kwargs", {})
+        if not isinstance(options, dict) or set(options) - {"enable_thinking"}:
+            raise web.HTTPBadRequest(text="unsupported chat template override")
+        thinking = options.get("enable_thinking", self.enable_thinking)
+        if type(thinking) is not bool:
+            raise web.HTTPBadRequest(text="enable_thinking must be boolean")
+        if thinking:
+            # Reasoning histories are outside the non-thinking SFT contract.
+            encoded = self.tokenizer.apply_chat_template(
+                merge_leading_system_messages(translated), tools=tools_schema,
+                tokenize=True, add_generation_prompt=True, enable_thinking=True,
+            )
+            return list(encoded["input_ids"] if hasattr(encoded, "keys") else encoded)
+        return render_prompt(self.tokenizer, body.get("messages", []), body.get("tools"))
+
     async def _run_turn(self, request: web.Request) -> web.StreamResponse:
         """Translate, generate and flush a reply before recording its training turn.
 
@@ -422,12 +448,18 @@ class BaseAdapter:
         t0 = time.monotonic()
         try:
             translated, tools_schema = self._translate(body)
-            prompt_ids = _render_token_ids(translated, tok, tools=tools_schema, add_generation_prompt=True)
+            prompt_ids = self._prompt_ids(body, translated, tools_schema)
 
             turn = await call_sglang_generate(prompt_ids, s, body, adapter=self, session_id=sid)
             turn.validate_finish()
 
-            raw_output = tok.decode(turn.output_ids, skip_special_tokens=False) if turn.output_ids else ""
+            visible_ids = turn.output_ids
+            if self.stackplanner_tito:
+                eos = getattr(tok, "eos_token_id", None)
+                eos_ids = eos if isinstance(eos, (list, tuple)) else (eos,)
+                while visible_ids and visible_ids[-1] in eos_ids:
+                    visible_ids = visible_ids[:-1]
+            raw_output = tok.decode(visible_ids, skip_special_tokens=False) if visible_ids else ""
             parsed = parse_model_output(
                 raw_output,
                 tools_schema=tools_schema,
@@ -492,6 +524,17 @@ class BaseAdapter:
                 turn,
             )
 
+            if self.interface_callback is not None and self.stackplanner_tito:
+                message, wire_finish = reply.wire
+                self.interface_callback({
+                    **s.annotation_context,
+                    "session_id": sid,
+                    "session_call_index": self.manager.turn_count(sid),
+                    "model": body.get("model"),
+                    "request": {key: body.get(key) for key in ("messages", "tools", "tool_choice", "response_format")},
+                    "response": message,
+                    "finish_reason": wire_finish,
+                })
             self.manager.record_turn(
                 sid,
                 turn=turn,
