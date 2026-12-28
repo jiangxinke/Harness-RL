@@ -26,7 +26,7 @@ from deerflow.sp.agent_tools import (
     SPThinkLabelMiddleware,
     build_sp_execution_tools,
 )
-from deerflow.sp.central import CENTRAL_AGENT_ACTION_PROMPT
+from deerflow.sp.central.prompt import build_central_action_prompt
 from deerflow.sp.central.runtime_context import SPCentralRuntimeContext, build_sp_central_runtime_context
 from deerflow.sp.central_resilience import DEFAULT_CENTRAL_RETRY_TIMEOUT_SECONDS, DEFAULT_CENTRAL_TIMEOUT_SECONDS, SPCentralResilienceMiddleware
 from deerflow.sp.memory.entry import utc_now_iso
@@ -416,6 +416,8 @@ class DR2SPExecutorProvider:
             if timeout_override > 0:
                 subagent_config = replace(subagent_config, timeout_seconds=timeout_override)
             task.validate_protocol()
+            if configurable.get("sp_dedup_duplicate_query", False):
+                task.metadata["_sp_dedup_duplicate_query"] = True
             config_caps = {name: min(getattr(subagent_config, name), task.budgets[name]) for name in ("max_turns", "timeout_seconds") if name in task.budgets}
             if config_caps:
                 subagent_config = replace(subagent_config, **config_caps)
@@ -453,6 +455,8 @@ class DR2SPExecutorProvider:
                 available_skill_names=self.available_skill_names,
             )
             available_tools = self._available_tools()
+            if configurable.get("non_interactive", False):
+                available_tools = [tool for tool in available_tools if getattr(tool, "name", None) not in {"sp_ask_human", "ask_clarification"}]
             # The A2A request allowlist is authoritative for this delegation.
             # It can only narrow the role defaults; it never grants Central a
             # tool and never bypasses the role/disallowed-tool checks below.
@@ -769,7 +773,16 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
         training_model_factory=training_model_factory,
         episode_id=episode_id,
     )
-    prompt_sections = [CENTRAL_AGENT_ACTION_PROMPT]
+    skip_preflight = bool(runtime.get("sp_skip_empty_memory_preflight", False))
+    prompt_sections = [build_central_action_prompt(skip_empty_memory_preflight=skip_preflight)]
+    non_interactive = bool(runtime.get("non_interactive", False))
+    if non_interactive:
+        prompt_sections.append(
+            "<sp-execution-mode>\nThis run is non-interactive. Human clarification is unavailable. "
+            "Do not ask the user questions or request approval. Recover tool errors autonomously within the existing budgets. "
+            "Use the supplied evidence; never invent missing facts. If required evidence remains unavailable, "
+            "end honestly as incomplete rather than claiming success.\n</sp-execution-mode>"
+        )
     prompt_sections.append(
         f"<sp-delegation-limit>\nEmit at most {max_parallel_delegates} sibling sp_delegate calls in one model turn. If more work remains, inspect the first batch and delegate the next batch afterward.\n</sp-delegation-limit>"
     )
@@ -813,7 +826,7 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
         TaskMemoryMiddleware(context_builder=PromptContextBuilder(), inject_context=True),
         SPTerminalActionMiddleware(),
         SPAcknowledgementMiddleware(),
-        SPFinishAvailabilityMiddleware(),
+        SPFinishAvailabilityMiddleware(prevent_repeat_think=non_interactive),
         SPActionBudgetMiddleware(max_actions=max_central_actions),
         SPControlActionMiddleware(executor_provider=executor_provider),
         SPThinkLabelMiddleware(),
@@ -844,7 +857,11 @@ def make_sp_agent(config: RunnableConfig, *, app_config: AppConfig | None = None
         sp_config,
         app_config=resolved_app_config,
         model=central_model,
-        extra_tools=build_sp_execution_tools(),
+        extra_tools=[
+            tool for tool in build_sp_execution_tools()
+            if (not non_interactive or tool.name != "sp_ask_human")
+            and (not skip_preflight or tool.name != "sp_recall_memory")
+        ],
         extra_middlewares=sp_middlewares,
         prompt_prefix="\n\n".join(prompt_sections),
         identity_name="StackPlanner 2.0",

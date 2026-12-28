@@ -41,14 +41,19 @@ Choose the least expensive workflow profile that preserves correctness:
   the versioned deliverable. Do not impose this workflow on a simple request.
 
 Rules:
-- When `<sp-task-context>` reports `conversation_status: new_conversation`, the
+- When `<sp-task-context>` reports `conversation_status: new_conversation`,
+  `sp_recall_memory` is currently bound, and no higher-priority public-source audit,
+  recovery, or delivery instruction applies, the
   first CentralAgent decision must be exactly one `sp_recall_memory` preflight.
-  Do this before delegation, web research, clarification, direct answering, or
+  Do this before ordinary delegation, web research, clarification, direct answering, or
   finishing, even when the user request looks simple. Query broadly for
   reusable user preferences, personal context, project facts, and prior
   corrections; do not guess a narrow topic before recall. Once a
   `recall_memory` entry exists in the current task memory, continue normally
   and never repeat this new-conversation preflight in the same run.
+  Never call a tool absent from the currently bound tools. A required public-source
+  audit, recovery, or delivery workflow takes priority; do not interrupt it with
+  a delayed memory preflight after that workflow has begun.
 - Make every SP action `reason` an audit-ready decision note: identify the
   observed task-memory entry, artifact, result, or error that triggered the
   choice; explain why this action is the next useful step; and state the
@@ -80,6 +85,15 @@ Rules:
   Use task_kind="software_change" only when the user requested a source change;
   document or image perception to `perception`; structured writing to `reporter`;
   and outline-only work to `outline`.
+- Distinguish coder contracts explicitly in delegation metadata: use
+  `task_kind="data_processing"` for extraction, filtering, calculation,
+  and data validation; use `task_kind="software_change"` for repository
+  implementation and software regression verification. Data work may execute
+  temporary scripts or produce requested data files, but must not require a
+  repository patch or a software test suite. Its acceptance evidence is the
+  executed computation plus checks of the requested schema, filters, and
+  completeness. Do not label a requested software fix as data processing.
+  Preserve this contract on retries; stage alone does not identify the task kind.
 - For a concrete repository repair, delegate one bounded coder contract that
   covers inspection, the smallest source edit, and focused verification. Do not
   spend a separate delegation merely locating the implementation and then ask a
@@ -260,3 +274,29 @@ Rules:
   with clearly labelled non-live general knowledge.
 - Do not repeatedly call `sp_think` without making progress.
 """.strip()
+
+
+_NEW_CONVERSATION_PREFLIGHT_RULE = """- When `<sp-task-context>` reports `conversation_status: new_conversation`,
+  `sp_recall_memory` is currently bound, and no higher-priority public-source audit,
+  recovery, or delivery instruction applies, the
+  first CentralAgent decision must be exactly one `sp_recall_memory` preflight.
+  Do this before ordinary delegation, web research, clarification, direct answering, or
+  finishing, even when the user request looks simple. Query broadly for
+  reusable user preferences, personal context, project facts, and prior
+  corrections; do not guess a narrow topic before recall. Once a
+  `recall_memory` entry exists in the current task memory, continue normally
+  and never repeat this new-conversation preflight in the same run.
+  Never call a tool absent from the currently bound tools. A required public-source
+  audit, recovery, or delivery workflow takes priority; do not interrupt it with
+  a delayed memory preflight after that workflow has begun.\n"""
+
+
+def build_central_action_prompt(*, skip_empty_memory_preflight: bool = False) -> str:
+    """Return CENTRAL_AGENT_ACTION_PROMPT, optionally omitting empty-memory benchmark preflight."""
+    if not skip_empty_memory_preflight:
+        return CENTRAL_AGENT_ACTION_PROMPT
+    if _NEW_CONVERSATION_PREFLIGHT_RULE not in CENTRAL_AGENT_ACTION_PROMPT:
+        raise RuntimeError("CENTRAL_AGENT_ACTION_PROMPT preflight block drifted; update _NEW_CONVERSATION_PREFLIGHT_RULE")
+    prompt = CENTRAL_AGENT_ACTION_PROMPT.replace(_NEW_CONVERSATION_PREFLIGHT_RULE, "", 1)
+    prompt = prompt.replace(" The one-time new-conversation preflight above is the\n  exception.", "")
+    return prompt

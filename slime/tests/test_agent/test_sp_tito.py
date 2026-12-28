@@ -42,6 +42,7 @@ def test_actor_and_sft_same_supervision_and_sibling_ownership():
 
 
 def test_rewrite_duplicate_draws_replay_and_overflow():
+    assert exact_paths([([1, 2], [3]), ([1], [2])]) == [[0], [1]]
     mgr = ExactTrajectoryManager()
     record(mgr, [1], [2, 3], 1)
     record(mgr, [1, 2, 4], [5], 2, finish="length")

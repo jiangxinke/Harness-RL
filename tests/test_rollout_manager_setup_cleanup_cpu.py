@@ -167,6 +167,8 @@ def test_driver_does_not_double_dispose_a_handle_not_yet_returned_by_factory(
         _train=lambda *a: pytest.fail("model creation must not start"),
         finish_tracking=lambda args: calls.append(("finish",)),
     )
+    if entry == "train_async.py":
+        functions(ROOT / "slime/slime/rollout/bounded.py", {"is_sp_partial_rollout"}, ns)
     functions(ROOT / "slime" / entry, {"train", "_finish"}, ns)
     with pytest.raises(RuntimeError) as caught:
         ns["train"](args)

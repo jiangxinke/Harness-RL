@@ -2518,3 +2518,14 @@ def test_partial_research_for_conversation_forces_bounded_redelegation():
     assert instruction.name == "sp_artifact_recovery_required"
     assert 'target_agent="researcher"' in instruction.content
     assert "No source URL was returned" in instruction.content
+
+
+def test_training_think_filter_preserves_recovery_checkpoints():
+    middleware = SPFinishAvailabilityMiddleware(prevent_repeat_think=True)
+    for checkpoint in (None, "same_target_requires_intermediate_control_action"):
+        request = _ModelRequestStub(
+            tools=build_sp_control_tools(),
+            state={"sp_last_handler_result": {"action_type": "THINK", "policy_checkpoint": checkpoint}},
+        )
+        names = {tool.name for tool in middleware._filter_request(request).tools}
+        assert ("sp_think" in names) == bool(checkpoint)

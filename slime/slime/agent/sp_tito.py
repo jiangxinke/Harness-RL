@@ -89,6 +89,8 @@ def exact_paths(calls: list[tuple[list[int], list[int]]]) -> list[list[int]]:
     # path: a match inside a later response would overlap supervision.
     for i in sorted(range(len(calls)), key=lambda k: (-len(full[k]), k)):
         for path in paths:
+            if i >= path[-1]:  # A later retry cannot own an earlier call's prompt.
+                continue
             prompt = calls[path[-1]][0]
             if len(full[i]) <= len(prompt) and prompt[: len(full[i])] == full[i]:
                 path.append(i)

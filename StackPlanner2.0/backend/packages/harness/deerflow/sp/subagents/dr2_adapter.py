@@ -135,6 +135,17 @@ def _json_safe(value: Any) -> Any:
 def render_sp_subagent_prompt(task: SPSubagentTask) -> str:
     """Render a structured SP task for a DR2 subagent prompt."""
     task.validate_protocol()
+    wire_context_refs = dict(task.context_refs) if isinstance(task.context_refs, Mapping) else task.context_refs
+    wire_metadata = dict(task.metadata) if isinstance(task.metadata, Mapping) else task.metadata
+    dedup_enabled = bool(isinstance(wire_metadata, dict) and wire_metadata.pop("_sp_dedup_duplicate_query", False))
+    if (
+        dedup_enabled
+        and isinstance(wire_context_refs, dict)
+        and isinstance(wire_context_refs.get("original_query"), str)
+        and wire_context_refs.get("original_query") == wire_context_refs.get("latest_user_input")
+        and len(wire_context_refs["original_query"]) > 500
+    ):
+        wire_context_refs["original_query"] = "<identical to context_refs.latest_user_input; omitted for context efficiency>"
     payload = {
         "protocol": task.protocol_payload(),
         "action_id": task.action_id,
@@ -143,8 +154,8 @@ def render_sp_subagent_prompt(task: SPSubagentTask) -> str:
         "task": task.task,
         "input_refs": task.input_refs,
         "expected_output": task.expected_output,
-        "context_refs": task.context_refs,
-        "metadata": task.metadata,
+        "context_refs": wire_context_refs,
+        "metadata": wire_metadata,
     }
     return "\n".join(
         [

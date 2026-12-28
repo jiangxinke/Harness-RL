@@ -561,6 +561,10 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
 
     state_schema = AgentState
 
+    def __init__(self, *, prevent_repeat_think: bool = False) -> None:
+        super().__init__()
+        self._prevent_repeat_think = prevent_repeat_think
+
     @staticmethod
     def _latest_visible_human_message(state: Mapping[str, Any]) -> HumanMessage | None:
         messages = state.get("messages")
@@ -912,6 +916,8 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
     def _filter_request(self, request: ModelRequest) -> ModelRequest:
         state = request.state if isinstance(request.state, Mapping) else {}
         previous = state.get("sp_last_handler_result")
+        if self._prevent_repeat_think and isinstance(previous, Mapping) and previous.get("action_type") == "THINK" and not previous.get("policy_checkpoint"):
+            request = request.override(tools=[tool for tool in request.tools if getattr(tool, "name", None) != "sp_think"])
         if isinstance(previous, Mapping) and previous.get("policy_checkpoint") == "same_target_requires_intermediate_control_action":
             # The router records a rejected duplicate as an effective THINK
             # checkpoint, but leaving DELEGATE in the next model schema lets a
@@ -947,6 +953,12 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
         clarification_questions = self._pending_perception_questions(state)
         if clarification_questions:
             active_tools = [candidate for candidate in request.tools if getattr(candidate, "name", None) == "sp_ask_human"]
+            if not active_tools:
+                # Non-interactive episodes cannot satisfy a clarification gate.
+                return request.override(tools=[], messages=[*request.messages, HumanMessage(
+                    content="No human input is available. End honestly as incomplete and state the unresolved gap.",
+                    additional_kwargs={"hide_from_ui": True},
+                )])
             messages = list(request.messages)
             if not any(getattr(message, "name", None) == _SP_CLARIFICATION_REQUIRED_MESSAGE_NAME for message in messages):
                 questions = "\n".join(
@@ -1098,6 +1110,12 @@ class SPFinishAvailabilityMiddleware(AgentMiddleware[AgentState]):
         reporter_attempts = self._reporter_attempt_count(state)
         if incomplete_current_report is not None and reporter_attempts >= SP_REPORT_RECOVERY_MAX_ATTEMPTS:
             active_tools = [candidate for candidate in request.tools if getattr(candidate, "name", None) == "sp_ask_human"]
+            if not active_tools:
+                # Non-interactive episodes cannot satisfy a clarification gate.
+                return request.override(tools=[], messages=[*request.messages, HumanMessage(
+                    content="No human input is available. End honestly as incomplete and state the unresolved gap.",
+                    additional_kwargs={"hide_from_ui": True},
+                )])
             messages = list(request.messages)
             if not any(getattr(message, "name", None) == _SP_REPORT_RECOVERY_EXHAUSTED_MESSAGE_NAME for message in messages):
                 metadata = incomplete_current_report.get("metadata")

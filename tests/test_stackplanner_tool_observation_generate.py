@@ -101,6 +101,8 @@ def test_generate_opt_in_preserves_exact_final_state_reward_and_budget(monkeypat
     kwargs = probes["stream_kwargs" if enabled else "invoke_kwargs"]
     assert kwargs["config"]["recursion_limit"] == 512
     assert probes["runtime"]["sp_max_actions"] == probes["runtime"]["sp_max_loop_iterations"] == 4
+    assert probes["runtime"]["non_interactive"] and probes["runtime"]["sp_skip_empty_memory_preflight"]
+    assert probes["runtime"]["sp_dedup_duplicate_query"]
     assert set(kwargs["context"]) == {"episode_id", "thread_id", "run_id", "__run_abort_event"}
     assert kwargs["context"]["__run_abort_event"].is_set()
     if enabled:

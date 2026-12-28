@@ -349,8 +349,13 @@ def make_openai_model_builder(
         )
         if recording:
             run = context.get("run_id") or context.get("episode_id")
+            wire_role = role
+            if role == "summarizer":
+                wire_role = "helper_summarizer"
+            elif role != "central" and not role.startswith(("sp-", "helper_")):
+                wire_role = f"sp-{role}"
             object.__setattr__(instance, "_sp_session_meta", {
-                "run_id": run, "thread_id": context.get("thread_id"), "role": role,
+                "run_id": run, "thread_id": context.get("thread_id"), "role": wire_role,
                 "session_id": f"{run}::{role}",
             })
         return instance

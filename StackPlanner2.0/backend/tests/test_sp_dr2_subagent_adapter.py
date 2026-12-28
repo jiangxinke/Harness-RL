@@ -1090,3 +1090,16 @@ def test_memory_recaller_keeps_full_recall_json_for_normalization():
 
     assert result.result == '{"summary":"Use phased tests.","items":[{"content":"Test each unit.","memory_id":"mem-1"}]}'
     assert result.artifact_content is None
+
+
+def test_training_renders_duplicate_query_once_without_changing_source():
+    task = _sp_task()
+    text = 'test query ' * 60
+    task.context_refs.update(original_query=text, latest_user_input=text)
+    assert render_sp_subagent_prompt(task).count(text) == 2
+    task.metadata['_sp_dedup_duplicate_query'] = True
+    rendered = render_sp_subagent_prompt(task)
+    assert rendered.count(text) == 1 and '_sp_dedup_duplicate_query' not in rendered
+    assert task.context_refs['original_query'] == text
+    task.context_refs['latest_user_input'] = 'different'
+    assert text in render_sp_subagent_prompt(task)
