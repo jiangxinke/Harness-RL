@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from langchain.agents import create_agent
 from langchain.tools import BaseTool
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphRecursionError
 
@@ -44,6 +44,22 @@ if TYPE_CHECKING:
     from deerflow.tools.builtins.tool_search import DeferredToolSetup
 
 logger = logging.getLogger(__name__)
+
+_SUBAGENT_RECOVERED_EVIDENCE_MAX_CHARS = 12_000
+_SUBAGENT_RECOVERED_EVIDENCE_MAX_ITEMS = 6
+
+
+def _reserve_subagent_loop_guard_budget(middlewares: list[Any], *, max_turns: int) -> None:
+    """Graph depth, repeated-call detection and tool budgets are independent.
+
+    Repeated identical calls retain the configured detector. Varying arguments
+    must not accidentally reduce the advertised per-child tool budget.
+    """
+    del max_turns
+    for middleware in middlewares:
+        if getattr(middleware, "tool_freq_hard_limit", None) == 50:
+            # Reserve the final default slot without weakening a custom cap.
+            middleware.tool_freq_hard_limit = 51
 
 
 _previous_shutdown_isolated_subagent_loop = globals().get("_shutdown_isolated_subagent_loop")
@@ -151,6 +167,53 @@ class SubagentResult:
             return True
 
 
+def _extract_recent_tool_evidence(messages: list[Any]) -> str | None:
+    """Recover bounded, deduplicated evidence when a tool loop is capped.
+
+    A loop hard-stop replaces the last tool-calling assistant turn with a plain
+    forced-stop message. Returning only that marker hides useful file contents,
+    command output, and search results already present in preceding ToolMessages.
+    Walk newest-first, retain a small set of distinct outputs, then present them
+    chronologically within a strict character budget.
+    """
+
+    remaining = _SUBAGENT_RECOVERED_EVIDENCE_MAX_CHARS
+    recovered_newest_first: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    for message in reversed(messages):
+        if not isinstance(message, ToolMessage):
+            continue
+        text = message_content_to_text(message.content).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+
+        label = str(getattr(message, "name", None) or "tool")
+        prefix = f"[{label} output]\n"
+        available = remaining - len(prefix)
+        if available <= 0:
+            break
+        if len(text) <= available:
+            clipped = text
+        else:
+            marker = "\n...<recovered output truncated>...\n"
+            payload_budget = max(0, available - len(marker))
+            head_chars = payload_budget // 2
+            tail_chars = payload_budget - head_chars
+            clipped = text[:head_chars] + marker + (text[-tail_chars:] if tail_chars else "")
+        recovered_newest_first.append((prefix, clipped))
+        remaining -= len(prefix) + len(clipped)
+        if remaining <= 0 or len(recovered_newest_first) >= _SUBAGENT_RECOVERED_EVIDENCE_MAX_ITEMS:
+            break
+
+    if not recovered_newest_first:
+        return None
+
+    chunks = [prefix + text for prefix, text in reversed(recovered_newest_first)]
+    return "[Recovered tool evidence before safety stop]\n\n" + "\n\n".join(chunks)
+
+
 def _extract_final_result(final_state: Any, *, trace_id: str, name: str) -> str:
     """Extract a human-readable result string from the streamed subagent state.
 
@@ -180,8 +243,18 @@ def _extract_final_result(final_state: Any, *, trace_id: str, name: str) -> str:
             break
 
     if last_ai_message is not None:
-        text = message_content_to_text(last_ai_message.content)
-        return text if text else "No response generated"
+        text = message_content_to_text(last_ai_message.content).strip()
+        interrupted_tool_turn = bool(getattr(last_ai_message, "tool_calls", None))
+        forced_stop = "[FORCED STOP]" in text
+        if text and not interrupted_tool_turn and not forced_stop:
+            return text
+
+        recovered = _extract_recent_tool_evidence(messages)
+        if recovered:
+            if text:
+                return f"{text}\n\n{recovered}"
+            return recovered
+        return text or "No response generated"
 
     if messages:
         last_message = messages[-1]
@@ -363,6 +436,11 @@ class SubagentExecutor:
         parent_abort_event: Any | None = None,
         model: Any | None = None,
         model_factory: Callable[[], Any] | None = None,
+        thinking_enabled: bool | None = None,
+        max_tokens_per_step: int | None = None,
+        protect_test_files: bool = False,
+        budgets: dict[str, int] | None = None,
+        run_tool_budget: Any | None = None,
     ):
         """Initialize the executor.
 
@@ -416,6 +494,15 @@ class SubagentExecutor:
                 invoked inside the subagent execution loop, which keeps async
                 clients owned by injected training models on the loop where
                 they are used. Mutually exclusive with ``model``.
+            thinking_enabled: Optional per-run override for the subagent model's
+                extended-thinking mode. ``None`` preserves the provider default
+                (Qwen/vLLM tool-capable subagents normally enable thinking).
+            max_tokens_per_step: Optional per-run completion cap for each
+                subagent model call. This bounds one action without reducing
+                the subagent's multi-step turn budget.
+            budgets: Per-delegation tool, search, and cumulative token ceilings.
+            protect_test_files: Prevent benchmark subagents from mutating test
+                files that are owned by an external grader.
         """
         self.config = config
         self.app_config = app_config
@@ -454,6 +541,13 @@ class SubagentExecutor:
             raise ValueError("provide model or model_factory, not both")
         self.model = model
         self.model_factory = model_factory
+        self.thinking_enabled = thinking_enabled
+        self.max_tokens_per_step = max_tokens_per_step
+        self.protect_test_files = bool(protect_test_files)
+        self.budgets = dict(budgets or {})
+        from deerflow.runtime.tool_budget import RunToolBudget
+
+        self.run_tool_budget = run_tool_budget if run_tool_budget is not None else RunToolBudget(getattr(app_config, "max_tool_calls_per_run", 200))
         self._active_platform_skill_secrets: dict[str, str] = {}
 
         self._base_tools = _filter_tools(
@@ -488,12 +582,28 @@ class SubagentExecutor:
         elif self.model_factory is not None:
             model = self.model_factory()
         else:
+            model_kwargs: dict[str, Any] = {}
+            if self.max_tokens_per_step is not None:
+                model_kwargs["max_tokens"] = self.max_tokens_per_step
             model = create_chat_model(
                 name=self.model_name,
-                thinking_enabled=False,
+                thinking_enabled=self._should_enable_tool_thinking(app_config, tools),
                 app_config=app_config,
                 attach_tracing=False,
+                **model_kwargs,
             )
+        session_meta = {
+            "session_id": f"{self.run_id or self.thread_id}::sub::{self.trace_id}",
+            "role": str(self.config.name),
+            "trace_id": str(self.trace_id),
+            "thread_id": self.thread_id,
+            "run_id": self.run_id,
+        }
+        try:
+            object.__setattr__(model, "_sp_session_meta", session_meta)
+            object.__setattr__(model, "_clasp_session_meta", session_meta)
+        except Exception:
+            pass
 
         from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
 
@@ -506,10 +616,16 @@ class SubagentExecutor:
             "deferred_setup": deferred_setup,
             "agent_name": self.config.name,
         }
+        if self.budgets:
+            middleware_kwargs["budgets"] = self.budgets
         if self.memory_agent_name is not None:
             middleware_kwargs["memory_agent_name"] = self.memory_agent_name
         middlewares = build_subagent_runtime_middlewares(
             **middleware_kwargs,
+        )
+        _reserve_subagent_loop_guard_budget(
+            middlewares,
+            max_turns=self.config.max_turns,
         )
         # Collect every guard middleware that exposes ``consume_stop_reason``
         # (TokenBudgetMiddleware, LoopDetectionMiddleware) so _aexecute can read
@@ -529,6 +645,26 @@ class SubagentExecutor:
             state_schema=ThreadState,
             checkpointer=False,
         )
+
+    def _should_enable_tool_thinking(self, app_config: Any, tools: list[BaseTool] | None) -> bool:
+        """Enable Qwen/vLLM reasoning when a subagent must call tools.
+
+        Qwen3 served by vLLM currently returns an empty assistant message when
+        ``enable_thinking=false`` and tools are bound.  That is not a normal
+        no-thinking response: LangGraph receives neither text nor a tool call,
+        so the delegation becomes ``No response generated``.  Keep the cheap
+        no-thinking path for tool-free specialists, but use the model's
+        supported reasoning path for tool-capable vLLM specialists.
+        """
+        if not tools:
+            return False
+        if self.thinking_enabled is not None:
+            return bool(self.thinking_enabled)
+        model_config = getattr(app_config, "get_model_config", lambda _name: None)(self.model_name)
+        if model_config is None or not bool(getattr(model_config, "supports_thinking", False)):
+            return False
+        provider = str(getattr(model_config, "use", "")).lower()
+        return "vllm_provider" in provider
 
     def _consume_guard_stop_reason(self) -> str | None:
         """Pop and return the guard-cap stop reason set during the last run.
@@ -690,6 +826,15 @@ class SubagentExecutor:
             system_parts.append(self.config.system_prompt)
         for skill_msg in skill_messages:
             system_parts.append(skill_msg.content)
+        if final_tools:
+            hard_limit = min(50, self.budgets.get("max_tool_calls", 50))
+            system_parts.append(
+                "<execution_budget>\n"
+                f"This run has a hard budget of {hard_limit} total tool calls and at most {min(8, self.budgets.get('max_searches', 8))} web searches. "
+                "Batch related read-only inspection into a small number of calls. For implementation work, reserve calls for the source edit, focused tests after the latest edit, and git diff --check. "
+                "As soon as the delegated acceptance evidence is available, stop calling tools and return the required JSON result.\n"
+                "</execution_budget>"
+            )
         # Name the deferred MCP tools in the prompt; their schemas stay withheld
         # until tool_search promotes them. Empty set -> "" -> appends nothing.
         deferred_section = get_deferred_tools_prompt_section(deferred_names=deferred_setup.deferred_names)
@@ -737,6 +882,9 @@ class SubagentExecutor:
                 status=SubagentStatus.RUNNING,
                 started_at=datetime.now(),
             )
+        if result.cancel_event.is_set() or self._parent_aborted():
+            result.try_set_terminal(SubagentStatus.CANCELLED, error=self._cancellation_error())
+            return result
         ai_messages = result.ai_messages
         if ai_messages is None:
             ai_messages = []
@@ -752,15 +900,26 @@ class SubagentExecutor:
         processed_message_count = 0
 
         collector: SubagentTokenCollector | None = None
+        final_state: Any = None
+        final_tools: list[BaseTool] | None = None
         try:
             state, final_tools, deferred_setup = await self._build_initial_state(task)
             agent = self._create_agent(final_tools, deferred_setup=deferred_setup)
 
             # Token collector for subagent LLM calls
             collector_caller = f"subagent:{self.config.name}"
+
+            def observe_usage(record):
+                # Timeout/cancellation can finalize the holder before coroutine
+                # cleanup runs. Keep completed model usage available throughout.
+                with result._state_lock:
+                    result.token_usage_records.append(dict(record))
+                if self.token_usage_observer is not None:
+                    self.token_usage_observer(record)
+
             collector = SubagentTokenCollector(
                 caller=collector_caller,
-                record_observer=self.token_usage_observer,
+                record_observer=observe_usage,
             )
 
             # Build config with thread_id for sandbox access and recursion limit
@@ -820,6 +979,9 @@ class SubagentExecutor:
             if self.deerflow_trace_id:
                 context[DEERFLOW_TRACE_METADATA_KEY] = self.deerflow_trace_id
             context["is_subagent"] = True
+            context["__run_tool_budget"] = self.run_tool_budget
+            if self.protect_test_files:
+                context["protect_test_files"] = True
             if self._active_platform_skill_secrets:
                 # The bash tool reads this reserved field and passes it as a
                 # per-command environment. Values never enter prompts, tool
@@ -893,6 +1055,14 @@ class SubagentExecutor:
                 token_usage_records=token_usage_records,
             )
 
+        except asyncio.CancelledError:
+            result.cancel_event.set()
+            result.try_set_terminal(
+                SubagentStatus.CANCELLED,
+                error=self._cancellation_error(),
+                token_usage_records=collector.snapshot_records() if collector is not None else None,
+            )
+            raise
         except GraphRecursionError:
             # ``recursion_limit`` on run_config == ``self.config.max_turns``
             # (set above). Hitting it means the subagent exhausted its turn
@@ -912,14 +1082,9 @@ class SubagentExecutor:
             # consistent and pops the reason so it is not orphaned in the dict.
             max_turns = self.config.max_turns
             logger.warning(f"[trace={self.trace_id}] Subagent {self.config.name} reached max_turns={max_turns} (GraphRecursionError); recovering partial result")
-            messages = (final_state or {}).get("messages", [])
-            usable_partial: str | None = None
-            for m in reversed(messages):
-                if isinstance(m, AIMessage):
-                    text = message_content_to_text(m.content).strip()
-                    if text:
-                        usable_partial = text
-                    break
+            usable_partial = _extract_final_result(final_state, trace_id=self.trace_id, name=self.config.name)
+            if usable_partial == "No response generated":
+                usable_partial = None
             records = collector.snapshot_records() if collector is not None else None
             stop_reason = self._consume_guard_stop_reason() or "turn_capped"
             if usable_partial is not None:
@@ -945,6 +1110,15 @@ class SubagentExecutor:
                 token_usage_records=collector.snapshot_records() if collector is not None else None,
             )
 
+        from deerflow.models.interface_recorder import record_subagent_completion_async
+
+        await record_subagent_completion_async(
+            executor=self,
+            task_prompt=task,
+            final_state=final_state,
+            final_tools=final_tools,
+            result=result,
+        )
         return result
 
     def _execute_in_isolated_loop(self, task: str, result_holder: SubagentResult | None = None) -> SubagentResult:
@@ -1040,8 +1214,8 @@ class SubagentExecutor:
                 logger.debug(f"[trace={self.trace_id}] Subagent {self.config.name} detected running event loop, using isolated loop")
                 return self._execute_in_isolated_loop(task, result_holder)
 
-            # Standard path: no running event loop, use asyncio.run
-            return asyncio.run(self._aexecute(task, result_holder))
+            # The ordinary synchronous path uses the same bounded wait.
+            return self._execute_in_isolated_loop(task, result_holder)
         except Exception as e:
             logger.exception(f"[trace={self.trace_id}] Subagent {self.config.name} execution failed")
             # Create a result with error if we don't have one
@@ -1078,21 +1252,32 @@ class SubagentExecutor:
             status=SubagentStatus.PENDING,
         )
 
-        logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} starting async execution, task_id={task_id}, timeout={self.config.timeout_seconds}s")
-
         with _background_tasks_lock:
+            # Provider call IDs are only unique within one model response.
+            # Parallel runs must never replace each other's result holders.
+            requested_id = task_id
+            while task_id in _background_tasks:
+                task_id = f"{requested_id}-{uuid.uuid4().hex}"
+            result.task_id = task_id
             _background_tasks[task_id] = result
+
+        logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} starting async execution, task_id={task_id}, timeout={self.config.timeout_seconds}s")
 
         parent_context = copy_context()
 
         # Submit to scheduler pool
         def run_task():
-            with _background_tasks_lock:
-                _background_tasks[task_id].status = SubagentStatus.RUNNING
-                _background_tasks[task_id].started_at = datetime.now()
-                result_holder = _background_tasks[task_id]
+            result_holder = result
+            with result_holder._state_lock:
+                if result_holder.status.is_terminal:
+                    return
+                result_holder.status = SubagentStatus.RUNNING
+                result_holder.started_at = datetime.now()
 
             try:
+                if result_holder.cancel_event.is_set() or self._parent_aborted():
+                    result_holder.try_set_terminal(SubagentStatus.CANCELLED, error=self._cancellation_error())
+                    return
                 # Submit execution directly to the persistent isolated loop so the
                 # background path does not create a temporary loop via execute().
                 execution_future = _submit_to_isolated_loop_in_context(
@@ -1100,8 +1285,21 @@ class SubagentExecutor:
                     lambda: self._aexecute(task, result_holder),
                 )
                 try:
-                    # Wait for execution with timeout
-                    execution_future.result(timeout=self.config.timeout_seconds)
+                    deadline = time.monotonic() + self.config.timeout_seconds
+                    while True:
+                        if result_holder.cancel_event.is_set() or self._parent_aborted():
+                            result_holder.cancel_event.set()
+                            result_holder.try_set_terminal(SubagentStatus.CANCELLED, error=self._cancellation_error())
+                            execution_future.cancel()
+                            return
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise FuturesTimeoutError
+                        try:
+                            execution_future.result(timeout=min(0.25, remaining))
+                            break
+                        except FuturesTimeoutError:
+                            continue
                 except FuturesTimeoutError:
                     logger.error(f"[trace={self.trace_id}] Subagent {self.config.name} execution timed out after {self.config.timeout_seconds}s")
                     # Signal cooperative cancellation and cancel the future
@@ -1113,11 +1311,15 @@ class SubagentExecutor:
                     execution_future.cancel()
             except Exception as e:
                 logger.exception(f"[trace={self.trace_id}] Subagent {self.config.name} async execution failed")
-                with _background_tasks_lock:
-                    task_result = _background_tasks[task_id]
-                task_result.try_set_terminal(SubagentStatus.FAILED, error=str(e))
+                result_holder.try_set_terminal(SubagentStatus.FAILED, error=str(e))
 
-        _scheduler_pool.submit(run_task)
+        try:
+            _scheduler_pool.submit(run_task)
+        except Exception:
+            with _background_tasks_lock:
+                if _background_tasks.get(task_id) is result:
+                    _background_tasks.pop(task_id)
+            raise
         return task_id
 
 
@@ -1127,10 +1329,10 @@ MAX_CONCURRENT_SUBAGENTS = 3
 def request_cancel_background_task(task_id: str) -> None:
     """Signal a running background task to stop.
 
-    Sets the cancel_event on the task, which is checked cooperatively
-    by ``_aexecute`` during ``agent.astream()`` iteration.  This allows
-    subagent threads — which cannot be force-killed via ``Future.cancel()``
-    — to stop at the next iteration boundary.
+    Sets the cancel_event checked by the scheduler's bounded wait and by
+    ``_aexecute`` at stream boundaries. The scheduler cancels the async future
+    even while the model is stalled. Already-running synchronous tool workers
+    still rely on their own cooperative cancellation or command timeout.
 
     Args:
         task_id: The task ID to cancel.
@@ -1139,6 +1341,8 @@ def request_cancel_background_task(task_id: str) -> None:
         result = _background_tasks.get(task_id)
         if result is not None:
             result.cancel_event.set()
+            if result.status == SubagentStatus.PENDING:
+                result.try_set_terminal(SubagentStatus.CANCELLED, error="Cancelled by user before execution started")
             logger.info("Requested cancellation for background task %s", task_id)
 
 

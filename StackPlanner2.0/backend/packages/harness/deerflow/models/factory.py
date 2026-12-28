@@ -4,6 +4,7 @@ from langchain.chat_models import BaseChatModel
 
 from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
+from deerflow.models.interface_recorder import interface_recording_enabled, wrap_recorded_model_class
 from deerflow.reflection import resolve_class
 from deerflow.tracing import build_tracing_callbacks
 
@@ -36,6 +37,7 @@ def _vllm_disable_chat_template_kwargs(chat_template_kwargs: dict) -> dict:
 _OPENAI_COMPAT_USE_PATHS = (
     "langchain_openai:ChatOpenAI",
     "deerflow.models.patched_openai:PatchedChatOpenAI",
+    "deerflow.models.vllm_provider:VllmChatModel",
 )
 
 
@@ -208,6 +210,7 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
             # display) — must never reach the provider client, which would
             # forward unknown kwargs into the completion request payload.
             "pricing",
+            "context_window",
         },
     )
     # Compute effective when_thinking_enabled by merging in the `thinking` shortcut field.
@@ -293,7 +296,8 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     for key, value in kwargs.items():
         if value is not None or key not in model_init_kwargs:
             model_init_kwargs[key] = value
-    model_instance = model_class(**model_init_kwargs)
+    effective_model_class = wrap_recorded_model_class(model_class) if interface_recording_enabled() else model_class
+    model_instance = effective_model_class(**model_init_kwargs)
 
     if attach_tracing:
         callbacks = build_tracing_callbacks()

@@ -14,6 +14,7 @@ from deerflow.sp.actions.schema import HandlerResult, SPAction
 from deerflow.sp.artifacts import SPArtifactAdapter
 from deerflow.sp.memory import StackMemoryEntry
 from deerflow.sp.subagents import SPSubagentExecutorProtocol, SPSubagentResult, SPSubagentTask
+from deerflow.sp.subagents.dr2_adapter import coder_task_kind, coder_task_requires_implementation
 
 OBSERVE_SUMMARY_MAX_CHARS = 700
 LARGE_RESULT_ARTIFACT_THRESHOLD = 1200
@@ -493,7 +494,10 @@ class DelegateHandler:
             metadata={"action_id": action.action_id, "target_agent": action.target_agent, **action.metadata},
         )
         context_refs = build_handler_context_refs(context)
-        task_metadata = dict(action.metadata)
+        # Stage is part of the execution contract, not prompt decoration. It
+        # must cross the Delegate -> runtime -> adapter boundary so tool policy
+        # and completion validation can enforce read-only vs mutation stages.
+        task_metadata = {**dict(action.metadata), "stage": action.stage}
         if action.target_agent == "reporter":
             requested_tools = task_metadata.get("tool_names")
             requested_reporter_tools = requested_tools if isinstance(requested_tools, list) else []
@@ -506,9 +510,57 @@ class DelegateHandler:
                     ]
                 )
             )
-        if action.target_agent == "coder" and action.stage != "perception":
-            requested_tools = task_metadata.get("tool_names")
-            if isinstance(requested_tools, list):
+        if action.target_agent == "coder":
+            task_metadata["task_kind"] = coder_task_kind(
+                SPSubagentTask(
+                    action_id=action.action_id,
+                    subagent_type="coder",
+                    task=str(action.task),
+                    description=action.reason,
+                    expected_output=action.expected_output,
+                    metadata=task_metadata,
+                )
+            )
+        if action.target_agent == "coder" and action.stage in {
+            "perception",
+            "planning",
+            "research",
+        }:
+            task_metadata["requires_implementation"] = False
+        if action.target_agent == "coder" and action.stage not in {
+            "perception",
+            "planning",
+            "research",
+        }:
+            # Preserve this delegation's explicit contract. Source recovery
+            # carries its own flag; unrelated earlier coder work must not
+            # impose source edits or software tests on a data task.
+            verification_only = action.stage == "verification" and action.metadata.get("requires_implementation") is not True and (action.metadata.get("verification_only") is True or task_metadata["task_kind"] == "software_change")
+            if verification_only:
+                task_metadata["verification_only"] = True
+            task_metadata["requires_implementation"] = (
+                False
+                if verification_only
+                else coder_task_requires_implementation(
+                    SPSubagentTask(
+                        action_id=action.action_id,
+                        subagent_type="coder",
+                        task=str(action.task),
+                        description=action.reason,
+                        expected_output=action.expected_output,
+                        metadata=task_metadata,
+                    )
+                )
+            )
+            if verification_only:
+                # Verification is a distinct read-only protocol stage. Do not
+                # inherit mutation tools merely because the same specialist
+                # role also performs implementation on earlier turns.
+                task_metadata["tool_names"] = ["read_file", "bash"]
+                requested_tools = None
+            else:
+                requested_tools = task_metadata.get("tool_names")
+            if not verification_only and isinstance(requested_tools, list):
                 task_metadata["tool_names"] = list(
                     dict.fromkeys(
                         [
@@ -520,7 +572,7 @@ class DelegateHandler:
                         ]
                     )
                 )
-            else:
+            elif not verification_only:
                 # Coder work is local and self-contained by default. Central
                 # must explicitly request network/search tools when external
                 # evidence is genuinely part of the delegated task.
@@ -561,6 +613,17 @@ class DelegateHandler:
                 latest_uploaded_refs,
             )
 
+        requested_acceptance = task_metadata.get("acceptance_criteria")
+        acceptance_criteria = [str(action.expected_output)] if action.expected_output else []
+        if isinstance(requested_acceptance, list):
+            acceptance_criteria.extend(str(value).strip() for value in requested_acceptance if isinstance(value, str) and value.strip())
+        raw_budgets = task_metadata.get("budgets")
+        if raw_budgets is not None and not isinstance(raw_budgets, Mapping):
+            raise ValueError("SP action metadata.budgets must be an object")
+        budgets = dict(raw_budgets) if isinstance(raw_budgets, Mapping) else {}
+        allowed_tools = task_metadata.get("tool_names")
+        allowed_tools = list(dict.fromkeys(str(value).strip() for value in allowed_tools if isinstance(value, str) and value.strip())) if isinstance(allowed_tools, list) else []
+
         task = SPSubagentTask(
             action_id=action.action_id,
             subagent_type=str(action.target_agent),
@@ -572,7 +635,13 @@ class DelegateHandler:
             thread_id=context.thread_id,
             run_id=context.run_id,
             metadata=task_metadata,
+            receiver=str(action.target_agent),
+            stage=action.stage,
+            allowed_tools=allowed_tools,
+            acceptance_criteria=list(dict.fromkeys(acceptance_criteria)),
+            budgets=budgets,
         )
+        task.validate_protocol()
 
         result = self._executor.execute(task)
         if result.is_success:
@@ -829,6 +898,19 @@ class DelegateHandler:
             fallback="Subagent completed without textual result",
         )
         failure_note = "; ".join(normalized_gaps[:3]) if ended_early and normalized_gaps else None
+        acceptance_metadata = {
+            key: result.artifact_metadata[key]
+            for key in (
+                "implementation_verification",
+                "test_verification",
+                "execution_verification",
+                "verification_only",
+                "requires_implementation",
+                "task_kind",
+            )
+            if key in result.artifact_metadata
+        }
+        acceptance_metadata.update({key: task.metadata[key] for key in ("requires_implementation", "verification_only", "task_kind") if key in task.metadata})
         observe_entry = context.stack.append_observe(
             observe_content,
             actor=str(action.target_agent),
@@ -845,6 +927,7 @@ class DelegateHandler:
                 "completion_status": completion_status,
                 "evidence_gaps": normalized_gaps[:12],
                 "target_agent": action.target_agent,
+                **acceptance_metadata,
             },
         )
         delegate_events = [
@@ -945,6 +1028,7 @@ def _effective_artifact_type(
             "perception": "perception_observation",
             "research": "research_observation",
             "planning": "outline",
+            "verification": "verification_observation",
         }.get(str(action.stage), declared)
     return declared
 
@@ -1145,11 +1229,19 @@ def _report_language_alignment_gaps(
 ) -> list[str]:
     """Reject predominantly English reports when the user requested in Chinese."""
     latest_query = str(task.context_refs.get("latest_user_input") or task.context_refs.get("original_query") or "")
-    if len(_CJK_CHARACTER_PATTERN.findall(latest_query)) < 4 or _EXPLICIT_ENGLISH_REPORT_PATTERN.search(latest_query) or len(output.strip()) < 200:
+    # Negated English requests ("不要用英文") are not permission to switch language.
+    language_request = re.sub(r"(?:不要|不能|禁止|勿|不必|无需).{0,8}(?:英文|英语)|\b(?:do not|don't|never)\b[^。.!?\n]{0,32}\benglish\b", "", latest_query, flags=re.I)
+    if len(_CJK_CHARACTER_PATTERN.findall(latest_query)) < 4 or _EXPLICIT_ENGLISH_REPORT_PATTERN.search(language_request):
         return []
-    cjk_count = len(_CJK_CHARACTER_PATTERN.findall(output))
-    latin_count = len(_LATIN_CHARACTER_PATTERN.findall(output))
-    if cjk_count >= 20 and cjk_count * 3 >= latin_count:
+    # Judge narrative prose. Preserve original data, code, URLs and citations.
+    prose = re.sub(r"```.*?```|~~~.*?~~~", "", output, flags=re.S)
+    prose = re.sub(r"`[^`\n]*`|!?\[[^\]]*\]\([^)]*\)|https?://[^\s<>]+", "", prose)
+    prose = "\n".join(line for line in prose.splitlines() if "|" not in line and not re.match(r"^\s*\[\d+\]:", line))
+    cjk_count = len(_CJK_CHARACTER_PATTERN.findall(prose))
+    latin_count = len(_LATIN_CHARACTER_PATTERN.findall(prose))
+    if not cjk_count and not latin_count:
+        return []  # A data-only deliverable has no narrative language to judge.
+    if cjk_count >= 4 and cjk_count * 3 >= latin_count:
         return []
     return ["User requested in Chinese, but the report is predominantly non-Chinese; rewrite the complete report in Chinese."]
 
@@ -1621,6 +1713,11 @@ def _delegated_artifact_metadata(
         source_ids = [str(value) for values in (existing_sources, requested_sources) if isinstance(values, list) for value in values if str(value).strip()]
         metadata["source_artifact_ids"] = list(dict.fromkeys(source_ids))
     metadata["delegate_action_id"] = action.action_id
+    metadata["delegate_stage"] = action.stage
+    metadata["target_agent"] = action.target_agent
+    metadata["requires_implementation"] = task.metadata.get("requires_implementation")
+    if task.metadata.get("verification_only") is True:
+        metadata["verification_only"] = True
     return metadata
 
 
